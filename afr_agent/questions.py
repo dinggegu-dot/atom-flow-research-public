@@ -12,8 +12,8 @@ import tempfile
 import unicodedata
 from urllib.parse import quote
 
-from . import locations
-from .intake import digest, inside, plain, source_bytes
+from . import locations, storage
+from .intake import digest, inside, legacy_plain, plain, source_bytes
 from .library import RequestError
 from .presentation import (CHAPTER_READING_MARKER, board, chapter_topic_section, evidence_for,
                            reading_chapters, supplement_card_text, topic_section)
@@ -61,7 +61,6 @@ def read_topic(vault, sha, topic_id):
     if topic_id > len(plan["groups"]):
         raise RequestError("not_found")
     group = plan["groups"][topic_id - 1]
-    expected = topic_section(evidence, topic_id, group, include_source_text=plan.get("includes_source_text", False))
     actual_folder = folder.relative_to(vault).as_posix()
     mapping = {evidence["folder"]: actual_folder} if evidence["folder"] != actual_folder else {}
     display = {**evidence, "folder": actual_folder}
@@ -78,44 +77,61 @@ def read_topic(vault, sha, topic_id):
     except (FileNotFoundError, UnicodeError, json.JSONDecodeError) as exc:
         raise RequestError("article_publication_changed") from exc
     path = f"{paths['reading']}#^topic-{topic_id}"
-    if reading.startswith(CHAPTER_READING_MARKER + "\n"):
-        chapter = reading_chapters(evidence, plan["groups"]).get(topic_id)
-        projected = chapter_topic_section(display, topic_id, group, chapter=chapter, canvas_path=paths["canvas"])
-        matches = reading.count(projected) == 1
-    else:
-        sections = re.split(r"(?m)(?=^## )", reading)
-        matches = (len(sections) > topic_id
-                   and sections[topic_id].rstrip("\n") == locations.rewrite(expected, mapping))
     anchors = re.findall(rf"(?m)(?:^|[ \t])\^topic-{topic_id}[ \t]*$", reading)
     nodes = canvas.get("nodes") if isinstance(canvas, dict) else None
-    if not matches or len(anchors) != 1 or not isinstance(nodes, list):
+    if len(anchors) != 1 or not isinstance(nodes, list):
         raise RequestError("article_publication_changed")
     node_id = f"t{topic_id}"
-    expected_board = board(display, plan["groups"], layout=plan.get("board_layout"))
-    expected_node = next(node["text"] for node in expected_board["nodes"] if node["id"] == node_id)
-    expected_node = expected_node.replace(f"[[{actual_folder}/完整阅读.md#^topic-{topic_id}|", f"[[{path}|", 1)
-    valid_text = {expected_node}
-    supplement = card_supplements(vault, sha, evidence, plan).get(topic_id)
-    if supplement:
-        updated = supplement_card_text(expected_node, display, group, supplement,
-                                       archive=plan.get("board_layout") is not None)
-        valid_text = {updated}
-    if plan.get("board_layout") is None:
-        # 旧签发白板重排时可在卡首补同一已签发主线或续页标题。
-        branch = plain(" ".join(group["branch"].split()))
-        captions = {plain(group["branch"]), branch, branch + "（续）"}
-        valid_text.update(f"**{caption}**\n\n{item}" for item in tuple(valid_text) for caption in captions)
-    from .article_argument_boards import detail_relative, linked_text
-    valid_text.update(linked_text(item) for item in tuple(valid_text))
     matching_nodes = [node for node in nodes if isinstance(node, dict) and node.get("id") == node_id]
-    if (len(matching_nodes) != 1
-            or matching_nodes[0].get("type") != "text"
-            or matching_nodes[0].get("text") not in valid_text):
+    if len(matching_nodes) != 1 or matching_nodes[0].get("type") != "text":
+        raise RequestError("article_publication_changed")
+    chapter = reading_chapters(evidence, plan["groups"]).get(topic_id) if reading.startswith(CHAPTER_READING_MARKER + "\n") else None
+    sections = None if reading.startswith(CHAPTER_READING_MARKER + "\n") else re.split(r"(?m)(?=^## )", reading)
+    supplement = card_supplements(vault, sha, evidence, plan).get(topic_id)
+    from .article_argument_boards import detail_relative, linked_text
+
+    expected = None
+    for escape in (plain, legacy_plain):
+        candidate = topic_section(evidence, topic_id, group,
+                                  include_source_text=plan.get("includes_source_text", False), escape=escape)
+        if reading.startswith(CHAPTER_READING_MARKER + "\n"):
+            projected = chapter_topic_section(display, topic_id, group, chapter=chapter,
+                                              canvas_path=paths["canvas"], escape=escape)
+            matches = reading.count(projected) == 1
+        else:
+            matches = (len(sections) > topic_id
+                       and sections[topic_id].rstrip("\n") == locations.rewrite(candidate, mapping))
+        if not matches:
+            continue
+        expected_board = board(display, plan["groups"], layout=plan.get("board_layout"), escape=escape)
+        expected_node = next(node["text"] for node in expected_board["nodes"] if node["id"] == node_id)
+        expected_node = expected_node.replace(f"[[{actual_folder}/完整阅读.md#^topic-{topic_id}|", f"[[{path}|", 1)
+        valid_text = {expected_node}
+        if supplement:
+            try:
+                updated = supplement_card_text(expected_node, display, group, supplement,
+                                               archive=plan.get("board_layout") is not None, escape=escape)
+            except RequestError:
+                continue
+            valid_text = {updated}
+        if plan.get("board_layout") is None:
+            # 旧签发白板重排时可在卡首补同一已签发主线或续页标题。
+            branch = escape(" ".join(group["branch"].split()))
+            captions = {escape(group["branch"]), branch, branch + "（续）"}
+            valid_text.update(f"**{caption}**\n\n{item}" for item in tuple(valid_text) for caption in captions)
+        valid_text.update(linked_text(item) for item in tuple(valid_text))
+        if matching_nodes[0].get("text") in valid_text:
+            expected = candidate
+            break
+    if expected is None:
         raise RequestError("article_publication_changed")
     if detail := detail_relative(matching_nodes[0]["text"]):
         if not inside(vault, (folder / detail).relative_to(vault)).is_file():
             raise RequestError("article_publication_changed")
-    return dict(sha256=sha, topic_id=topic_id, title=group["title"], text=group["argument"],
+    from .semantic import article_viewpoints
+    viewpoints = [record for record in article_viewpoints(plan) if record["topic_id"] == topic_id]
+    return dict(sha256=sha, topic_id=topic_id, title=group["title"], summary=group["summary"],
+                text=group["argument"], viewpoints=viewpoints,
                 path=path, citations=citations, article_title=evidence["title"],
                 article_published_at=evidence.get("published_at"),
                 revision=digest(expected.encode("utf-8")))
@@ -129,7 +145,7 @@ def _reader(vault):
     if not path.exists():
         yield None
         return
-    with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)) as db:
+    with contextlib.closing(storage.connect(path, readonly=True)) as db:
         yield db
 
 
@@ -140,7 +156,7 @@ def _writer(vault):
     inside(vault, ".afr").mkdir(exist_ok=True)
     with inside(vault, ".afr/questions.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        with contextlib.closing(sqlite3.connect(inside(vault, ".afr/questions.sqlite"))) as db:
+        with contextlib.closing(storage.connect(inside(vault, ".afr/questions.sqlite"))) as db:
             db.executescript("""
                 CREATE TABLE IF NOT EXISTS revisions (
                     id TEXT NOT NULL, revision INTEGER NOT NULL, payload TEXT NOT NULL,
@@ -396,30 +412,7 @@ def _replay_projections(vault, db):
         db.commit()
 
 
-def _write_projection(path, original, target):
-    if original == target:
-        return
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        staged = Path(stream.name)
-        try:
-            stream.write(target)
-            stream.flush()
-            os.fsync(stream.fileno())
-            if original is None:
-                try:
-                    os.link(staged, path)
-                except FileExistsError as exc:
-                    raise RequestError("user_edit_conflict") from exc
-            else:
-                try:
-                    if source_bytes(path) != original:
-                        raise RequestError("user_edit_conflict")
-                except FileNotFoundError as exc:
-                    raise RequestError("user_edit_conflict") from exc
-                os.replace(staged, path)
-        finally:
-            staged.unlink(missing_ok=True)
+_write_projection = storage.write_projection
 
 
 def _store(db, record):

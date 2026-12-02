@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "comment": "分角色混搭路由样例：Antigravity 负责研读与知识提案，Codex 负责独立校读（也可替换为 claude-sonnet-5-5 + effort=auto）。使用前须 chmod 600，且许可文件需同时授权两个 destination。",
+  "default": {
+    "runtime": "antigravity",
+    "model": "gemini-4-neon",
+    "effort": "medium"
+  },
+  "roles": {
+    "article_reader": {
+      "runtime": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": "medium"
+    },
+    "article_reviewer": {
+      "runtime": "codex",
+      "model": "gpt-6.2-sol",
+      "effort": "high"
+    },
+    "knowledge_propose": {
+      "runtime": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": "medium"
+    },
+    "knowledge_review": {
+      "runtime": "antigravity",
+      "model": "claude-sonnet-5-5",
+      "effort": "auto"
+    }
+  }
+}

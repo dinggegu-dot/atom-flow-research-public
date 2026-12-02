@@ -1,4 +1,5 @@
 """正式阅读白板共用的布局、证据和库内入口。"""
+import html
 from math import ceil
 from pathlib import PurePosixPath
 import re
@@ -11,7 +12,13 @@ from .library import RequestError
 HOME = "AFR 阅读首页.canvas"
 ARCHIVE = "资料档案/资料档案.canvas"
 AREAS = ("科技与产业", "宏观与金融", "企业与投资", "治理与地缘", "社会与劳动", "认知与方法", "综合研究")
-PARAGRAPHS = re.compile(r"(?ms)^##[ \t]+e(\d+)\s*\n(.*?)\n[ \t]*\^e\1[ \t]*$")
+PARAGRAPHS = re.compile(r"(?ms)^##[ \t]+(?:第[ \t]*(\d+)[ \t]*段|e(\d+))[ \t]*\n(.*?)\n[ \t]*\^e(\d+)[ \t]*$")
+_UNESCAPE_MARKDOWN = re.compile(r"\\([\\`*_{}\[\]()#+!|^~=\->$])")
+
+
+def _unescape_fixed_block(text):
+    """还原固定原文中的 Markdown/HTML 转义，避免论述白板二次转义或引文定位偏移。"""
+    return html.unescape(_UNESCAPE_MARKDOWN.sub(r"\1", text))
 
 
 def fixed_blocks(vault, path, cache):
@@ -20,7 +27,12 @@ def fixed_blocks(vault, path, cache):
     if path not in cache:
         try:
             body = source_bytes(inside(vault, path)).decode("utf-8")
-            cache[path] = {int(number): " ".join(text.split()) for number, text in PARAGRAPHS.findall(body)}
+            blocks = {}
+            for modern, legacy, text, anchor in PARAGRAPHS.findall(body):
+                number = modern or legacy
+                if number == anchor:
+                    blocks[int(number)] = " ".join(_unescape_fixed_block(text).split())
+            cache[path] = blocks
         except (OSError, UnicodeError, RequestError):
             cache[path] = {}
     return cache[path]

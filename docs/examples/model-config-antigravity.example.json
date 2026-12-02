@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "comment": "全 Google Antigravity CLI 路由样例。使用前请放在投放目录与 Obsidian 库之外并执行 chmod 600。",
+  "default": {
+    "runtime": "antigravity",
+    "model": "gemini-4-neon",
+    "effort": "medium"
+  },
+  "roles": {
+    "article_reader": {
+      "runtime": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": "medium"
+    },
+    "article_reviewer": {
+      "runtime": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": "high"
+    },
+    "knowledge_propose": {
+      "runtime": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": "medium"
+    },
+    "knowledge_review": {
+      "runtime": "antigravity",
+      "model": "gemini-4-neon",
+      "effort": "high"
+    }
+  }
+}

@@ -386,10 +386,132 @@ class MCPTests(unittest.TestCase):
                 tools = {tool["name"] for tool in listed["result"]["tools"]}
                 write_tools = {"update_question", "revise_discussion"}
                 self.assertEqual(tools - write_tools - {"read_discussion"}, {
-                                                        "list_articles", "read_article", "search_questions",
-                                                        "read_question", "read_topic"})
+                                                        "list_articles", "search_articles", "read_article",
+                                                        "search_questions", "read_question", "read_topic",
+                                                        "list_knowledge_topics", "search_knowledge",
+                                                        "read_knowledge_topic", "get_workflow_status"})
                 self.assertEqual(tools & write_tools, write_tools if writable else set())
                 self.assertEqual("read_discussion" in tools, discussion_read)
                 self.assertEqual(denied["result"]["content"][0]["text"], "local_only")
                 self.assertEqual(parse_error["error"]["code"], -32700)
                 self.assertEqual(ping["result"], {})
+
+    def test_read_topic_exposes_summary_and_viewpoints_and_knowledge_tools_enforce_consent(self):
+        inbox = self.vault.parent / "知识测试"
+        inbox.mkdir()
+        (inbox / "获准.md").write_text("# HBM 供给\n\n海外产能转向 HBM4，2027 年良率约 50%。", encoding="utf-8")
+        (inbox / "私密.md").write_text(f"# {PRIVATE_MARKER}\n\n{PRIVATE_MARKER} 的内部测算。", encoding="utf-8")
+        added = intake.scan(self.vault, inbox)["added"]
+        pub_sha, = [item["sha256"] for item in added if "HBM" in item["folder"]]
+        priv_sha, = [item["sha256"] for item in added if item["sha256"] != pub_sha]
+        self.policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": [pub_sha]}))
+        self.policy.chmod(0o600)
+
+        viewpoint = {"judgment": "海外产能转向 HBM4", "speaker": "作者", "kind": "interpretation",
+                     "grounds": ["2027 年良率约 50%"], "conditions": ["按当前扩产计划"],
+                     "evidence": [{"number": 2, "quote": "海外产能转向 HBM4"}]}
+        group = {"start": 1, "end": 2, "title": "HBM4 产能转移", "branch": "供给",
+                 "summary": "海外产能转向 HBM4，良率假设约 50%。", "argument": "保留固定原文",
+                 "viewpoints": [viewpoint]}
+        with patch.object(semantic.codex, "run_structured",
+                          side_effect=[{"groups": [group]}, {"passed": True, "issues": []}]):
+            semantic.process(self.vault, pub_sha, self.policy, preserve_original=True)
+
+        topic_page = self.research.call("read_topic", {"article_sha": pub_sha, "topic_id": 1})
+        self.assertEqual(topic_page["summary"], group["summary"])
+        self.assertEqual(len(topic_page["viewpoints"]), 1)
+        self.assertEqual(topic_page["viewpoints"][0]["judgment"], "海外产能转向 HBM4")
+
+        # 写入包含全授权主题、混合来源主题和纯未授权主题的知识账本，验证严格权限隔离与分页。
+        state_dir = self.vault / ".afr/knowledge-summary"
+        state_dir.mkdir(parents=True)
+        full_id = "k-" + "1" * 24
+        mixed_id = "k-" + "2" * 24
+        priv_id = "k-" + "3" * 24
+        e_pub1 = "e-" + "a" * 24
+        e_pub2 = "e-" + "b" * 24
+        e_priv = "e-" + "c" * 24
+        ledger = {
+            "contract": "knowledge-summary-v1",
+            "batches": {},
+            "projections": {},
+            "topics": {
+                full_id: {
+                    "object": "HBM 存储", "dimension": "投资与潜在供应", "category": "semiconductors",
+                    "color_index": 0, "main_judgment": "HBM4 产能扩张加速", "overview": "跟踪 HBM 供给变化",
+                    "events": [
+                        {"id": e_pub1, "sha256": pub_sha, "topic_id": 1, "evidence_number": 2,
+                         "date": "2027", "stage": "量产", "kind": "预期", "origin": "产业访谈",
+                         "independence": "独立", "headline": "海外转向 HBM4", "claim": "海外产能转向 HBM4。",
+                         "quote": "海外产能转向 HBM4", "source_path": "资料档案/科技与产业/HBM/固定原文.md#^e2",
+                         "supersedes": "", "source_modified_ns": 1790000000_000000000},
+                        {"id": e_pub2, "sha256": pub_sha, "topic_id": 1, "evidence_number": 2,
+                         "date": "2027", "stage": "量产", "kind": "预期", "origin": "产业访谈",
+                         "independence": "独立", "headline": "良率约 50%", "claim": "2027 年良率约 50%。",
+                         "quote": "2027 年良率约 50%", "source_path": "资料档案/科技与产业/HBM/固定原文.md#^e2",
+                         "supersedes": "", "relation": "进展", "related_event": e_pub1,
+                         "source_modified_ns": 1790000100_000000000},
+                    ],
+                },
+                mixed_id: {
+                    "object": "存储良率", "dimension": "扩产约束", "category": "semiconductors",
+                    "color_index": 1, "main_judgment": f"包含 {PRIVATE_MARKER} 的综合结论",
+                    "overview": f"{PRIVATE_MARKER} 概述",
+                    "events": [
+                        {"id": e_priv, "sha256": priv_sha, "topic_id": 1, "evidence_number": 2,
+                         "date": "", "stage": "其他", "kind": "观点", "origin": PRIVATE_MARKER,
+                         "independence": "独立", "headline": PRIVATE_MARKER, "claim": PRIVATE_MARKER,
+                         "quote": PRIVATE_MARKER, "source_path": "私密/固定原文.md#^e2", "supersedes": ""},
+                        {"id": e_pub1, "sha256": pub_sha, "topic_id": 1, "evidence_number": 2,
+                         "date": "2027", "stage": "量产", "kind": "预期", "origin": "产业访谈",
+                         "independence": "独立", "headline": "公开良率预期", "claim": "2027 年良率约 50%。",
+                         "quote": "2027 年良率约 50%", "source_path": "资料档案/科技与产业/HBM/固定原文.md#^e2",
+                         "supersedes": "", "relation": "进展", "related_event": e_priv,
+                         "evidence_links": [{"sha256": priv_sha, "relation": "佐证", "origin": PRIVATE_MARKER,
+                                             "quote": PRIVATE_MARKER, "source_path": "私密/固定原文.md#^e2"}]},
+                    ],
+                },
+                priv_id: {
+                    "object": PRIVATE_MARKER, "dimension": "机密维度", "category": "semiconductors",
+                    "color_index": 2, "main_judgment": PRIVATE_MARKER,
+                    "events": [
+                        {"id": e_priv, "sha256": priv_sha, "topic_id": 1, "evidence_number": 2,
+                         "date": "", "stage": "其他", "kind": "事实", "origin": PRIVATE_MARKER,
+                         "independence": "独立", "headline": PRIVATE_MARKER, "claim": PRIVATE_MARKER,
+                         "quote": PRIVATE_MARKER, "source_path": "私密/固定原文.md#^e2", "supersedes": ""},
+                    ],
+                },
+            },
+        }
+        (state_dir / "ledger.json").write_text(json.dumps(ledger, ensure_ascii=False), encoding="utf-8")
+
+        listed = self.research.call("list_knowledge_topics", {"category": "semiconductors"})
+        self.assertEqual([item["topic_id"] for item in listed["topics"]], [full_id, mixed_id])
+        self.assertNotIn(PRIVATE_MARKER, json.dumps(listed, ensure_ascii=False))
+        self.assertEqual(listed["topics"][0]["main_judgment"], "HBM4 产能扩张加速")
+        self.assertFalse(listed["topics"][0]["partial_scope"])
+        self.assertTrue(listed["topics"][1]["partial_scope"])
+        self.assertNotIn("main_judgment", listed["topics"][1])
+
+        hits = self.research.call("search_knowledge", {"query": "HBM4", "limit": 10})
+        self.assertEqual([item["topic_id"] for item in hits["hits"]], [full_id])
+        no_private = self.research.call("search_knowledge", {"query": PRIVATE_MARKER, "limit": 10})
+        self.assertEqual(no_private["hits"], [])
+
+        page1 = self.research.call("read_knowledge_topic", {"topic_id": full_id, "limit": 1})
+        self.assertEqual(len(page1["events"]), 1)
+        self.assertEqual(page1["next"], {"offset": 1})
+        page2 = self.research.call("read_knowledge_topic", {"topic_id": full_id, "offset": 1, "limit": 1})
+        self.assertEqual(len(page2["events"]), 1)
+        self.assertIsNone(page2["next"])
+        self.assertEqual(page2["events"][0]["related_event"], e_pub1)
+
+        mixed_read = self.research.call("read_knowledge_topic", {"topic_id": mixed_id})
+        self.assertNotIn(PRIVATE_MARKER, json.dumps(mixed_read, ensure_ascii=False))
+        self.assertEqual(len(mixed_read["events"]), 1)
+        self.assertNotIn("related_event", mixed_read["events"][0])
+        self.assertNotIn("evidence_links", mixed_read["events"][0])
+
+        denied = call(self.research, "read_knowledge_topic", topic_id=priv_id)
+        self.assertTrue(denied["isError"])
+        self.assertEqual(denied["content"][0]["text"], "local_only")

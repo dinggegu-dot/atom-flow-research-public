@@ -18,7 +18,7 @@ from zoneinfo import ZoneInfo
 
 from .library import RequestError
 from .filing import classify_article, is_generic_title
-from . import locations
+from . import locations, storage
 
 SUPPORTED = {".docx", ".pdf", ".md", ".txt"}
 MAX_BYTES = 100 * 1024 * 1024
@@ -62,7 +62,7 @@ def frozen(db, sha):
     if not db:
         return None
     # 只接受指向同一字节版本原件的旧解析记录。
-    with contextlib.closing(sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True)) as conn:
+    with contextlib.closing(storage.connect(db, readonly=True)) as conn:
         row = conn.execute("""
             SELECT r.payload_json FROM document_representations r
             JOIN evidence_snapshots s ON s.id=r.snapshot_id AND s.source_id=r.source_id
@@ -72,10 +72,78 @@ def frozen(db, sha):
     return json.loads(row[0]) if row else None
 
 
+def _format_markdown_table(rows):
+    cleaned = []
+    for row in rows or ():
+        if not isinstance(row, (list, tuple)):
+            continue
+        cells = [" ".join((str(cell) if cell is not None else "").replace("|", "｜").split()) for cell in row]
+        if any(cells):
+            cleaned.append(cells)
+    if len(cleaned) < 2:
+        return ""
+    width = max(len(row) for row in cleaned)
+    if width < 2:
+        return ""
+    normalized = [row + [""] * (width - len(row)) for row in cleaned]
+    header = "| " + " | ".join(normalized[0]) + " |"
+    divider = "| " + " | ".join("---" for _ in range(width)) + " |"
+    body = ["| " + " | ".join(row) + " |" for row in normalized[1:]]
+    return "\n".join([header, divider, *body])
+
+
+def _inside_any_bbox(bbox, boxes):
+    cx = (bbox[0] + bbox[2]) / 2.0
+    cy = (bbox[1] + bbox[3]) / 2.0
+    for bx0, by0, bx1, by1 in boxes:
+        if bx0 - 2 <= cx <= bx1 + 2 and by0 - 2 <= cy <= by1 + 2:
+            return True
+    return False
+
+
+def _order_pdf_blocks(items, page_width):
+    """双栏 PDF 按先左栏再右栏排序，跨栏标题与表格按纵向位置作为分带锚点。"""
+    if len(items) < 4 or not page_width or page_width <= 0:
+        return sorted(items, key=lambda item: (round(item[1], 1), round(item[0], 1)))
+    mid = page_width / 2.0
+    left_limit = page_width * 0.53
+    right_limit = page_width * 0.47
+    left_count = sum(1 for item in items if item[2] <= left_limit)
+    right_count = sum(1 for item in items if item[0] >= right_limit)
+    if left_count < 2 or right_count < 2 or (left_count + right_count) < len(items) * 0.6:
+        return sorted(items, key=lambda item: (round(item[1], 1), round(item[0], 1)))
+
+    spanning = sorted(
+        [item for item in items if item[2] > left_limit and item[0] < right_limit],
+        key=lambda item: (round(item[1], 1), round(item[0], 1)),
+    )
+    columnar = [item for item in items if item[2] <= left_limit or item[0] >= right_limit]
+
+    def sort_band(band):
+        left = sorted([it for it in band if (it[0] + it[2]) / 2.0 < mid],
+                      key=lambda item: (round(item[1], 1), round(item[0], 1)))
+        right = sorted([it for it in band if (it[0] + it[2]) / 2.0 >= mid],
+                       key=lambda item: (round(item[1], 1), round(item[0], 1)))
+        return [*left, *right]
+
+    ordered = []
+    lower_y = float("-inf")
+    for span in spanning:
+        band = [it for it in columnar if lower_y <= it[1] < span[1]]
+        ordered.extend(sort_band(band))
+        ordered.append(span)
+        lower_y = span[1]
+    tail = [it for it in columnar if it[1] >= lower_y]
+    ordered.extend(sort_band(tail))
+    return ordered
+
+
 def units(path, data, sha, db):
     rep = frozen(db, sha)
     if not rep and path.suffix.lower() == ".docx":
-        sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "backend"))
+        backend_dir = str(Path(__file__).resolve().parents[1] / "backend")
+        if backend_dir not in sys.path:
+            sys.path.insert(0, backend_dir)
         from app.document_representation.adapters.native_docx import NativeDocxAdapter
         from app.document_representation.domain import ParserInput, ParseOptions
         source = ParserInput(sha, sha, "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", path.name, "", data)
@@ -94,10 +162,38 @@ def units(path, data, sha, db):
             if doc.needs_pass:
                 raise RequestError("encrypted_pdf")
             for n, page in enumerate(doc, 1):
+                page_items = []
+                table_boxes = []
+                find_tables = getattr(page, "find_tables", None)
+                if callable(find_tables):
+                    try:
+                        found = find_tables()
+                        tables = getattr(found, "tables", None) or ()
+                    except Exception:
+                        tables = ()
+                    for table in tables:
+                        try:
+                            md = _format_markdown_table(table.extract())
+                            bbox = list(table.bbox)
+                        except Exception:
+                            continue
+                        if md and len(bbox) == 4:
+                            table_boxes.append(bbox)
+                            page_items.append((bbox[0], bbox[1], bbox[2], bbox[3], "table", md,
+                                               {"page": n, "bbox": bbox}))
                 blocks = page.get_text("blocks", sort=True)
-                content = [b for b in blocks if b[6] == 0 and b[4].strip()]
-                parts.extend(dict(kind="paragraph", text=b[4].strip(), locator={"page": n, "bbox":list(b[:4])}) for b in content)
-                if not content:
+                for b in blocks:
+                    if b[6] != 0 or not b[4].strip():
+                        continue
+                    bbox = list(b[:4])
+                    if table_boxes and _inside_any_bbox(bbox, table_boxes):
+                        continue
+                    page_items.append((bbox[0], bbox[1], bbox[2], bbox[3], "paragraph", b[4].strip(),
+                                       {"page": n, "bbox": bbox}))
+                page_width = getattr(getattr(page, "rect", None), "width", 0) or 0
+                ordered = _order_pdf_blocks(page_items, page_width)
+                parts.extend(dict(kind=item[4], text=item[5], locator=item[6]) for item in ordered)
+                if not ordered:
                     gaps.append(f"第 {n} 页需要 OCR")
             gaps.append("仅提取 PDF 文字，图表与版面仍需核对")
     else:
@@ -120,10 +216,20 @@ def units(path, data, sha, db):
     return parts, gaps, sha, sha
 
 
+_MARKDOWN_ESCAPE = re.compile(r'([\\`*_{}\[\]()#+!|^~=\->$])')
+
+
 def plain(value):
     # 原文另存原件。阅读页使用文字显示，禁用材料自带的嵌入、HTML 和外链。
+    # 关闭 quote 转义避免英文撇号先变成 &#x27; 再被转成 &\#x27;。
     import html
-    return re.sub(r'([\\`*_{}\[\]()#+!|^~=\->$])', r'\\\1', html.escape(value))
+    return _MARKDOWN_ESCAPE.sub(r'\\\1', html.escape(value, quote=False))
+
+
+def legacy_plain(value):
+    # 兼容既有历史库中使用 html.escape(quote=True) 落盘的旧文章校验。
+    import html
+    return _MARKDOWN_ESCAPE.sub(r'\\\1', html.escape(value, quote=True))
 
 
 def safe_name(title):
@@ -427,7 +533,7 @@ def scan(vault,inbox,legacy=None,settle_seconds=0,*,rename_generic=False,expecte
         fcntl.flock(lock,fcntl.LOCK_EX)
         moved = locations.load(vault)
         with open_inbox(inbox, expected_inbox) as inbox_fd, \
-                contextlib.closing(sqlite3.connect(inside(vault,".afr/intake.sqlite"))) as conn:
+                contextlib.closing(storage.connect(inside(vault, ".afr/intake.sqlite"))) as conn:
             conn.execute("CREATE TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY, stamp TEXT, sha TEXT, folder TEXT)")
             conn.execute("CREATE TABLE IF NOT EXISTS articles (sha TEXT PRIMARY KEY, folder TEXT NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS receipts (sha TEXT PRIMARY KEY, payload BLOB NOT NULL, evidence TEXT, reading TEXT, readable INTEGER)")

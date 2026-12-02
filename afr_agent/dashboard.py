@@ -7,7 +7,7 @@ import re
 import time
 from zoneinfo import ZoneInfo
 
-from . import knowledge, locations, reading_canvas, semantic
+from . import knowledge, locations, reading_canvas, semantic, workflow
 from .intake import digest, inside, plain, source_bytes
 from .library import RequestError
 from .questions import _write_projection
@@ -18,8 +18,20 @@ CHINA = ZoneInfo("Asia/Shanghai")
 ERRORS = {
     "codex_timeout": "模型调用超时",
     "codex_authentication": "Codex 登录未通过",
+    "codex_rate_limited": "模型限流或额度紧张",
+    "codex_context_too_large": "单次送入内容超出模型上下文上限",
+    "codex_unavailable": "未找到可用的 Codex 命令",
+    "invalid_codex_output": "模型返回格式无效",
     "codex_failed": "Codex 调用失败",
+    "antigravity_timeout": "Antigravity 模型调用超时",
+    "antigravity_authentication": "Antigravity 登录未通过",
+    "antigravity_rate_limited": "Antigravity 模型限流或额度紧张",
+    "antigravity_context_too_large": "单次送入内容超出 Antigravity 上下文上限",
+    "antigravity_unavailable": "未找到可用的 Antigravity CLI 命令或模型",
+    "invalid_antigravity_output": "Antigravity 返回格式无效",
+    "antigravity_failed": "Antigravity 调用失败",
     "review_requires_human": "校读后仍有内容需要判断",
+    "knowledge_concurrent_conflict": "知识策展并发冲突，正在自动重合并",
     "local_io_failed": "读写失败",
 }
 
@@ -47,18 +59,87 @@ def _duration(start, end):
     return f"{minutes} 分 {seconds} 秒" if minutes else f"{seconds} 秒"
 
 
-def _phase(row, moments, active, now):
+_ROLE_LABELS = {
+    "outline": "全局主线扫描",
+    "source_topics": "初稿萃取",
+    "reader": "初稿萃取",
+    "reviewer": "独立校读",
+    "repair": "局部修复",
+    "repair_second": "二次修复",
+    "reviewer_after_repair": "局部复核",
+    "reviewer_after_second_repair": "二次局部复核",
+    "source_first_boundary_repair": "边界微调",
+    "source_resegment": "分区重划",
+    "source_resegment_second": "二次重划",
+    "source_local_boundary_repair": "局部边界修复",
+}
+
+
+def _article_progress_detail(vault, sha):
+    try:
+        raw = json.loads(source_bytes(inside(vault, f".afr/analysis/{sha}/progress.json")))
+    except (FileNotFoundError, ValueError, OSError, RequestError):
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    role = raw.get("role", "")
+    role_text = _ROLE_LABELS.get(role) or ("局部复核" if "reviewer" in role else "局部修复" if "repair" in role else "")
+    part = raw.get("partition")
+    total = raw.get("total_partitions")
+    if role == "outline":
+        return role_text
+    if type(total) is int and total > 1 and type(part) is int and part >= 1:
+        return f"第 {part}/{total} 分区 · {role_text}" if role_text else f"第 {part}/{total} 分区"
+    return role_text
+
+
+def _knowledge_progress_detail(vault):
+    try:
+        state_dir = inside(vault, knowledge.STATE)
+    except RequestError:
+        return ""
+    if not state_dir.is_dir():
+        return ""
+    now = time.time()
+    details = []
+    candidates = sorted(
+        (p for p in state_dir.glob("progress*.json") if p.is_file()),
+        key=lambda p: p.stat().st_mtime,
+        reverse=True,
+    )
+    for path in candidates:
+        try:
+            raw = json.loads(source_bytes(path))
+        except (FileNotFoundError, ValueError, OSError, RequestError):
+            continue
+        if not isinstance(raw, dict):
+            continue
+        updated = raw.get("updated_at")
+        if isinstance(updated, (int, float)) and updated > 0 and now - updated > 900:
+            continue
+        detail = raw.get("detail")
+        if isinstance(detail, str) and detail.strip():
+            details.append(plain(detail))
+    if not details:
+        return ""
+    if len(details) == 1:
+        return details[0]
+    return f"{len(details)} 路策展并行：" + " / ".join(details[:4])
+
+
+def _phase(row, moments, active, now, *, vault=None):
     if row["phase"] == "ready":
         return "白板可读"
     if row["sha256"] in active:
-        return "正在整理或校读"
+        detail = _article_progress_detail(vault, row["sha256"]) if vault is not None else ""
+        return f"正在整理或校读（{detail}）" if detail else "正在整理或校读"
     error = row["error"]
     if error == "local_only":
         return "已收录原文，等待研读许可"
     if error:
         reason = ERRORS.get(error, f"处理遇到问题（{plain(error)}）")
         retry = row["next_at"]
-        if retry and row["attempts"] < 3:
+        if retry and row["attempts"] < workflow.RETRY_LIMIT:
             return f"{reason}，原文已保留，" + (f"{_clock(retry)}后重试" if retry > now else "等待重试")
         return f"{reason}，原文已保留，待处理"
     if moments.get("article_started") is not None:
@@ -192,11 +273,16 @@ def _receipt_line(vault, result):
 
 
 def render(vault, db, active=(), warning=None, *, as_canvas=False):
-    posted = db.execute("""SELECT b.*,e.at AS published FROM workflow_events e
+    posted = db.execute("""SELECT b.rowid AS batch_rowid, b.*, e.at AS published FROM workflow_events e
         JOIN knowledge_batches b ON b.scope=e.scope WHERE e.kind='knowledge_finished'
         ORDER BY e.at DESC,e.id DESC LIMIT 1""").fetchone()
-    current = db.execute("""SELECT * FROM knowledge_batches WHERE state IN ('working','pending','needs_retry')
-        ORDER BY CASE WHEN state='working' THEN 0 ELSE 1 END, rowid DESC LIMIT 1""").fetchone()
+    posted_rowid = posted["batch_rowid"] if posted else -1
+    current = db.execute("""SELECT * FROM knowledge_batches
+        WHERE state='working'
+           OR (state='pending' AND attempts < ?)
+           OR (state IN ('pending','needs_retry') AND rowid > ?)
+        ORDER BY CASE WHEN state='working' THEN 0 ELSE 1 END, rowid DESC LIMIT 1""",
+        (workflow.RETRY_LIMIT, posted_rowid)).fetchone()
     result = json.loads(posted["result"]) if posted else {}
     active_result = json.loads(current["result"]) if current else {}
     scopes = set(result.get("new_versions", ()))
@@ -258,7 +344,7 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False):
         if as_canvas and row["phase"] == "ready":
             board = _signed_board(vault, sha, row["folder"], board)
         moments = dict(db.execute("SELECT kind,min(at) FROM workflow_events WHERE scope=? GROUP BY kind", (sha,)))
-        status = _phase(row, moments, active, now)
+        status = _phase(row, moments, active, now, vault=vault)
         if row["phase"] == "ready" and inside(vault, board).is_file():
             signed = moments.get("article_signed")
             indexed = moments.get("article_indexed") if row["indexed"] else None
@@ -271,7 +357,7 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False):
             status = "已签发，白板文件待核对"
             blocked += 1
         elif (sha in active or not row["error"]
-              or row["next_at"] and row["attempts"] < 3 and row["error"] != "local_only"):
+              or row["next_at"] and row["attempts"] < workflow.RETRY_LIMIT and row["error"] != "local_only"):
             pending += 1
         else:
             blocked += 1
@@ -282,8 +368,9 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False):
     if warning:
         label = "投放目录需要重新核对，当前只收录原文"
     elif current and current["state"] == "working":
-        label = "正在整理知识总结"
-    elif current and current["state"] == "pending" and current["attempts"] < 3:
+        kb_detail = _knowledge_progress_detail(vault)
+        label = f"正在整理知识总结（{kb_detail}）" if kb_detail else "正在整理知识总结"
+    elif current and current["state"] == "pending" and current["attempts"] < workflow.RETRY_LIMIT:
         next_at = current["next_at"]
         reason = ERRORS.get(current["error"], "知识总结暂未完成")
         label = f"{reason} · {_clock(next_at)}后重试" if next_at > now else f"{reason} · 等待重试"
@@ -435,6 +522,14 @@ def refresh_canvas(vault, *, active=(), warning=None):
         for sha, prior in ready:
             folder = locations.resolve(prior, mapping)
             signed_boards[folder] = _signed_board(vault, sha, prior, f"{folder}/文章白板.canvas")
+            if folder not in categories:
+                try:
+                    review_meta = semantic.read_json(semantic.receipt(vault, sha, "review"))
+                    suggested = review_meta.get("suggested_domain")
+                    if isinstance(suggested, str) and suggested in reading_canvas.AREAS:
+                        categories[folder] = suggested
+                except (RequestError, OSError):
+                    pass
         pages = reading_canvas.archive_pages(vault, categories, knowledge._text_node,
                                              knowledge._json_bytes, knowledge._card_height, signed_boards=signed_boards)
         pages[reading_canvas.HOME] = home

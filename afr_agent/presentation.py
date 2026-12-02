@@ -12,7 +12,7 @@ from pathlib import Path
 import re
 import unicodedata
 
-from . import locations
+from . import locations, storage
 from .board_style import ROOT_COLOR, branch_color as pastel_branch_color
 from .intake import digest, inside, plain, exclusive_json, source_bytes
 from .library import RequestError
@@ -68,7 +68,7 @@ def card_body(evidence, group, *, preview=False):
     return "固定原文摘录\n\n" + excerpt, number
 
 
-def supplement_card_text(text, evidence, group, supplement, *, archive=False):
+def supplement_card_text(text, evidence, group, supplement, *, archive=False, escape=plain):
     """替换旧签发卡的摘录正文与回源位置，保留原有标题和分组。"""
     previous, prior_number = card_body(evidence, group)
     summary = supplement["summary"]
@@ -76,21 +76,21 @@ def supplement_card_text(text, evidence, group, supplement, *, archive=False):
         summary = re.sub(r"^(.+?[。！？]+[”’」』）】]*)(?=\S)", r"\1\n\n", summary, count=1)
     old_source = f"[[{evidence['folder']}/固定原文.md#^e{prior_number}|查看原文]]"
     new_source = f"[[{evidence['folder']}/固定原文.md#^e{supplement['evidence_number']}|查看原文]]"
-    if text.count(plain(previous)) != 1 or text.count(old_source) != 1:
+    if text.count(escape(previous)) != 1 or text.count(old_source) != 1:
         raise RequestError("article_publication_changed")
-    return text.replace(plain(previous), plain(summary), 1).replace(old_source, new_source, 1)
+    return text.replace(escape(previous), escape(summary), 1).replace(old_source, new_source, 1)
 
 
-def board(evidence, groups, preview=False, *, layout=None):
+def board(evidence, groups, preview=False, *, layout=None, escape=plain):
     if layout in (ARCHIVE_BOARD_LAYOUT, PASTEL_ARCHIVE_BOARD_LAYOUT):
         pastel = layout == PASTEL_ARCHIVE_BOARD_LAYOUT
         return _archive_columns_board(evidence, groups, preview,
                                       palette=pastel_branch_color if pastel else branch_color,
-                                      root_color=ROOT_COLOR if pastel else COLORS[0])
+                                      root_color=ROOT_COLOR if pastel else COLORS[0], escape=escape)
 
     relative = evidence["folder"]
     caption = "原文结构 · 可先阅读" if preview else "文章思维导图"
-    root_text = f"### {plain(evidence['title'])}\n\n{caption}"
+    root_text = f"### {escape(evidence['title'])}\n\n{caption}"
     root_text += f"\n\n[[{relative}/固定原文.md|固定原文]] · [[{relative}/原件{evidence['suffix']}|原件]]"
     if evidence["gaps"]:
         root_text += "\n\n保留读取缺口，详见固定原文。"
@@ -117,7 +117,7 @@ def board(evidence, groups, preview=False, *, layout=None):
             source = f"{relative}/固定原文.md#^e{cite}"
             reading = source if preview else f"{relative}/完整阅读.md#^topic-{number}"
             label = group["title"].replace("|", "｜").replace("[", "［").replace("]", "］")
-            text = f"### [[{reading}|{plain(label)}]]\n\n{plain(summary)}\n\n[[{source}|查看原文]]"
+            text = f"### [[{reading}|{escape(label)}]]\n\n{escape(summary)}\n\n[[{source}|查看原文]]"
             lines = math.ceil(text_width(label) / 30) + math.ceil(text_width(summary) / 37)
             height = max(215, 145 + (lines + summary.count("\n")) * 38)
             child = f"t{number}"
@@ -125,7 +125,7 @@ def board(evidence, groups, preview=False, *, layout=None):
             connect(key, child, color)
             y += height + 50
         branch_height = max(125, 70 + math.ceil(text_width(branch) / 15) * 36)
-        card(key, "### " + plain(branch), 530, (start_y + y - branch_height - 50) // 2, 280, branch_height, color)
+        card(key, "### " + escape(branch), 530, (start_y + y - branch_height - 50) // 2, 280, branch_height, color)
         connect("article", key, color)
         y += 60
     root_height = max(285, 200 + math.ceil(text_width(evidence["title"]) / 24) * 38)
@@ -146,7 +146,7 @@ def article_card_height(title, summary, width, *, chapter_label=""):
     return max(220, height)
 
 
-def _archive_columns_board(evidence, groups, preview, *, palette, root_color):
+def _archive_columns_board(evidence, groups, preview, *, palette, root_color, escape=plain):
     # 章节按初次出现排列，同一章节的卡片保持原稿顺序。
     topics_by_branch = defaultdict(list)
     for number, group in enumerate(groups, 1):
@@ -190,13 +190,13 @@ def _archive_columns_board(evidence, groups, preview, *, palette, root_color):
                           toNode=child, toSide="top", toEnd="none", color=color))
 
     def route(row):
-        return " · ".join(dict.fromkeys(plain(branch) for branch, _, _, _ in row))
+        return " · ".join(dict.fromkeys(escape(branch) for branch, _, _, _ in row))
 
     first = evidence["parts"][0] if evidence["parts"] else None
     title = evidence["title"]
     if first and (first["kind"] == "title" or (first["kind"] == "heading" and first["text"].startswith("# "))):
         title = " ".join(first["text"].lstrip("# ").split()) or title
-    title = plain(title)
+    title = escape(title)
     caption = "原文结构 · 可先阅读" if preview else "文章思维导图"
     links = f"[[{fixed_source}|固定原文]] · [[{relative}/原件{evidence['suffix']}|原件]]"
     if not preview:
@@ -238,7 +238,7 @@ def _archive_columns_board(evidence, groups, preview, *, palette, root_color):
             width = lane_count * card_width + (lane_count - 1) * column_gap
             branch_key = f"branch-{branch_index}"
             height = 48 + 34 * _wrapped_lines(branch, (width - 52) // 10)
-            card(branch_key, f"### {plain(branch)}", x, first_top, width, height, palette(branch_index))
+            card(branch_key, f"### {escape(branch)}", x, first_top, width, height, palette(branch_index))
             connect(guide, branch_key, palette(branch_index))
             branch_nodes[branch_index] = (branch_key, first_top + height + card_gap)
         for column, (branch, topics, branch_index, continued) in enumerate(row):
@@ -249,14 +249,14 @@ def _archive_columns_board(evidence, groups, preview, *, palette, root_color):
                 summary, cite = card_body(evidence, group, preview=preview)
                 source = f"{fixed_source}#^e{cite}"
                 reading = source if preview else f"{full_reading}#^topic-{number}"
-                label = plain(group["title"].replace("|", "｜").replace("[", "［").replace("]", "］"))
+                label = escape(group["title"].replace("|", "｜").replace("[", "［").replace("]", "］"))
                 # 较长摘要把第一句单独成段，保留其余原句与模型已有的段落。
                 if len(summary) > 105 and "\n" not in summary:
                     summary = re.sub(r"^(.+?[。！？]+[”’」』）】]*)(?=\S)", r"\1\n\n", summary, count=1)
-                topic_text = f"### [[{reading}|{label}]]\n\n{plain(summary)}\n\n[[{source}|查看原文]]"
+                topic_text = f"### [[{reading}|{label}]]\n\n{escape(summary)}\n\n[[{source}|查看原文]]"
                 chapter = ""
-                if parent == guide and (continued or plain(branch).strip() != label.strip()):
-                    chapter = plain(branch) + ("（续）" if continued else "")
+                if parent == guide and (continued or escape(branch).strip() != label.strip()):
+                    chapter = escape(branch) + ("（续）" if continued else "")
                     topic_text = f"**{chapter}**\n\n{topic_text}"
                 key = f"t{number}"
                 height = article_card_height(group["title"], summary, card_width, chapter_label=chapter)
@@ -275,7 +275,7 @@ def evidence_for(vault, identifier):
     db=inside(vault,".afr/intake.sqlite")
     if not db.exists():
         raise RequestError("not_found")
-    with contextlib.closing(sqlite3.connect(db.as_uri()+"?mode=ro",uri=True)) as conn:
+    with contextlib.closing(storage.connect(db, readonly=True)) as conn:
         row=conn.execute("SELECT a.folder,r.evidence,r.reading FROM articles a JOIN receipts r ON r.sha=a.sha WHERE a.sha=?",(identifier,)).fetchone()
     if not row:
         raise RequestError("not_found")
@@ -327,12 +327,12 @@ def publish(vault, identifier, plan):
     return {"sha256": identifier, "state": "draft", "draft_sha256": draft_sha, "topics": len(groups)}
 
 
-def topic_section(evidence, number, group, *, include_source_text=False):
-    lines = [f"## {plain(group['title'])}", plain(group["argument"]), f"^topic-{number}", "### 原文依据"]
+def topic_section(evidence, number, group, *, include_source_text=False, escape=plain):
+    lines = [f"## {escape(group['title'])}", escape(group["argument"]), f"^topic-{number}", "### 原文依据"]
     for index in range(group["start"], group["end"] + 1):
         lines.append(f"[[{evidence['folder']}/固定原文.md#^e{index}|原文第 {index} 段]]")
         if include_source_text:
-            original = plain(evidence["parts"][index - 1]["text"])
+            original = escape(evidence["parts"][index - 1]["text"])
             lines.append("\n".join("> " + line for line in original.splitlines()))
     return "\n\n".join(lines)
 
@@ -385,7 +385,7 @@ def reading_chapters(evidence, groups):
             (starts[index * len(starts) // MAX_READING_CHAPTERS] for index in range(MAX_READING_CHAPTERS))}
 
 
-def chapter_topic_section(evidence, number, group, *, chapter=None, canvas_path=None):
+def chapter_topic_section(evidence, number, group, *, chapter=None, canvas_path=None, escape=plain):
     if group["argument"] == ORIGINAL_ARGUMENT:
         parts = evidence["parts"][group["start"] - 1:group["end"]]
         body = []
@@ -402,7 +402,7 @@ def chapter_topic_section(evidence, number, group, *, chapter=None, canvas_path=
     else:
         prose = group["argument"].strip()
     prose = prose.replace("\r\n", "\n").replace("\r", "\n")
-    first, separation, remaining = plain(prose).partition("\n\n")
+    first, separation, remaining = escape(prose).partition("\n\n")
     anchored = f"{first.rstrip()} ^topic-{number}{separation}{remaining}"
     if group.get("viewpoints"):
         source = f"{evidence['folder']}/固定原文.md"
@@ -410,14 +410,14 @@ def chapter_topic_section(evidence, number, group, *, chapter=None, canvas_path=
         for record in group["viewpoints"]:
             origin = {"reported_fact": "来源陈述", "interpretation": "解释", "forecast": "预测",
                       "recommendation": "建议", "uncertainty": "不确定性"}[record["kind"]]
-            anchored += f"\n\n**{plain(record['judgment'])}** · {plain(record['speaker'])}（{origin}）"
+            anchored += f"\n\n**{escape(record['judgment'])}** · {escape(record['speaker'])}（{origin}）"
             for label, field in (("依据", "grounds"), ("适用条件", "conditions")):
                 if record[field]:
-                    items = "；".join(plain(item) for item in record[field])
+                    items = "；".join(escape(item) for item in record[field])
                     anchored += f"\n\n**{label}**　{items}"
             for citation in record["evidence"]:
                 anchor = citation["number"]
-                quote = plain(" ".join(citation["quote"].split()))
+                quote = escape(" ".join(citation["quote"].split()))
                 anchored += f"\n\n> {quote} · [[{source}#^e{anchor}|原文第 {anchor} 段]]"
         anchored += f"\n\n[[{canvas}|返回文章白板]]"
     return f"<!-- AFR:TOPIC:{number} -->\n\n{anchored}\n\n<!-- /AFR:TOPIC:{number} -->"
@@ -468,8 +468,13 @@ def _publish_reviewed(vault, identifier):
         from .article_argument_boards import linked_text, project
         from .questions import _write_projection
 
-        if reading.exists() and source_bytes(reading).decode("utf-8") != text:
-            raise RequestError("user_edit_conflict")
+        if reading.exists():
+            try:
+                saved_reading = source_bytes(reading).decode("utf-8")
+            except UnicodeError:
+                raise RequestError("user_edit_conflict") from None
+            if saved_reading != text:
+                raise RequestError("user_edit_conflict")
         saved_canvas = canvas_bytes = None
         if canvas.exists():
             try:

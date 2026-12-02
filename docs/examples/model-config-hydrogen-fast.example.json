@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "comment": "全 Google Antigravity CLI 极速高质配置：四个角色统一使用 Gemini 4 Hydrogen (High)，兼顾高吞吐速度与严密推理。使用前请放在投放目录与 Obsidian 库之外并执行 chmod 600。",
+  "default": {
+    "runtime": "antigravity",
+    "model": "gemini-4-hydrogen",
+    "effort": "high"
+  },
+  "roles": {
+    "article_reader": {
+      "runtime": "antigravity",
+      "model": "gemini-4-hydrogen",
+      "effort": "high"
+    },
+    "article_reviewer": {
+      "runtime": "antigravity",
+      "model": "gemini-4-hydrogen",
+      "effort": "high"
+    },
+    "knowledge_propose": {
+      "runtime": "antigravity",
+      "model": "gemini-4-hydrogen",
+      "effort": "high"
+    },
+    "knowledge_review": {
+      "runtime": "antigravity",
+      "model": "gemini-4-hydrogen",
+      "effort": "high"
+    }
+  }
+}

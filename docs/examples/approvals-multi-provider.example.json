@@ -1,0 +1,7 @@
+{
+  "destinations": [
+    "OpenAI Codex",
+    "Google Antigravity"
+  ],
+  "allow_new_articles": true
+}

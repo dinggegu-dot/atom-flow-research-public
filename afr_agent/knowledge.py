@@ -11,7 +11,7 @@ import re
 import sqlite3
 import unicodedata
 
-from . import knowledge_hierarchy, locations, reading_canvas, semantic
+from . import knowledge_hierarchy, locations, reading_canvas, runtime, semantic, storage
 from .board_style import ROOT_COLOR, branch_color
 from .codex import measured, run_structured
 from .intake import digest, exclusive_json, inside, plain, source_bytes, source_day
@@ -103,6 +103,15 @@ TOPIC = _object({"topic_id": STRING, "object": STRING, "dimension": STRING,
 SCHEMA = _object({"topics": _array(TOPIC)})
 PROPOSE = "第一轮。先查跨篇候选，再遍历篇内卡补漏。围绕具体对象和维度找有出处的新进展，单篇可建立值得持续跟踪的主题。最多 18 个主题，每主题最多 24 条事件。"
 REVIEW = "第二轮。对照固定片段独立校读，另查候选遗漏。草案为空时仍逐组检查证据。最多 18 个主题，每主题最多 24 条事件。"
+FIELD_LIMITS_NOTE = (
+    "字段长度与格式约束（超限或格式错误会被系统拒收）："
+    "object、dimension、origin、headline、reading_branches.title、arguments.title 各不超过 100 字；"
+    "main_judgment 不超过 120 字；follow_up、arguments.scope 不超过 160 字；"
+    "overview、change_summary、to_verify 不超过 180 字；quote 为 4–220 字且须为给定原文连续片段；"
+    "context、estimate、reading_branches.reason、arguments.reason 各不超过 260 字；claim 不超过 500 字；"
+    "上述字段均使用单行文本，不含换行符；date 仅接受 YYYY、YYYY-MM、YYYY-MM-DD 或空串；"
+    "ref 留空或匹配 r-[a-z0-9-]+；relation=新增 时 related_event 留空，其余关系须填 related_event 且 supersedes 留空。"
+)
 BEGIN = "<!-- AFR:KNOWLEDGE:BEGIN -->"
 END = "<!-- AFR:KNOWLEDGE:END -->"
 
@@ -245,12 +254,15 @@ def _signed_reading_viewpoints(records, group, parts):
             yield {**record, "evidence": citations}
 
 
-def _card_excerpts(card, group, parts, match_terms, viewpoints):
+def _card_excerpts(card, group, parts, match_terms, viewpoints, *, batch_size=10):
     terms = {term: 1 for term in _lead_terms(card["summary"]) if len(term) >= 3}
     terms.update({term: 3 for term in _lead_terms(card["title"]) if len(term) >= 3})
     terms.update({term: 7 for term in match_terms})
     covered = {citation["number"] for record in viewpoints for citation in record["evidence"]}
-    budget = 250 if match_terms else 120
+    if match_terms:
+        budget = 420 if batch_size <= 3 else (320 if batch_size <= 6 else 250)
+    else:
+        budget = 360 if batch_size <= 2 else (240 if batch_size <= 5 else 120)
     ranked = []
     for number in range(group["start"], group["end"] + 1):
         raw = parts[number - 1]["text"]
@@ -265,7 +277,7 @@ def _card_excerpts(card, group, parts, match_terms, viewpoints):
 
 
 def _allocate_card_details(entries, remaining):
-    # 各来源每轮都有机会补一项。先给可见卡一段可引用的原文，再加入完整签发观点和辅助段。
+    # 各来源每轮都有机会补一项。有签发观点的卡优先分配观点，再补辅助原文段，保证每来源都可引用。
     for position in range(3):
         queues = [iter(source[position]) for source in entries]
         while queues:
@@ -286,7 +298,9 @@ def _allocate_card_details(entries, remaining):
 def _article_payload(vault, scope):
     # 留出历史摘要、跨篇候选和独立校读时的提案空间。
     article_budget = 64_000
-    directory_share = 25_000 // len(scope)
+    batch_size = len(scope)
+    directory_share = 25_000 // batch_size
+    summary_limit = 240 if batch_size <= 3 else (180 if batch_size <= 6 else 120)
     records = []
     cards = {}
     sources = {}
@@ -300,7 +314,7 @@ def _article_payload(vault, scope):
             supplement = supplements.get(number)
             summary = supplement["summary"] if supplement else card_body(evidence, group)[0]
             all_cards.append({
-                "id": number, "title": _short(group["title"], 100), "summary": _short(summary, 120),
+                "id": number, "title": _short(group["title"], 100), "summary": _short(summary, summary_limit),
                 "paragraphs": [group["start"], group["end"]], "evidence": [],
             })
         article_cards = _card_directory(all_cards, directory_share)
@@ -339,13 +353,18 @@ def _article_payload(vault, scope):
             number = card["id"]
             group = plan["groups"][number - 1]
             viewpoints = list(_signed_reading_viewpoints(signed[number], group, parts))
-            excerpts = _card_excerpts(card, group, parts, clues[sha, number], viewpoints)
-            first.extend((card, "evidence", item) for item in excerpts[:1])
-            extra.extend((card, "evidence", item) for item in excerpts[1:])
+            excerpts = _card_excerpts(card, group, parts, clues[sha, number], viewpoints, batch_size=batch_size)
             if signed[number]:
                 card["viewpoints"] = []
                 card["omitted_viewpoints"] = len(signed[number])
-                preferred.extend((card, "viewpoints", item) for item in viewpoints)
+                if viewpoints:
+                    first.append((card, "viewpoints", viewpoints[0]))
+                    preferred.extend((card, "viewpoints", item) for item in viewpoints[1:])
+                    preferred.extend((card, "evidence", item) for item in excerpts[:1])
+                    extra.extend((card, "evidence", item) for item in excerpts[1:])
+                    continue
+            first.extend((card, "evidence", item) for item in excerpts[:1])
+            extra.extend((card, "evidence", item) for item in excerpts[1:])
         entries.append((first, preferred, extra))
 
     # 每次追加按完整 JSON 大小扣费，并预留每卡的省略提示。
@@ -450,16 +469,66 @@ def _topic_id(subject, dimension):
     return "k-" + semantic.fingerprint([_normalized(subject), _normalized(dimension)])[:24]
 
 
-def _validated_event(event, pointers, prior_events):
+def _clean_single_line(value):
+    return " ".join(value.split()) if isinstance(value, str) else value
+
+
+def _normalize_event_fields(event):
+    if not isinstance(event, dict):
+        return event
+    cleaned = dict(event)
+    for key in ("origin", "claim", "date", "supersedes", "related_event", "ref", "viewpoint_id",
+                *EVENT_CARD_FIELDS):
+        if key in cleaned and isinstance(cleaned[key], str):
+            cleaned[key] = _clean_single_line(cleaned[key])
+    return cleaned
+
+
+def _normalize_topic_fields(topic):
+    if not isinstance(topic, dict):
+        return topic
+    cleaned = dict(topic)
+    for key in ("topic_id", "object", "dimension", *TOPIC_CARD_FIELDS):
+        if key in cleaned and isinstance(cleaned[key], str):
+            cleaned[key] = _clean_single_line(cleaned[key])
+    if isinstance(cleaned.get("reading_branches"), list):
+        branches = []
+        for branch in cleaned["reading_branches"]:
+            if not isinstance(branch, dict):
+                branches.append(branch)
+                continue
+            item = dict(branch)
+            for key in ("title", "reason"):
+                if key in item and isinstance(item[key], str):
+                    item[key] = _clean_single_line(item[key])
+            if isinstance(item.get("arguments"), list):
+                args = []
+                for argument in item["arguments"]:
+                    if not isinstance(argument, dict):
+                        args.append(argument)
+                        continue
+                    normalized_arg = dict(argument)
+                    for key in ("title", "reason", "scope"):
+                        if key in normalized_arg and isinstance(normalized_arg[key], str):
+                            normalized_arg[key] = _clean_single_line(normalized_arg[key])
+                    args.append(normalized_arg)
+                item["arguments"] = args
+            branches.append(item)
+        cleaned["reading_branches"] = branches
+    return cleaned
+
+
+def _validated_event_with_reason(event, pointers, prior_events):
+    event = _normalize_event_fields(event)
     fields = set(EVENT["properties"])
-    if (not isinstance(event, dict)
-            or not fields - EVENT_CARD_FIELDS.keys() - EVENT_RELATION_FIELDS <= set(event) <= fields
-            or any(not _bounded_string(event.get(key, ""), size, empty=True)
-                   for key, size in EVENT_CARD_FIELDS.items())):
-        raise RequestError("invalid_knowledge_event")
+    if not isinstance(event, dict) or not fields - EVENT_CARD_FIELDS.keys() - EVENT_RELATION_FIELDS <= set(event) <= fields:
+        return None, "invalid_event_schema"
+    for key, size in EVENT_CARD_FIELDS.items():
+        if not _bounded_string(event.get(key, ""), size, empty=True):
+            return None, f"event_field_invalid:{key}"
     if (not isinstance(event["sha256"], str) or type(event["topic_id"]) is not int
             or type(event["evidence_number"]) is not int):
-        raise RequestError("invalid_knowledge_event")
+        return None, "invalid_source_pointer"
     pointer = (event["sha256"], event["topic_id"], event["evidence_number"])
     supplied = pointers.get(pointer)
     if supplied is None and event["topic_id"] == 0:
@@ -470,133 +539,263 @@ def _validated_event(event, pointers, prior_events):
             pointer, supplied = matches[0]
             event = {**event, "topic_id": pointer[1]}
     if supplied is None:
-        raise RequestError("invalid_knowledge_event")
+        return None, "invalid_source_pointer"
     article_title, excerpt, *extra = supplied
     viewpoint_id = event.get("viewpoint_id", "")
     signed_quotes = extra[0] if extra else {}
-    if (not _bounded_string(event["quote"], 220) or len(event["quote"]) < 4
-            or " … " in event["quote"] or event["quote"] not in " ".join(excerpt.split())
-            or not _bounded_string(event["claim"], 500)
-            or not _bounded_string(event["origin"], 100, empty=True)
-            or event["independence"] not in INDEPENDENCE
-            or event["stage"] not in STAGES or event["kind"] not in KINDS
-            or not _valid_date(event["date"])
-            or not _bounded_string(event["supersedes"], 64, empty=True)
-            or event["supersedes"] and (event["supersedes"] not in prior_events
-                                        or event["kind"] not in ("更正", "撤回"))
-            or event.get("relation", "新增") not in RELATIONS
-            or not _bounded_string(viewpoint_id, 26, empty=True)
-            or viewpoint_id and not any(event["quote"] in " ".join(quote.split())
-                                        for quote in signed_quotes.get(viewpoint_id, ()))
-            or not _bounded_string(event.get("related_event", ""), 64, empty=True)
-            or not _bounded_string(event.get("ref", ""), 40, empty=True)
-            or event.get("ref") and not re.fullmatch(r"r-[a-z0-9-]+", event["ref"])):
-        raise RequestError("invalid_knowledge_event")
+    if not _bounded_string(event["quote"], 220) or len(event["quote"]) < 4 or " … " in event["quote"]:
+        return None, "quote_length_or_format_invalid"
+    if event["quote"] not in " ".join(excerpt.split()):
+        return None, "quote_not_in_source"
+    if not _bounded_string(event["claim"], 500):
+        return None, "event_field_invalid:claim"
+    if not _bounded_string(event["origin"], 100, empty=True):
+        return None, "event_field_invalid:origin"
+    if event["independence"] not in INDEPENDENCE or event["stage"] not in STAGES or event["kind"] not in KINDS:
+        return None, "invalid_event_enum"
+    if not _valid_date(event["date"]):
+        return None, "invalid_date"
+    if not _bounded_string(event["supersedes"], 64, empty=True):
+        return None, "invalid_supersedes"
+    if event["supersedes"] and (event["supersedes"] not in prior_events or event["kind"] not in ("更正", "撤回")):
+        return None, "invalid_supersedes"
+    if event.get("relation", "新增") not in RELATIONS:
+        return None, "invalid_event_enum"
+    if not _bounded_string(viewpoint_id, 26, empty=True):
+        return None, "invalid_viewpoint_id"
+    if viewpoint_id and not any(event["quote"] in " ".join(quote.split())
+                                for quote in signed_quotes.get(viewpoint_id, ())):
+        return None, "viewpoint_quote_mismatch"
+    if not _bounded_string(event.get("related_event", ""), 64, empty=True):
+        return None, "invalid_related_event"
+    if not _bounded_string(event.get("ref", ""), 40, empty=True) or (
+            event.get("ref") and not re.fullmatch(r"r-[a-z0-9-]+", event["ref"])):
+        return None, "invalid_ref_format"
     if event["independence"] == "独立" and not _normalized(event["origin"]):
-        raise RequestError("invalid_knowledge_event")
+        return None, "missing_independent_origin"
     stable_fields = [*pointer, event["stage"], event["kind"], event["date"], _normalized(event["claim"])]
     if event.get("relation") in EVIDENCE_RELATIONS:
         stable_fields.extend((_normalized(event["origin"]), _normalized(event["quote"])))
-    return {**event, "id": "e-" + semantic.fingerprint(stable_fields)[:24], "article_title": article_title}
+    return {**event, "id": "e-" + semantic.fingerprint(stable_fields)[:24], "article_title": article_title}, None
+
+
+def _validated_event(event, pointers, prior_events):
+    validated, _ = _validated_event_with_reason(event, pointers, prior_events)
+    if validated is None:
+        raise RequestError("invalid_knowledge_event")
+    return validated
+
+
+def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=None):
+    """逐条校验并精准隔离单条坏事件及其失效依赖，避免单条格式失误拖垮整条主题。"""
+    issues = []
+    seen_refs = set()
+    usable_refs = set()
+    for index, raw in enumerate(raw_events, 1):
+        if isinstance(raw, dict):
+            ref = _clean_single_line(raw.get("ref", ""))
+            if ref:
+                if not isinstance(ref, str) or ref in seen_refs:
+                    issues.append({"event_index": index, "reason": "duplicate_ref"})
+                    continue
+                seen_refs.add(ref)
+                usable_refs.add(ref)
+    available = set(permitted).union(usable_refs)
+
+    candidates = []
+    seen_ids = set()
+    used_refs = set()
+    for index, raw in enumerate(raw_events, 1):
+        if isinstance(raw, dict):
+            ref = _clean_single_line(raw.get("ref", ""))
+            if ref and ref in used_refs:
+                continue
+        validated, reason = _validated_event_with_reason(raw, pointers, available)
+        if validated is None:
+            issues.append({"event_index": index, "reason": reason})
+            continue
+        if validated["id"] in seen_ids:
+            issues.append({"event_index": index, "reason": "duplicate_event_id"})
+            continue
+        seen_ids.add(validated["id"])
+        if validated.get("ref"):
+            used_refs.add(validated["ref"])
+        candidates.append((index, validated))
+
+    while True:
+        lookup = {**permitted, **{event["ref"]: event for _, event in candidates if event.get("ref")}}
+        support_origins = defaultdict(set)
+        for _, event in candidates:
+            if event.get("relation") == "佐证" and (target := lookup.get(event.get("related_event", ""))):
+                support_origins[target["id"]].add(_normalized(event["origin"]))
+        kept = []
+        targets = {}
+        removed = False
+        for index, event in candidates:
+            relation = event.get("relation", "新增")
+            related = event.get("related_event", "")
+            supersedes = event["supersedes"]
+            if ((bool(related) != (relation != "新增"))
+                    or related and supersedes
+                    or relation in ("进展", "分歧") and event["kind"] in ("更正", "撤回")
+                    or relation == "转载" and event["independence"] != "转载"
+                    or relation == "佐证" and event["independence"] != "独立"
+                    or "relation" in event and event["independence"] == "转载" and relation != "转载"):
+                issues.append({"event_index": index, "reason": "invalid_relation_fields"})
+                removed = True
+                continue
+            reference = related or supersedes
+            if reference:
+                target = lookup.get(reference)
+                if (target is None or target["id"] == event["id"]
+                        or target["independence"] == "转载"
+                        or target.get("relation") in EVIDENCE_RELATIONS
+                        or reference not in permitted and eligible_sources is not None
+                        and target["id"] not in permitted and target["sha256"] not in eligible_sources):
+                    issues.append({"event_index": index, "reason": "invalid_target_event"})
+                    removed = True
+                    continue
+                if relation in EVIDENCE_RELATIONS:
+                    origin = _normalized(event["origin"])
+                    same_origin = origin == _normalized(target["origin"])
+                    linked_origins = {_normalized(proof["origin"]) for proof in target.get("evidence_links", ())}
+                    if (relation == "佐证" and (same_origin or event["sha256"] == target["sha256"])
+                            or relation == "转载" and (not origin or not (
+                                same_origin or origin in linked_origins or origin in support_origins[target["id"]]))):
+                        issues.append({"event_index": index, "reason": "invalid_support_or_repost_origin"})
+                        removed = True
+                        continue
+                targets[event["id"]] = target["id"]
+            kept.append((index, event))
+        if not removed:
+            cyclic = set()
+            for identifier in targets:
+                visited = {identifier}
+                current = identifier
+                while current in targets:
+                    current = targets[current]
+                    if current in visited:
+                        cyclic.update(visited)
+                        break
+                    visited.add(current)
+            if not cyclic:
+                resolved = []
+                for index, event in kept:
+                    event = dict(event)
+                    reference = event.get("related_event") or event["supersedes"]
+                    if reference:
+                        target = lookup[reference]
+                        event["related_event" if event.get("related_event") else "supersedes"] = target["id"]
+                    resolved.append((index, event))
+                return resolved, issues
+            candidates = []
+            for index, event in kept:
+                if event["id"] in cyclic:
+                    issues.append({"event_index": index, "reason": "cyclic_event_reference"})
+                else:
+                    candidates.append((index, event))
+        else:
+            candidates = kept
 
 
 def _related_events(raw_events, pointers, permitted, eligible_sources=None):
-    refs = [event.get("ref") for event in raw_events if isinstance(event, dict) and event.get("ref")]
-    if any(not isinstance(ref, str) for ref in refs) or len(refs) != len(set(refs)):
+    resolved, issues = _related_events_isolated(raw_events, pointers, permitted, eligible_sources)
+    if issues:
         raise RequestError("invalid_knowledge_event")
-    available = set(permitted).union(refs)
-    events = [_validated_event(event, pointers, available) for event in raw_events]
-    if len({event["id"] for event in events}) != len(events):
-        raise RequestError("invalid_knowledge_event")
-    lookup = {**permitted, **{event["ref"]: event for event in events if event.get("ref")}}
-    targets = {}
-    support_origins = defaultdict(set)
-    for event in events:
-        if event.get("relation") == "佐证" and (target := lookup.get(event.get("related_event", ""))):
-            support_origins[target["id"]].add(_normalized(event["origin"]))
-    for event in events:
-        relation = event.get("relation", "新增")
-        related = event.get("related_event", "")
-        supersedes = event["supersedes"]
-        if ((bool(related) != (relation != "新增"))
-                or related and supersedes
-                or relation in ("进展", "分歧") and event["kind"] in ("更正", "撤回")
-                or relation == "转载" and event["independence"] != "转载"
-                or relation == "佐证" and event["independence"] != "独立"
-                or "relation" in event and event["independence"] == "转载" and relation != "转载"):
-            raise RequestError("invalid_knowledge_event")
-        reference = related or supersedes
-        if not reference:
+    return [event for _, event in resolved]
+
+
+def _remap_reading_branches(branches, index_map):
+    if not isinstance(branches, list):
+        return branches
+    remapped = []
+    for branch in branches:
+        if not isinstance(branch, dict) or not isinstance(branch.get("arguments"), list):
+            remapped.append(branch)
             continue
-        target = lookup.get(reference)
-        if (target is None or target["id"] == event["id"]
-                or target["independence"] == "转载"
-                or target.get("relation") in EVIDENCE_RELATIONS
-                or reference not in permitted and eligible_sources is not None
-                and target["id"] not in permitted and target["sha256"] not in eligible_sources):
-            raise RequestError("invalid_knowledge_event")
-        if relation in EVIDENCE_RELATIONS:
-            origin = _normalized(event["origin"])
-            same_origin = origin == _normalized(target["origin"])
-            linked_origins = {_normalized(proof["origin"]) for proof in target.get("evidence_links", ())}
-            if (relation == "佐证" and (same_origin or event["sha256"] == target["sha256"])
-                    or relation == "转载" and (not origin or not (
-                        same_origin or origin in linked_origins or origin in support_origins[target["id"]]))):
-                raise RequestError("invalid_knowledge_event")
-        targets[event["id"]] = target["id"]
-        event["related_event" if related else "supersedes"] = target["id"]
-    for identifier in targets:
-        visited = {identifier}
-        current = identifier
-        while current in targets:
-            current = targets[current]
-            if current in visited:
-                raise RequestError("invalid_knowledge_event")
-            visited.add(current)
-    return events
+        arguments = []
+        for argument in branch["arguments"]:
+            if isinstance(argument, dict) and type(argument.get("event_number")) is int:
+                mapped = index_map.get(argument["event_number"])
+                if mapped is None:
+                    continue
+                arguments.append({**argument, "event_number": mapped})
+            else:
+                arguments.append(argument)
+        remapped.append({**branch, "arguments": arguments})
+    return remapped
 
 
-def _topic_updates(result, pointers, known, catalog, new_sources, *, reviewed):
+def _inspect_topic_updates(result, pointers, known, catalog, new_sources, *, reviewed):
     if (not isinstance(result, dict) or set(result) != {"topics"}
             or not isinstance(result["topics"], list) or len(result["topics"]) > MAX_TOPICS):
         raise RequestError("invalid_knowledge_summary")
     updates = {}
     deferred = 0
-    for topic in result["topics"]:
-        try:
-            fields = set(TOPIC["properties"])
-            if (not isinstance(topic, dict) or not fields - TOPIC_CARD_FIELDS.keys() - {"category", "reading_branches"} <= set(topic) <= fields
-                    or "category" in topic and (not isinstance(topic["category"], str)
-                                                  or topic["category"] not in CATEGORIES)
-                    or any(not _bounded_string(topic.get(key, ""), size, empty=True)
-                           for key, size in TOPIC_CARD_FIELDS.items())
-                    or not _bounded_string(topic["topic_id"], 26, empty=True)
-                    or not _bounded_string(topic["object"], 100)
-                    or not _bounded_string(topic["dimension"], 100)
-                    or not _normalized(topic["object"]) or not _normalized(topic["dimension"])
-                    or not isinstance(topic["events"], list) or not 1 <= len(topic["events"]) <= MAX_EVENTS):
-                raise RequestError("invalid_knowledge_topic")
-            identifier = topic["topic_id"] or _topic_id(topic["object"], topic["dimension"])
-            if identifier in updates or topic["topic_id"] and identifier not in catalog:
-                raise RequestError("invalid_knowledge_topic")
-            prior = known.get(identifier)
-            if prior and topic["topic_id"] and (topic["object"], topic["dimension"]) != (
-                    prior["object"], prior["dimension"]):
-                raise RequestError("invalid_knowledge_topic")
-            permitted = {event["id"]: event for event in catalog.get(identifier, {}).get("recent_events", ())}
-            events = _related_events(topic["events"], pointers, permitted, new_sources if prior else None)
-            if reviewed and not any(event["sha256"] in new_sources and (
-                    event["independence"] != "转载" or event.get("relation") == "转载") for event in events):
-                raise RequestError("insufficient_knowledge_evidence")
-            updates[identifier] = {"object": topic["object"], "dimension": topic["dimension"],
-                                   "category": _category(topic),
-                                   "events": events, "permitted_event_ids": set(permitted),
-                                   "reading_branches": knowledge_hierarchy.candidate(
-                                       topic.get("reading_branches"), events, _normalized),
-                                   **{key: topic[key] for key in TOPIC_CARD_FIELDS
-                                                        if topic.get(key)}}
-        except RequestError:
+    diagnostics = []
+    fields = set(TOPIC["properties"])
+    for topic_index, raw_topic in enumerate(result["topics"], 1):
+        topic = _normalize_topic_fields(raw_topic)
+        if not isinstance(topic, dict) or not fields - TOPIC_CARD_FIELDS.keys() - {"category", "reading_branches"} <= set(topic) <= fields:
             deferred += 1
+            diagnostics.append({"topic_index": topic_index, "reason": "invalid_topic_schema"})
+            continue
+        if "category" in topic and (not isinstance(topic["category"], str) or topic["category"] not in CATEGORIES):
+            deferred += 1
+            diagnostics.append({"topic_index": topic_index, "reason": "invalid_category"})
+            continue
+        bad_card = next((key for key, size in TOPIC_CARD_FIELDS.items()
+                         if not _bounded_string(topic.get(key, ""), size, empty=True)), None)
+        if bad_card is not None:
+            deferred += 1
+            diagnostics.append({"topic_index": topic_index, "reason": f"topic_field_invalid:{bad_card}"})
+            continue
+        if (not _bounded_string(topic["topic_id"], 26, empty=True)
+                or not _bounded_string(topic["object"], 100)
+                or not _bounded_string(topic["dimension"], 100)
+                or not _normalized(topic["object"]) or not _normalized(topic["dimension"])
+                or not isinstance(topic["events"], list) or not 1 <= len(topic["events"]) <= MAX_EVENTS):
+            deferred += 1
+            diagnostics.append({"topic_index": topic_index, "reason": "invalid_topic_header_or_events"})
+            continue
+        identifier = topic["topic_id"] or _topic_id(topic["object"], topic["dimension"])
+        if identifier in updates or topic["topic_id"] and identifier not in catalog:
+            deferred += 1
+            diagnostics.append({"topic_index": topic_index, "reason": "unknown_or_duplicate_topic_id"})
+            continue
+        prior = known.get(identifier)
+        if prior and topic["topic_id"] and (topic["object"], topic["dimension"]) != (
+                prior["object"], prior["dimension"]):
+            deferred += 1
+            diagnostics.append({"topic_index": topic_index, "reason": "existing_topic_label_mismatch"})
+            continue
+        permitted = {event["id"]: event for event in catalog.get(identifier, {}).get("recent_events", ())}
+        resolved, event_issues = _related_events_isolated(
+            topic["events"], pointers, permitted, new_sources if prior else None,
+        )
+        for issue in event_issues:
+            diagnostics.append({"topic_index": topic_index, **issue})
+        events = [event for _, event in resolved]
+        if not events:
+            deferred += 1
+            continue
+        if reviewed and not any(event["sha256"] in new_sources and (
+                event["independence"] != "转载" or event.get("relation") == "转载") for event in events):
+            deferred += 1
+            diagnostics.append({"topic_index": topic_index, "reason": "insufficient_knowledge_evidence"})
+            continue
+        index_map = {orig_index: new_index for new_index, (orig_index, _) in enumerate(resolved, 1)}
+        branches = _remap_reading_branches(topic.get("reading_branches"), index_map)
+        updates[identifier] = {"object": topic["object"], "dimension": topic["dimension"],
+                               "category": _category(topic),
+                               "events": events, "permitted_event_ids": set(permitted),
+                               "reading_branches": knowledge_hierarchy.candidate(branches, events, _normalized),
+                               **{key: topic[key] for key in TOPIC_CARD_FIELDS if topic.get(key)}}
+    return updates, deferred, diagnostics
+
+
+def _topic_updates(result, pointers, known, catalog, new_sources, *, reviewed):
+    updates, deferred, _ = _inspect_topic_updates(result, pointers, known, catalog, new_sources, reviewed=reviewed)
     return updates, deferred
 
 
@@ -702,7 +901,7 @@ def _admitted_at(vault, shas):
     if not path.is_file() or not shas:
         return {}
     parameters = ",".join("?" for _ in shas)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+    with closing(storage.connect(path, readonly=True)) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='workflow'").fetchone():
             return {}
         rows = db.execute(f"SELECT sha256, admitted FROM workflow WHERE sha256 IN ({parameters})", tuple(shas))
@@ -1180,6 +1379,14 @@ def _render_topic(identifier, topic, mapping, topic_paths=None, *, vault=None, s
     for event in events:
         event_id = event["id"]
         fallback = _argument_source_context(vault, event, source_cache)
+        sha = event.get("sha256")
+        parts = source_cache.get(sha)
+        if parts:
+            source_file = locations.resolve(event["source_path"], mapping).partition("#")[0]
+            if source_file not in fixed_cache:
+                fixed_cache[source_file] = {
+                    number: " ".join(part["text"].split()) for number, part in enumerate(parts, 1)
+                }
         outputs[paths[event_id]] = _argument_detail(event, canvas, canvas,
                             colors.get(event_id, color), mapping, paths, contexts[event_id],
                             replaced, fallback, vault, fixed_cache)
@@ -1234,7 +1441,7 @@ def _topic_card(identifier, topic, x, y, topic_paths=None):
     by_id = {event["id"]: event for event in events}
     picked = [(by_id[item["event"]], item["text"]) for item in card.get("picks", ()) if item["event"] in by_id]
     used = {event["id"] for event, _ in picked}
-    new = [event for event in events if card and event.get("recorded_at", "") > card["through"]
+    new = [event for event in events if card and event.get("recorded_at", "") > card.get("through", "")
            and event["id"] not in used]
     if new:
         picked = picked[:1] + [(new[0], _headline(new[0]))]
@@ -1438,7 +1645,7 @@ def _sync_source_times(vault, topics):
     intake_db = inside(vault, ".afr/intake.sqlite")
     if not events or not intake_db.is_file():
         return False
-    with closing(sqlite3.connect(intake_db.as_uri() + "?mode=ro", uri=True)) as db:
+    with closing(storage.connect(intake_db, readonly=True)) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_times'").fetchone():
             return False
         dates = dict(db.execute("SELECT sha, modified_ns FROM source_times"))
@@ -1786,9 +1993,10 @@ def _review_parts(payload, draft):
 
 def _combine_review_timing(items):
     metrics = {key: sum(item.get(key, 0) for item in items) for key in ("elapsed_ms", "input_bytes")}
-    models = {item["model"] for item in items if item.get("model")}
-    if len(models) == 1:
-        metrics["model"] = models.pop()
+    for field in ("model", "harness", "effort"):
+        values = {item[field] for item in items if item.get(field)}
+        if len(values) == 1:
+            metrics[field] = values.pop()
     usage = [item.get("usage") for item in items]
     if all(isinstance(item, dict) for item in usage):
         metrics["usage"] = {key: sum(item.get(key, 0) for item in usage)
@@ -1796,15 +2004,34 @@ def _combine_review_timing(items):
     return metrics
 
 
-def _review_proposal(vault, receipt_key, runner, instructions, payload, draft, authorized, validate):
+def _archive_rejected(directory, stem, payload):
+    """保留未通过校验的评审响应供事后核对，不占正式缓存路径以免阻塞重试。"""
+    number = 1
+    while (target := directory / f"{stem}-rejected-{number}.json").exists():
+        number += 1
+    exclusive_json(target, payload)
+    return target
+
+
+def _review_proposal(vault, receipt_key, runner, instructions, payload, draft, authorized, validate, *,
+                     stopping=None, draft_issues=(), model=None, effort=None):
+    feedback_note = (
+        "\n\n若输入包含 draft_validation_issues，请优先修正其中列出的字数、引文、来源或关系错误。"
+        if draft_issues else ""
+    )
     ordinary = {**payload, "draft": draft}
+    if draft_issues:
+        with_feedback = {**ordinary, "draft_validation_issues": list(draft_issues)[:24]}
+        if _payload_size(with_feedback) <= MAX_PAYLOAD:
+            ordinary = with_feedback
     if _payload_size(ordinary) <= MAX_PAYLOAD:
         authorized()
-        review, timing = measured(runner, instructions, ordinary, SCHEMA)
+        review, timing = measured(runner, instructions + feedback_note, ordinary, SCHEMA,
+                                  stopping=stopping, model=model, effort=effort)
         validate(review)
         return {"output": review, "timing": timing}
 
-    instructions += (
+    instructions += feedback_note + (
         "\n\n本次按提案主题分段校读。每段材料和历史范围一致。请仅校读该段提案，保持主题对象、"
         "维度和已有主题 ID，独立核对原文并补足主题内遗漏。标记须重写展示的主题已有完整证据，"
         "按校读结果重写卡文案和阅读分支。无法附上草案的编号可直接根据原文重新归纳。"
@@ -1816,13 +2043,21 @@ def _review_proposal(vault, receipt_key, runner, instructions, payload, draft, a
     timing = []
     checkpoints = []
     for part in _review_parts(payload, draft):
+        if draft_issues:
+            numbers = set(part["draft_review_scope"]["topic_numbers"]) | set(part["draft_review_scope"]["recheck_unreadable"])
+            scoped = [item for item in draft_issues if item.get("topic_index") in numbers][:16]
+            if scoped:
+                candidate_part = {**part, "draft_validation_issues": scoped}
+                if _payload_size(candidate_part) <= MAX_PAYLOAD:
+                    part = candidate_part
         authorized()
         key = semantic.fingerprint([instructions, part])
         path = inside(vault, f"{STATE}/{receipt_key}-review-{key}.json")
         if path.is_file():
             saved = semantic.read_json(path)
         else:
-            review, elapsed = measured(runner, instructions, _model_payload(part), SCHEMA)
+            review, elapsed = measured(runner, instructions, _model_payload(part), SCHEMA,
+                                       stopping=stopping, model=model, effort=effort)
             validate(review)
             saved = {"output": review, "timing": elapsed}
             exclusive_json(path, saved)
@@ -1847,14 +2082,23 @@ def _review_proposal(vault, receipt_key, runner, instructions, payload, draft, a
     return {"output": review, "timing": _combine_review_timing(timing), "segments": checkpoints}
 
 
-def run(vault, version_ids, approvals, runner=None, *, new_version_ids=None):
+def run(vault, version_ids, approvals, runner=None, *, new_version_ids=None, runtime_config=None):
     """校读已许可的固定版本，追加知识历史并返回本批 Obsidian 发布状态。"""
     vault = Path(vault).resolve()
     scope, new_sources = _scope(version_ids, new_version_ids)
-    runner = runner or run_structured
+    config = runtime.ensure(runtime_config)
+    propose_route = config.for_role("knowledge_propose")
+    review_route = config.for_role("knowledge_review")
+    required_destinations = config.required_destinations(runtime.KNOWLEDGE_ROLES)
+    propose_runner = runner or (run_structured if propose_route.runtime == runtime.CODEX
+                                else runtime.runner_for(propose_route))
+    review_runner = runner or (run_structured if review_route.runtime == runtime.CODEX
+                               else runtime.runner_for(review_route))
+    stopping = approvals.stopping if isinstance(approvals, semantic.WatchApprovals) else None
 
-    def authorized():
-        if not scope.issubset(semantic.approved_versions(approvals)):
+    def authorized(destination=None):
+        target = required_destinations if destination is None else destination
+        if not scope.issubset(semantic.approved_versions(approvals, destination=target)):
             raise RequestError("local_only")
 
     authorized()
@@ -1868,7 +2112,12 @@ def run(vault, version_ids, approvals, runner=None, *, new_version_ids=None):
     standard += "\n\n分类代码如下。\n" + "\n".join(
         f"- {domain}　" + "；".join(f"{key} = {label}" for key, label in entries)
         for _, domain, _, entries in DOMAINS)
-    batch = semantic.fingerprint([CONTRACT, PROPOSE, REVIEW, standard, SCHEMA, articles, candidates, sorted(new_sources)])
+    standard += "\n\n" + FIELD_LIMITS_NOTE
+    batch_fields = [CONTRACT, PROPOSE, REVIEW, standard, SCHEMA, articles, candidates, sorted(new_sources)]
+    route_signature = config.signature(runtime.KNOWLEDGE_ROLES)
+    if route_signature is not None:
+        batch_fields.append(route_signature)
+    batch = semantic.fingerprint(batch_fields)
     application_batch = semantic.fingerprint([batch, APPLICATION_REVISION])
     directory = inside(vault, STATE)
     directory.mkdir(parents=True, exist_ok=True)
@@ -1880,6 +2129,8 @@ def run(vault, version_ids, approvals, runner=None, *, new_version_ids=None):
         added_evidence_links = 0
         previous = {}
         receipt = state["batches"].get(application_batch)
+        if receipt and not receipt["topic_ids"] and receipt.get("deferred_topics"):
+            receipt = None
         if receipt is None:
             legacy = state["batches"].get(batch)
             if legacy and (legacy["topic_ids"] or not legacy["deferred_topics"]):
@@ -1892,27 +2143,41 @@ def run(vault, version_ids, approvals, runner=None, *, new_version_ids=None):
             checkpoint = semantic.fingerprint(payload)
             proposal_path = inside(vault, f"{STATE}/{batch}-{checkpoint}-proposal.json")
             review_path = inside(vault, f"{STATE}/{batch}-{checkpoint}-review.json")
-            authorized()
+            authorized(propose_route.destination)
             if proposal_path.is_file():
                 saved = semantic.read_json(proposal_path)
                 draft = saved.get("output", saved)
+                _, _, draft_issues = _inspect_topic_updates(
+                    draft, pointers, state["topics"], catalog, new_sources, reviewed=False,
+                )
             else:
-                draft, timing = measured(runner, PROPOSE + "\n" + standard, payload, SCHEMA)
-                _topic_updates(draft, pointers, state["topics"], catalog, new_sources, reviewed=False)
-                exclusive_json(proposal_path, {"output": draft, "timing": timing})
-            authorized()
-            if review_path.is_file():
-                saved = semantic.read_json(review_path)
-                review = saved.get("output", saved)
+                draft, timing = measured(propose_runner, PROPOSE + "\n" + standard, payload, SCHEMA,
+                                         stopping=stopping, model=propose_route.model, effort=propose_route.effort)
+                _, _, draft_issues = _inspect_topic_updates(
+                    draft, pointers, state["topics"], catalog, new_sources, reviewed=False,
+                )
+                exclusive_json(proposal_path, {"output": draft, "timing": timing,
+                                               **({"validation_issues": draft_issues} if draft_issues else {})})
+            authorized(review_route.destination)
+            saved_review = None
+            from_review_cache = review_path.is_file()
+            if from_review_cache:
+                saved_review = semantic.read_json(review_path)
+                review = saved_review.get("output", saved_review)
             else:
                 def validate_review(output):
                     _topic_updates(output, pointers, state["topics"], catalog, new_sources, reviewed=True)
 
-                saved = _review_proposal(vault, f"{batch}-{checkpoint}", runner, REVIEW + "\n" + standard,
-                                         payload, draft, authorized, validate_review)
-                review = saved["output"]
-                exclusive_json(review_path, saved)
-            updates, deferred = _topic_updates(review, pointers, state["topics"], catalog, new_sources, reviewed=True)
+                saved_review = _review_proposal(
+                    vault, f"{batch}-{checkpoint}", review_runner, REVIEW + "\n" + standard,
+                    payload, draft, lambda: authorized(review_route.destination), validate_review,
+                    stopping=stopping, draft_issues=draft_issues,
+                    model=review_route.model, effort=review_route.effort,
+                )
+                review = saved_review["output"]
+            updates, deferred, review_issues = _inspect_topic_updates(
+                review, pointers, state["topics"], catalog, new_sources, reviewed=True,
+            )
             authorized()
             categories = {_category(item) for item in updates.values()}
             categories.update(_category(state["topics"][key]) for key in updates if key in state["topics"])
@@ -1920,16 +2185,28 @@ def run(vault, version_ids, approvals, runner=None, *, new_version_ids=None):
             _remember_equivalent_canvases(vault, state, previous)
             identifiers, added, event_ids, evidence_links = _apply(vault, state, updates, new_sources)
             added_evidence_links = len(evidence_links)
-            receipt = {"topic_ids": identifiers, "deferred_topics": deferred + len(updates) - len(identifiers),
+            deferred_total = deferred + len(updates) - len(identifiers)
+            receipt = {"topic_ids": identifiers, "deferred_topics": deferred_total,
                        "model_batch": batch, "model_checkpoint": checkpoint, "event_ids": event_ids,
                        "evidence_links": evidence_links, "view_categories": sorted(categories)}
-            state["batches"][application_batch] = receipt
-            _save(path, state)
+            if review_issues:
+                receipt["deferred_reasons"] = review_issues[:48]
+            if identifiers or not deferred_total:
+                if not from_review_cache:
+                    exclusive_json(review_path, saved_review)
+                state["batches"][application_batch] = receipt
+                _save(path, state)
+            elif not from_review_cache:
+                _archive_rejected(directory, f"{batch}-{checkpoint}-review",
+                                  {**saved_review, "validation_issues": review_issues})
         protected = _publish(vault, path, state, previous, selected=set(receipt["topic_ids"]),
                              categories=receipt.get("view_categories", ()))
-    return {"topics": len(receipt["topic_ids"]), "topic_ids": receipt["topic_ids"],
-            "deferred_topics": receipt["deferred_topics"], "added_events": added,
-            "added_evidence_links": added_evidence_links, "evidence_links": receipt.get("evidence_links", []),
-            "index_path": INDEX if state["topics"] else None, "protected_paths": protected,
-            "event_ids": receipt.get("event_ids"), "model_batch": receipt.get("model_batch"),
-            "model_checkpoint": receipt.get("model_checkpoint")}
+    summary = {"topics": len(receipt["topic_ids"]), "topic_ids": receipt["topic_ids"],
+               "deferred_topics": receipt["deferred_topics"], "added_events": added,
+               "added_evidence_links": added_evidence_links, "evidence_links": receipt.get("evidence_links", []),
+               "index_path": INDEX if state["topics"] else None, "protected_paths": protected,
+               "event_ids": receipt.get("event_ids"), "model_batch": receipt.get("model_batch"),
+               "model_checkpoint": receipt.get("model_checkpoint")}
+    if receipt.get("deferred_reasons"):
+        summary["deferred_reasons"] = receipt["deferred_reasons"]
+    return summary

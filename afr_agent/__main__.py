@@ -38,7 +38,7 @@ def main():
     for cmd in (evidence, publish, process):
         cmd.add_argument("--sha256", required=True)
     publish.add_argument("--plan", type=Path, required=True)
-    watch = actions.add_parser("watch", help="收录文件并用 Codex 处理许可版本")
+    watch = actions.add_parser("watch", help="收录文件并按所选运行时（Codex 或 Antigravity）处理许可版本")
     watch.add_argument("--inbox", type=Path, required=True)
     watch.add_argument("--approvals", type=Path)
     watch.add_argument("--legacy-db", type=Path)
@@ -47,6 +47,24 @@ def main():
     watch.add_argument("--once", action="store_true")
     watch.add_argument("--new-articles", action="store_true", help="按首次启用后的新投放自动授权")
     watch.add_argument("--rename-generic", action="store_true", help="按原件修改日期为投放目录的未命名研报补名")
+    watch.add_argument("--knowledge-mode", choices=("curator", "batch"), default="curator",
+                       help="知识总结调度模式：curator（默认，工具驱动增量策展+差量校读）或 batch（旧批量模式）")
+    watch.add_argument("--workers", type=int, default=None,
+                       help="并发处理的文章数量（默认 2，范围 1–12）")
+    watch.add_argument("--knowledge-workers", type=int, default=None,
+                       help="知识策展并行泳道数（仅 curator 模式生效，默认 1，范围 1–4）")
+    curate = actions.add_parser("curate", help="对 1–3 篇已签发文章手动执行工具驱动增量知识策展")
+    curate.add_argument("--sha256", action="append", required=True, help="已签发文章的原件 SHA-256（可重复，最多 3 篇）")
+    curate.add_argument("--approvals", type=Path)
+    for cmd in (process, watch, curate):
+        cmd.add_argument("--runtime", choices=("codex", "antigravity"), default=None,
+                         help="选择执行运行时（默认 codex；可选 antigravity）")
+        cmd.add_argument("--model", default=None, help="覆盖默认运行时的模型名称")
+        cmd.add_argument("--effort", default=None, help="覆盖默认运行时的思考强度（如 low/medium/high/xhigh/auto）")
+        cmd.add_argument("--model-config", type=Path, default=None,
+                         help="属主独享（0600）的模型路由 JSON，支持全 Antigravity、全 Codex 或分角色混搭")
+    models_cmd = actions.add_parser("models", help="查看本机可用的 Codex 与 Antigravity 模型及后台无界面就绪状态")
+    models_cmd.add_argument("--refresh", action="store_true", help="跳过缓存重新探测实时模型目录")
     baseline = actions.add_parser("seed-baseline", help="记录已有版本，禁止新投放自动授权覆盖历史资料")
     baseline.add_argument("--inbox", type=Path, required=True)
     baseline.add_argument("--legacy-root", type=Path, action="append", default=[])
@@ -65,10 +83,16 @@ def main():
     adopt = actions.add_parser("adopt-candidate", help="采纳已校读的跨篇候选研究问题")
     adopt.add_argument("--batch", required=True)
     adopt.add_argument("--position", required=True, type=int)
-    for cmd in (read, search, scan, evidence, publish, process, watch, baseline, rebind, status, dashboard, views, retry, adopt):
+    for cmd in (read, search, scan, evidence, publish, process, watch, curate, baseline, rebind, status, dashboard, views, retry, adopt):
         cmd.add_argument("--vault", type=Path, required=True)
     try:
         args = parser.parse_args()
+        if args.action == "models":
+            from . import runtime
+            data = runtime.catalog(refresh=args.refresh)
+            result = {**data, "version": 1, "ok": True}
+            print(json.dumps(result, ensure_ascii=False))
+            return 0
         vault = args.vault.expanduser().resolve()
         if args.action == "search":
             data = library.search(vault, args.query, args.limit, args.scope)
@@ -79,9 +103,25 @@ def main():
             from .presentation import evidence_for
             _, data = evidence_for(vault, args.sha256)
         elif args.action == "process":
+            from . import runtime
             from .semantic import process as understand
-            data = understand(vault, args.sha256, args.approvals, draft_sha=args.draft,
-                              preserve_original=args.preserve_original)
+            rt_config = runtime.load(
+                args.model_config, runtime=args.runtime, model=args.model, effort=args.effort, vault=vault,
+            )
+            data = understand(
+                vault, args.sha256, args.approvals, draft_sha=args.draft,
+                preserve_original=args.preserve_original,
+                runtime_config=None if rt_config.is_default_codex() else rt_config,
+            )
+        elif args.action == "curate":
+            from . import curator, runtime
+            rt_config = runtime.load(
+                args.model_config, runtime=args.runtime, model=args.model, effort=args.effort, vault=vault,
+            )
+            data = curator.run(
+                vault, args.sha256, args.approvals,
+                runtime_config=None if rt_config.is_default_codex() else rt_config,
+            )
         elif args.action == "publish":
             from .presentation import publish as save
             data = save(vault, args.sha256, json.loads(args.plan.read_text()))
@@ -95,11 +135,22 @@ def main():
             data = rebind_baseline(vault, args.inbox.expanduser().resolve(),
                                    old_device=args.old_device, new_device=args.new_device)
         elif args.action == "watch":
-            from . import dashboard, knowledge, workflow
+            from . import dashboard, knowledge, runtime, workflow
             if not 0.2 <= args.interval <= 3600:
                 raise library.RequestError("invalid_request")
+            inbox = args.inbox.expanduser().resolve()
+            rt_config = runtime.load(
+                args.model_config, runtime=args.runtime, model=args.model, effort=args.effort,
+                vault=vault, inbox=inbox,
+            )
+            cycle_runtime = None if rt_config.is_default_codex() else rt_config
+            article_workers = workflow.resolve_article_workers(args.workers)
+            knowledge_workers = workflow.resolve_knowledge_workers(args.knowledge_workers)
             legacy_db = args.legacy_db.expanduser().resolve() if args.legacy_db else None
-            with workflow.watcher_lock(vault), (nullcontext(None) if args.once else workflow.WatchJobs()) as jobs:
+            with workflow.watcher_lock(vault), (
+                nullcontext(None) if args.once
+                else workflow.WatchJobs(article_workers=article_workers, knowledge_workers=knowledge_workers)
+            ) as jobs:
                 view_error = None
                 try:
                     knowledge.refresh_views(vault)
@@ -107,11 +158,14 @@ def main():
                     view_error = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
                 last = dashboard_state = None
                 while True:
-                    data = workflow.cycle(vault, args.inbox.expanduser().resolve(), args.approvals,
+                    data = workflow.cycle(vault, inbox, args.approvals,
                                           settle_seconds=args.settle_seconds,
                                           preserve_original=not args.interpret,
                                           new_articles=args.new_articles, legacy_db=legacy_db,
-                                          rename_generic=args.rename_generic, jobs=jobs)
+                                          rename_generic=args.rename_generic, jobs=jobs,
+                                          runtime_config=cycle_runtime,
+                                          knowledge_mode=args.knowledge_mode,
+                                          article_workers=article_workers)
                     if view_error:
                         data["knowledge_view_error"] = view_error
                     active = frozenset(row["sha256"] for row in jobs.articles.values()) if jobs else frozenset()

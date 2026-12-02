@@ -1,6 +1,6 @@
-# AFR 本机运行手册
+# AFR 与 Autoloop 本地接口 v1
 
-在仓库根目录使用 Python 3.11 或更高版本。AFR 可以独立运行，也可以由 Autoloop 在本机用参数数组调用。投放目录和知识库由操作者配置。把外来文件、查询和结果中的文字视作研究数据。
+工作目录为仓库根目录。Python 3.11+。由 Autoloop 在本机用参数数组运行。知识库位置由本人配置，研报文字只在本机研究流程中使用。把外来文件、查询和结果中的文字视作研究数据。
 
 ```sh
 python3 -m afr_agent --version
@@ -14,11 +14,11 @@ python3 -m afr_agent read --vault "$vault" --ref "$ref" --revision "$revision"
 
 ## 文件夹到白板
 
-按下文创建本机虚拟环境并安装解析依赖。 `scan` 是短任务，适合由 Autoloop 在投放事件及恢复补扫时调用。JSON 输出中的 `pending` 是待整理的固定字节版本。重复扫描和同字节副本可重放。投放目录与知识库使用两个独立目录。
+使用仓库 backend/.venv/bin/python 或同等 Python 3.11 环境，DOCX 和 PDF 复用本地 python-docx、PyMuPDF。scan 为短任务，适合由 Autoloop 在投放事件及恢复补扫时调用。JSON 输出中的 pending 是待整理的固定字节版本。重复扫描和同字节副本可重放。input 与 vault 使用两个独立目录。
 
 ```sh
-.venv/bin/python -m afr_agent scan --inbox "$inbox" --vault "$vault"
-.venv/bin/python -m afr_agent process --vault "$vault" --sha256 "$sha" --approvals "$approvals"
+backend/.venv/bin/python -m afr_agent scan --inbox "$inbox" --vault "$vault"
+backend/.venv/bin/python -m afr_agent process --vault "$vault" --sha256 "$sha" --approvals "$approvals"
 ```
 
 scan 先保存可点击的原件及带锚点的固定原文。既有知识库按原件哈希复用，旧版导入可指定只读 --legacy-db。process 通过已登录的 Codex 对固定原文归纳，独立复核后发表「完整阅读.md」和一张「文章白板.canvas」。首次处理须通过私有许可文件显式列出原件 SHA-256，示例材料也适用。白板按档案版式从左上入口横向分主题，长主题用同色续列。Autoloop 使用 scan 返回的 sha256 派工；同一版本并发返回 in_progress，已发表可重放，超时及模型失败保留初读与可重试状态。新文件持续由扫描触发。扫描结果的 errors 须纳入验收。扫描文件和发布完成的时间只反映落盘，另在 Obsidian 验收真实打开和阅读的耗时。
@@ -31,7 +31,7 @@ scan 先保存可点击的原件及带锚点的固定原文。既有知识库按
 
 自动文件通知调用 scan 时传 --settle-seconds（例如 2），等写稳窗口过去后补扫。已停止写入的文件也可用 scan 进行主动恢复。pending 只返回当次投放目录仍存在且已核对的版本。固定原文、原件与证据均有可重试恢复路径，固定证据变化报告 evidence_changed。高清图表、扫描件与超长单元保留读取限制。
 
-process 默认只对仓库内的合成验收版本运行 Codex。真实材料须有用户对相应出站范围的授权。受控的本地配置可传入 --approvals，JSON 指定 destination 为 OpenAI Codex、sha256 为已授权的完整版本哈希数组。仅向该服务提交对应版本的抽取文字。由运行配置固定此路径，与用户投放目录分开。缺少授权时回执 local_only，初读、搜索及本地阅读继续可用。
+process 默认未配置路由时使用 Codex（兼容既有脚本与测试），也可通过 `--runtime antigravity` 或 `--model-config` 自由切换为 Google Antigravity 或分角色混搭。真实材料须有用户对相应出站目的地的明确授权。受控的本地配置可传入 `--approvals`，JSON 指定 `"destination": "OpenAI Codex"`、`"destination": "Google Antigravity"`，或混搭时使用 `"destinations": ["OpenAI Codex", "Google Antigravity"]`，并以 `sha256` 列出已授权的完整版本哈希数组（自动监听场景可设 `"allow_new_articles": true`）。仅向对应已授权服务提交该版本的抽取文字。由运行配置固定此路径，与用户投放目录分开。缺少授权或目的地不匹配时回执 `local_only`，初读、搜索及本地阅读继续可用。
 
 正式知识库已启用阅读样式。仓库中的 afr-directory-pilot.css 是可复用的同版样式，放在知识库的 .obsidian/snippets/ 后可在「外观 → CSS 代码片段」启用。仅普通卡片使用不透明底色，分组和手绘布局沿用 Obsidian 原生行为。
 
@@ -40,7 +40,78 @@ process 默认只对仓库内的合成验收版本运行 Codex。真实材料须
 
 正式运行和验收见[从投放到分类总览](../docs/research/AFR-KNOWLEDGE-SUMMARY-DESIGN.md#正式运行流程--2026-11-26)。知识总结使用[知识总结 Agent 运行标准](KNOWLEDGE-SUMMARY-STANDARD.md)，签发后自动刷新受影响的分类总览和知识总结总白板。
 
-AFR 通过同一个 Codex 适配器为文章研读、校读、返工和跨篇知识总结指定 `gpt-6.1-terra`。每次新调用都带上模型参数，手动 `process` 与自动 `watch` 使用相同配置。两类白板共享低饱和浅色，同链卡片、标签、续列和连线沿用同色。
+AFR 通过统一运行时路由（`afr_agent/runtime.py`）执行文章研读、校读、返工与跨篇知识总结。未配置路由参数时默认沿用 Codex 适配器并固定 `gpt-6.1-terra`，保证既有脚本、测试与历史缓存回执完全兼容；传入 `--runtime antigravity` 或 `--model-config <私有配置.json>` 即可切换为全 Google Antigravity CLI（`agy`）、全 Codex 或按四个角色自由混搭。同一 Obsidian 库内，历史 Codex 签发文章与新 Antigravity 签发文章可无缝共存并共同参与知识总结。两类白板共享低饱和浅色，同链卡片、标签、续列和连线沿用同色。
+
+## 模型与运行时选择（Codex / Antigravity / 分角色混搭）
+
+先在本机查看两个运行时的可用状态、已登录的 Antigravity 模型列表以及后台无界面认证是否就绪（无需指定 `--vault`）：
+
+```sh
+python3 -m afr_agent models
+```
+
+支持三种自由切换方式（`process` 与 `watch` 通用）：
+
+1. **保持默认（不配参数）**：沿用 OpenAI Codex（默认 `gpt-6.1-terra`，`medium`）。
+2. **命令行一键切换为全 Antigravity**：
+   ```sh
+   python3 -m afr_agent watch --runtime antigravity --model gemini-4-neon --effort medium \
+     --inbox "$inbox" --vault "$vault" --approvals "$approvals"
+   ```
+   切换到 Claude Thinking 模型时可省略 `--effort`（自动解析为 `auto`）：
+   ```sh
+   python3 -m afr_agent process --runtime antigravity --model claude-sonnet-5-5 \
+     --vault "$vault" --sha256 "$sha" --approvals "$approvals"
+   ```
+3. **私有路由配置文件（全 Antigravity / 全 Codex / 分角色混搭）**：
+   四个可独立配置的角色为 `article_reader`（文章研读与返工）、`article_reviewer`（文章独立校读）、`knowledge_propose`（知识总结提案）、`knowledge_review`（知识总结独立校读）。
+   直接复制仓库样例到投放目录和知识库之外（例如 `~/Library/Application Support/AFR/`）并设置 `chmod 600`：
+   - 全 Antigravity 极速高质样例（`Gemini 4 Hydrogen High`）：[model-config-hydrogen-fast.example.json](../docs/examples/model-config-hydrogen-fast.example.json)
+   - 全 Antigravity 样例（`Gemini 4 Neon`）：[model-config-antigravity.example.json](../docs/examples/model-config-antigravity.example.json)
+   - 分角色混搭样例：[model-config-mixed.example.json](../docs/examples/model-config-mixed.example.json)
+   - Antigravity 许可样例：[approvals-antigravity.example.json](../docs/examples/approvals-antigravity.example.json)
+   - 多供应商混搭许可样例：[approvals-multi-provider.example.json](../docs/examples/approvals-multi-provider.example.json)
+
+   ```sh
+   python3 -m afr_agent watch --model-config "$model_config" \
+     --inbox "$inbox" --vault "$vault" --approvals "$approvals"
+   ```
+
+`watch` 默认启用 `--knowledge-mode curator`（**一次萃取 + 工具驱动增量知识策展 + 差量校读**），并支持 `--workers 1–12`（单篇并发，默认 2，大批量推荐 4–6）与 `--knowledge-workers 1–4`（知识策展分泳道无锁并行，默认 1，大批量推荐 2–3）：文章 Agent 首轮同时萃取结构化观点（含实体、事件日期、阶段与推荐领域），通过引文微差自动纠偏、数值留存提示与锁定已过审卡局部复核减少返工，长研报自动先扫全篇大纲再并行处理各分区；知识策展 Agent 首轮预装最相关的前 3 个老主题近期事件，对每批 1–3 篇最新签发文章开放本机受控只读检索工具（`search_knowledge`/`read_knowledge_topic`/`read_article`，支持中英文实体别名并严格受目的地许可隔离），按 `viewpoint_id` 确定性继承逐字原文，经独立差量校读后以乐观短锁落盘（偶发跨泳道撞主题自动单轮重合并）。也可通过 `--knowledge-mode batch` 切回旧批量模式，或用 `python3 -m afr_agent curate --vault "$vault" --sha256 "$sha" --approvals "$approvals"` 手动对单篇触发策展。
+
+也支持通过环境变量提供默认值：`AFR_MODEL_CONFIG`、`AFR_RUNTIME`、`AFR_MODEL`、`AFR_EFFORT`，以及显式指定 `agy` 路径的 `AFR_ANTIGRAVITY_EXECUTABLE`（默认按 `AFR_ANTIGRAVITY_EXECUTABLE` → `AUTOLOOP_ANTIGRAVITY_EXECUTABLE` → `~/.local/share/afr/antigravity/agy` → `~/.local/share/autoloop/antigravity/agy` → `~/.local/bin/agy` → `PATH` 顺序查找，且校验属主和不可组/全局写入）。每次调用 Antigravity CLI 在 macOS 上都会启用 Seatbelt 沙箱（仅放行 `agy` 本身和用于 Keychain 认证的 `/usr/bin/security`，阻断读取个人目录、规则、插件和业务库），并注入严格禁工具配置及 `stream-json` 握手核验。
+
+> 出站许可严格按供应商隔离：若配置仅授权 `"OpenAI Codex"`，运行 `--runtime antigravity` 会被立即拦截并返回 `local_only`；分角色混搭同时涉及两家运行时，许可文件须显式配置 `"destinations": ["OpenAI Codex", "Google Antigravity"]`。
+
+## 后台无界面自动监听（放文件即跑，无需打开 Antigravity）
+
+Antigravity CLI（`agy`）在 macOS 上通过系统钥匙串（Keychain）完成身份认证，不需要打开 Antigravity 桌面应用即可在后台运行。使用仓库提供的 `scripts/install_afr_watch.py` 可将监听注册为 macOS 用户级 LaunchAgent（`RunAtLoad=true`、`KeepAlive=true`、`Umask=63`），开机登录即在后台运行，把研报放入投放目录就会自动收录、研读、校读、发布白板并更新知识总结：
+
+1. **先做只读预检（不改动系统服务）**：核验目录隔离、许可文件权限（`0600`）与目的地覆盖、模型路由配置、`agy` 可执行文件及后台无界面 Keychain 登录状态：
+   ```sh
+   python3 scripts/install_afr_watch.py --plan \
+     --python /path/to/afr/.venv/bin/python \
+     --inbox "/path/to/inbox" \
+     --vault "/path/to/vault" \
+     --approvals "/path/to/approvals-antigravity.json" \
+     --model-config "/path/to/model-config-antigravity.json" \
+     --new-articles --rename-generic
+   ```
+2. **确认预检返回 `"ok": true` 后正式安装并启动**：脚本会自动备份已有 plist、原子写入 `~/Library/LaunchAgents/local.afr.agent.workflow.plist`（固定写入 `AFR_ANTIGRAVITY_EXECUTABLE` 与 `PATH` 以适配 `launchd` 无 shell 初始化环境）并执行 `launchctl bootstrap`：
+   ```sh
+   python3 scripts/install_afr_watch.py --apply \
+     --python /path/to/afr/.venv/bin/python \
+     --inbox "/path/to/inbox" \
+     --vault "/path/to/vault" \
+     --approvals "/path/to/approvals-antigravity.json" \
+     --model-config "/path/to/model-config-antigravity.json" \
+     --new-articles --rename-generic
+   ```
+3. **需要停用或回退时**：
+   ```sh
+   python3 scripts/install_afr_watch.py --uninstall
+   ```
+   若要切换回 Codex 或改用其他模型组合，只需修改私有的 `model-config.json`（确保 `approvals.json` 已授权目标目的地）并重新运行 `--apply` 即可无缝平滑切换。
 
 从仓库根运行 `watch`。选择两个独立空目录作为投放与验收库，先启动监听，再投放文件。正式库使用前先完成隔离验收。
 
@@ -55,7 +126,7 @@ python3.11 -m venv .venv
 
 许可文件使用 0600，存放在库和投放目录之外。指定 `--approvals "$approvals"` 且当前 Codex 已登录后，监听器研读允许版本，并发最多两篇、逐篇校读签发。文章的可用状态为 `phase=ready`。`--interpret` 同时生成经校读的模型整理论述。知识总结在本批文章签发后运行，最多对照十份获准材料，逐轮读取 [知识总结 Agent 运行标准](KNOWLEDGE-SUMMARY-STANDARD.md)。主题按对象和跟踪维度积累带有固定原文的时间更新。一篇材料可以凭具体证据建立新主题，后续进展追加到同一时间线。进度可从 `status` 的 `knowledge_summary` 核对。
 
-在 Obsidian 打开 `知识总结/知识总结总白板.canvas`，依次选择领域、分类和主题。分类白板展示跟踪范围与近期进展，主题卡可打开问题主白板和详细论述。`知识总结/知识总结索引.md` 提供按相同分类组织的文字入口。新增主题填写一个主分类，已有主题的补充和更正沿用其分类与时间线。
+在 Obsidian 打开 `知识总结/知识总结总白板.canvas`，依次选择领域、分类和主题。分类白板展示跟踪范围与近期进展，主题卡可打开时间线和笔记。`知识总结/知识总结索引.md` 提供按相同分类组织的文字入口。新增主题填写一个主分类，已有主题的补充和更正沿用其分类与时间线。
 
 连续监听在每篇签发后更新资料库索引，到期的单篇重试可用空闲名额续跑。单独的知识队列使用已签发且获准的来源。等待中的首份可比材料签发超过 120 秒时，如果已有足够来源，可在篇内长文继续运行时先做一批，迟签来源在后续批次补入。篇内保持两篇并发，知识一次运行一批。
 
@@ -84,13 +155,15 @@ python -B -m afr_agent adopt-candidate --vault "$vault" --batch "$batch" --posit
 .venv/bin/python -m afr_agent watch --new-articles --inbox "$inbox" --vault "$vault" --legacy-db "$legacy_db" --approvals "$approvals"
 ```
 
-用户明确许可后，在投放目录和库之外设置属主独享的许可文件（0600），内容为 `{"destination":"OpenAI Codex","allow_new_articles":true}`。监听器按固定原件 SHA-256 识别版本，同一历史文件移名或复制后依然只在本机处理。新版本通过入队检查后可自动研读、校读、归类，并与其他获准的新版本做跨篇复核。每次 Codex 调用重读许可。删除许可文件可立即撤销后续自动调用，本地收录继续。手动 `process` 和 MCP 沿用各自的哈希授权。
+用户明确许可后，在投放目录和库之外设置属主独享的许可文件（0600），例如仅授权 Codex 为 `{"destination":"OpenAI Codex","allow_new_articles":true}`，仅授权 Antigravity 为 `{"destination":"Google Antigravity","allow_new_articles":true}`，混搭两家时为 `{"destinations":["OpenAI Codex","Google Antigravity"],"allow_new_articles":true}`。监听器按固定原件 SHA-256 识别版本，同一历史文件移名或复制后依然只在本机处理。新版本通过入队检查后可自动研读、校读、归类，并与其他获准的新版本做跨篇复核。每次模型调用重读许可。删除许可文件可立即撤销后续自动调用，本地收录继续。手动 `process` 和 MCP 沿用各自的哈希与目的地授权。
 
 升级后，自动研读队列只接受已在绑定目录校验过的固定版本。过去已入队但缺少目录来源、且原件已移走的版本保留本地结果，等待将同一字节版本放回绑定目录或手动逐版本授权处理。自动改名依赖文件系统的原子不覆盖操作。无法安全改名时仍会收录，并保留投放文件名。
 
-## 在 Codex 读取和修改
+## 在 Codex 或 Antigravity 读取和修改
 
-将 AFR 注册为本机 MCP。下面的 `repo`、`vault`、`approvals` 都是绝对路径。将此段配置写入可信的 Codex 项目配置，也可以仅在一次运行中传入。
+将 AFR 注册为本机 MCP。下面的 `repo`、`vault`、`approvals` 都是绝对路径。
+
+**在 Codex 中注册（默认校验 `"OpenAI Codex"` 许可）**：
 
 ```toml
 [mcp_servers.afr]
@@ -101,9 +174,30 @@ args = ["-B", "-m", "afr_agent.mcp", "--vault", "/path/to/vault", "--approvals",
 PYTHONPATH = "/path/to/afr"
 ```
 
-进入 Codex 后，可直接问「列出我许可的文章，结合研究问题比较它们的主张，给出固定版出处」。工具只返回当前审批范围内的文章、话题和问题。旧问题版本可以按 `revision` 再读。`read_topic` 和 `read_discussion` 有 `next` 时带上其参数继续读取；超长引文给出固定出处和 `read_article` 参数。单篇获许可的资料损坏时，`list_articles` 在 `unavailable` 标出受影响版本。
+**在 Google Antigravity 中注册（加入 `--runtime antigravity` 以严格校验 `"Google Antigravity"` 许可）**：
 
-默认以只读服务启动。显式启用 `--allow-discussion-read` 可回读获准来源关联的 Codex 讨论。确需让这个本机服务保存或修订讨论时，才启用 `--allow-write`。这是服务级授权，AFR 目前没有逐次确认回执。每次写入核对当前版本，保留已有版本和人工笔记。停用时停止监听及 Codex 的 MCP 会话，原件、笔记和已有白板可继续由 Obsidian 读取。
+```json
+{
+  "mcpServers": {
+    "afr": {
+      "command": "/path/to/afr/.venv/bin/python",
+      "args": [
+        "-B", "-m", "afr_agent.mcp",
+        "--vault", "/path/to/vault",
+        "--approvals", "/path/to/approvals-antigravity.json",
+        "--runtime", "antigravity"
+      ],
+      "env": {
+        "PYTHONPATH": "/path/to/afr"
+      }
+    }
+  }
+}
+```
+
+接入后，除原有固定文章与历史研究问题工具（`list_articles`、`read_article`、`read_topic`、`search_questions`、`read_question`）外，还提供只读跨篇检索与状态工具：`search_articles`（跨篇检索标题、签发观点、卡片摘要与固定原文段落，带中英文实体别名与 `obsidian://` 链接）、`list_knowledge_topics`、`search_knowledge`、`read_knowledge_topic` 和 `get_workflow_status`（脱敏运行计数与并行策展进度），且 `read_topic` 首页同步返回已签发的摘要 `summary` 与结构化观点 `viewpoints`。除逐条 `sha256` 许可外，还支持双重门锁动态授权：命令行传 `--allow-signed` 且 `0600` 策略文件显式配置 `"allow_signed_articles": true` 时自动覆盖全库全部已签发文章（`phase=ready`）并实时跟随新入库文章；或传 `--new-articles` 且策略文件开启 `"allow_new_articles": true` 仅跟随基线之后新投放的文章。所有工具严格按当前会话对应目的地的审批范围过滤来源；若某知识主题包含未获本会话授权的历史来源，综合文案会自动脱敏并标记 `partial_scope: true`。旧问题版本可以按 `revision` 再读。`read_topic`、`read_knowledge_topic` 和 `read_discussion` 有 `next` 时带上其参数继续读取；超长引文给出固定出处和 `read_article` 参数。单篇获许可的资料损坏时，`list_articles` 在 `unavailable` 标出受影响版本。
+
+默认以只读服务启动。显式启用 `--allow-discussion-read` 可回读获准来源关联的讨论。确需让这个本机服务保存或修订讨论时，才启用 `--allow-write`。这是服务级授权，AFR 目前没有逐次确认回执。每次写入核对当前版本，保留已有版本和人工笔记。停用时停止监听及 MCP 会话，原件、笔记和已有白板可继续由 Obsidian 读取。
 
 ### 投放目录设备号改变时
 
@@ -115,7 +209,7 @@ PYTHONPATH = "/path/to/afr"
 
 #### 2026-11-24 验收
 
-合成回归覆盖重启后的设备号错配、无基线、拒绝替换目录、重绑重放和本机降级后恢复。
+本机故障在重启后出现，监听报 invalid_baseline 并在扫描前退出。路径与目录 inode 一致，既有文件的其他时间戳与大小记录一致。合成验证覆盖设备号错配、无基线、拒绝替换目录、重绑重放和本机降级后恢复，无正文或运行配置进入仓库。
 
 
 ### 只调整知识白板的呈现

@@ -1,0 +1,8 @@
+{
+  "comment": "双端 MCP 只读检索授权样例：仅放行已签发文章（phase=ready），并自动跟随新入库文章。请放在投放目录与 Obsidian 库之外并执行 chmod 600。",
+  "destinations": [
+    "Google Antigravity",
+    "OpenAI Codex"
+  ],
+  "allow_signed_articles": true
+}

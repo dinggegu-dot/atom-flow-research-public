@@ -12,7 +12,7 @@ import tempfile
 from threading import Event
 import time
 
-from . import locations, semantic
+from . import entities, locations, runtime, semantic, storage
 from .intake import (SUPPORTED, InboxChanged, check_inbox_identity, check_intake_roots, digest,
                      exclusive_json, inbox_files, inbox_identity, inside, library_originals,
                      private_json, scan, source_bytes)
@@ -22,14 +22,52 @@ RETRY_LIMIT = 3
 KNOWLEDGE_BATCH_SIZE = 10
 KNOWLEDGE_PEER_LIMIT = 4
 ARTICLE_WORKERS = 2
+MAX_ARTICLE_WORKERS = 12
+KNOWLEDGE_WORKERS = 1
+MAX_KNOWLEDGE_WORKERS = 4
 KNOWLEDGE_MAX_WAIT_SECONDS = 120
+KNOWLEDGE_CURATOR_WAIT_SECONDS = 30
+KNOWLEDGE_FINAL_REVIEW_GRACE_SECONDS = 5
+KNOWLEDGE_MODES = ("curator", "batch")
 ARTICLE_NEEDS_RETRY = frozenset({"review_requires_human"})
+
+
+def resolve_article_workers(value=None):
+    """解析并校验单篇并行工人数（默认 2，支持 1–12，亦可读 AFR_ARTICLE_WORKERS 环境变量）。"""
+    if value is None:
+        raw = os.environ.get("AFR_ARTICLE_WORKERS", "").strip()
+        if not raw:
+            return ARTICLE_WORKERS
+        try:
+            parsed = int(raw)
+        except ValueError:
+            return ARTICLE_WORKERS
+        return max(1, min(parsed, MAX_ARTICLE_WORKERS))
+    if type(value) is not int or not 1 <= value <= MAX_ARTICLE_WORKERS:
+        raise RequestError("invalid_request")
+    return value
+
+
+def resolve_knowledge_workers(value=None):
+    """解析并校验知识策展并行泳道数（默认 1，支持 1–4，亦可读 AFR_KNOWLEDGE_WORKERS 环境变量）。"""
+    if value is None:
+        raw = os.environ.get("AFR_KNOWLEDGE_WORKERS", "").strip()
+        if not raw:
+            return KNOWLEDGE_WORKERS
+        try:
+            parsed = int(raw)
+        except ValueError:
+            return KNOWLEDGE_WORKERS
+        return max(1, min(parsed, MAX_KNOWLEDGE_WORKERS))
+    if type(value) is not int or not 1 <= value <= MAX_KNOWLEDGE_WORKERS:
+        raise RequestError("invalid_request")
+    return value
 
 
 def database(vault):
     state = inside(vault, ".afr")
     state.mkdir(exist_ok=True)
-    db = sqlite3.connect(inside(vault, ".afr/workflow.sqlite"))
+    db = storage.connect(inside(vault, ".afr/workflow.sqlite"))
     db.row_factory = sqlite3.Row
     db.execute("""CREATE TABLE IF NOT EXISTS workflow (
         sha256 TEXT PRIMARY KEY, folder TEXT NOT NULL, admitted INTEGER NOT NULL,
@@ -93,8 +131,11 @@ def status(vault):
     return {"articles": articles, "cross_article_review": details(review), "knowledge_summary": details(knowledge)}
 
 
-def process_article(vault, identifier, approvals, *, preserve_original):
-    result = semantic.process(vault, identifier, approvals, preserve_original=preserve_original)
+def process_article(vault, identifier, approvals, *, preserve_original, runtime_config=None):
+    kwargs = {"preserve_original": preserve_original}
+    if runtime_config is not None:
+        kwargs["runtime_config"] = runtime_config
+    result = semantic.process(vault, identifier, approvals, **kwargs)
     if result["state"] == "existing_publication":
         raise RequestError("legacy_publication_requires_review")
     count = result.get("topics")
@@ -108,10 +149,18 @@ def _event(db, scope, kind, error=None, retry_at=None):
                (scope, kind, time.time(), error, retry_at))
 
 
+def _retry_delay(error, attempts):
+    if error in {"codex_rate_limited", "antigravity_rate_limited"}:
+        return 120 * (2 ** max(0, attempts - 1))
+    if error in {"codex_authentication", "antigravity_authentication"}:
+        return 300 * max(1, attempts)
+    return 30 * max(1, attempts)
+
+
 def record_failure(db, row, exc):
     error = str(exc) if isinstance(exc, RequestError) else "local_io_failed"
     attempts = 0 if error == "local_only" else row["attempts"] + 1
-    next_at = 0 if error in ARTICLE_NEEDS_RETRY else int(time.time()) + 30 * attempts
+    next_at = 0 if error in ARTICLE_NEEDS_RETRY else int(time.time()) + _retry_delay(error, attempts)
     with db:
         if error in {"revision_changed", "existing_question_required"}:
             db.execute("UPDATE workflow SET plan=NULL WHERE sha256=?", (row["sha256"],))
@@ -130,7 +179,7 @@ def _signed_knowledge_terms(vault, db, versions, folders):
         publication = semantic.receipt(vault, sha, "publication")
         try:
             files = (review.stat(), publication.stat())
-            revision = ":".join(f"{item.st_ino}-{item.st_size}-{item.st_mtime_ns}" for item in files)
+            revision = "v3:" + ":".join(f"{item.st_ino}-{item.st_size}-{item.st_mtime_ns}" for item in files)
             previous = db.execute("SELECT * FROM knowledge_article_terms WHERE sha256=?", (sha,)).fetchone()
             if previous and previous["revision"] == revision:
                 records[sha] = (set(json.loads(previous["focus"])), set(json.loads(previous["context"])))
@@ -146,8 +195,17 @@ def _signed_knowledge_terms(vault, db, versions, folders):
             title = re.sub(r"(?<![a-f0-9])[a-f0-9]{8,64}(?![a-f0-9])", "",
                            folders.get(sha, "").rsplit("/", 1)[-1])
             groups = plan["groups"]
-            focus = _words(" ".join([title, *(group["title"] + " " + group["branch"] for group in groups)]))
-            context = _words(" ".join(group["summary"][:200] for group in groups))
+            viewpoint_terms = [
+                f"{record.get('judgment', '')} {record.get('speaker', '')} {' '.join(record.get('entities', ()))}"
+                for group in groups for record in group.get("viewpoints", ())
+                if isinstance(record, dict)
+            ]
+            focus = entities.expand_terms(_words(" ".join([
+                title,
+                *(group["title"] + " " + group["branch"] for group in groups),
+                *viewpoint_terms,
+            ])))
+            context = entities.expand_terms(_words(" ".join(group["summary"][:200] for group in groups)))
         except (OSError, RequestError, KeyError, TypeError, AttributeError, ValueError):
             continue
         records[sha] = (focus, context)
@@ -183,16 +241,18 @@ def _related_knowledge_sources(vault, db, new, candidates, folders, limit):
             if event["sha256"] in eligible:
                 labels[event["sha256"]].append((subjects, dimensions))
     frequency = Counter(term for sha in eligible for term in terms[sha][0])
-    ranked = []
-    for sha in candidates:
-        if sha not in eligible:
-            continue
-        focus, context = terms[sha]
-        best = 0.0
-        for title, summary in incoming.values():
+
+    # 按每篇新来料分别排序再轮询取优，防止单篇热门文章吃光全部旧出处名额。
+    per_incoming = []
+    for inc_sha, (title, summary) in incoming.items():
+        matches = []
+        for sha in candidates:
+            if sha not in eligible:
+                continue
+            focus, context = terms[sha]
             shared = (focus & title) | (focus & summary) | (context & title)
             focused = focus & title
-            # 必须存在具体标题/主线的交集或对象与维度同时吻合。通用摘要词不能独自匹配。
+            # 必须存在具体标题/主线/签发观点的交集或对象与维度同时吻合。通用摘要词不能独自匹配。
             direct = (sum(1 / frequency.get(term, 1) for term in shared)
                       if len(shared) >= 2 and focused else 0)
             known = max((2 + len(title & subjects) + len((title | summary) & dimensions)
@@ -200,13 +260,127 @@ def _related_knowledge_sources(vault, db, new, candidates, folders, limit):
                          if subjects and len(title & subjects) >= (len(subjects) + 1) // 2
                          and dimensions and len((title | summary) & dimensions) >= (len(dimensions) + 1) // 2),
                         default=0)
-            best = max(best, direct, known)
-        if best:
-            ranked.append((best, sha))
-    return [sha for _, sha in sorted(ranked, key=lambda match: (-match[0], match[1]))[:limit]]
+            score = max(direct, known)
+            if score:
+                matches.append((score, sha))
+        if matches:
+            matches.sort(key=lambda match: (-match[0], match[1]))
+            per_incoming.append((matches[0][0], inc_sha, matches))
+    per_incoming.sort(key=lambda item: (-item[0], item[1]))
+
+    selected = []
+    selected_set = set()
+    cursors = [0] * len(per_incoming)
+    while len(selected) < limit:
+        progressed = False
+        for idx, (_, _, matches) in enumerate(per_incoming):
+            while cursors[idx] < len(matches) and matches[cursors[idx]][1] in selected_set:
+                cursors[idx] += 1
+            if cursors[idx] < len(matches):
+                _, peer = matches[cursors[idx]]
+                cursors[idx] += 1
+                selected.append(peer)
+                selected_set.add(peer)
+                progressed = True
+                if len(selected) >= limit:
+                    break
+        if not progressed:
+            break
+    return selected
 
 
-def _knowledge_batch(vault, db, versions, folders, *, allow_new=True):
+_GENERIC_LANE_TOKENS = frozenset({
+    "原文未明示", "作者", "研报", "调研", "行业调研", "业调", "报告", "分析师", "机构", "行业",
+    "公司", "市场", "中国", "全球", "预计", "可能", "认为", "表示", "指出", "同比", "环比",
+    "增长", "下降", "提升", "持续", "阶段", "目前", "未来", "主要", "核心", "方面",
+    "纪要", "直播", "分享", "交流", "会议", "问答", "摘要", "专题", "深度", "研究", "逻辑",
+})
+_DATE_NOISE_TERM = re.compile(r"^(?:\d{1,4}[年月日至号]?|[年月]\d{1,2}|q[1-4]|h[12]|\d{4}-\d{1,2}(?:-\d{1,2})?|上半年|下半年|一季度|二季度|三季度|四季度)$")
+
+
+def _folder_domain(folder):
+    parts = (folder or "").split("/")
+    return parts[1] if len(parts) >= 3 and parts[0] == "资料档案" else ""
+
+
+def _signal_terms(focus):
+    """过滤日期、月份与高频通用措辞，保留能代表具体实体/主题的冲突检测词。"""
+    return {
+        term for term in focus
+        if term not in _GENERIC_LANE_TOKENS and not _DATE_NOISE_TERM.fullmatch(term)
+    }
+
+
+def _terms_conflict(left_terms, right_terms):
+    shared = left_terms & right_terms
+    if not shared:
+        return False
+    # 命中任一受控实体别名（如英伟达/台积电/CoWoS/HBM等）即视为相关，串行以保障时间线衔接。
+    if any(term in entities._TOKEN_TO_GROUP for term in shared):
+        return True
+    # 无受控实体命中时，要求至少 4 个高区分度主题词重合（且占较短集合 >=25%），避免普通词/日期误杀并行度。
+    smallest = min(len(left_terms), len(right_terms))
+    return len(shared) >= 4 and len(shared) * 4 >= smallest
+
+
+def _batch_focus_terms(vault, db, shas, folders):
+    terms = _signed_knowledge_terms(vault, db, shas, folders)
+    union = set()
+    for sha in shas:
+        focus, _ = terms.get(sha, (set(), set()))
+        union.update(_signal_terms(focus))
+    return union
+
+
+def _pick_curator_batch(vault, db, new, folders, limit, *,
+                        excluded_terms=frozenset(), preferred_avoid_domains=frozenset(),
+                        split_unrelated=False):
+    """策展模式优先调度最新投放的已签发文章，并按不重叠实体/焦点词支持多泳道安全并行。"""
+    if not new:
+        return []
+    need_terms = len(new) > limit or bool(excluded_terms) or split_unrelated
+    terms = _signed_knowledge_terms(vault, db, new, folders) if need_terms else {}
+    if excluded_terms:
+        # 仅挑选与所有正在运行泳道在实体/高区分度焦点词上不冲突的文章，避免并发改撞同一主题。
+        eligible = [
+            sha for sha in new
+            if not _terms_conflict(_signal_terms(terms.get(sha, (set(), set()))[0]), excluded_terms)
+        ]
+        if not eligible:
+            return []
+        # 优先不同领域泳道，其次按最新投放顺序挑选锚点。
+        diff_domain = [sha for sha in eligible if _folder_domain(folders.get(sha, "")) not in preferred_avoid_domains]
+        anchor = diff_domain[-1] if diff_domain else eligible[-1]
+        pool = [sha for sha in reversed(eligible) if sha != anchor]
+    else:
+        if len(new) <= limit and not split_unrelated:
+            return list(new)
+        anchor = new[-1]
+        pool = list(reversed(new[:-1]))
+
+    anchor_focus, anchor_ctx = terms.get(anchor, (set(), set()))
+    anchor_sig = _signal_terms(anchor_focus)
+    scored = []
+    for pos, sha in enumerate(pool):
+        focus, ctx = terms.get(sha, (set(), set()))
+        sig = _signal_terms(focus)
+        overlap = len(anchor_sig & sig) * 3 + len((anchor_sig | _signal_terms(anchor_ctx)) & (sig | _signal_terms(ctx)))
+        scored.append((overlap, -pos, sha))
+    scored.sort(reverse=True)
+    # 有实质词项亲和度时聚到同批；多泳道模式下仅在确属相关主题时合批，其余无关稿件交由其他泳道并行处理。
+    threshold = 6 if split_unrelated else 3
+    related = [
+        sha for overlap, _, sha in scored
+        if overlap >= threshold or (split_unrelated and _terms_conflict(anchor_sig, _signal_terms(terms.get(sha, (set(), set()))[0])))
+    ][:limit - 1]
+    return [anchor, *related] if related else [anchor]
+
+
+def _knowledge_batch(vault, db, versions, folders, *, allow_new=True, mode="batch",
+                     active_scopes=frozenset(), excluded_terms=frozenset(),
+                     preferred_avoid_domains=frozenset(), split_unrelated=False):
+    from . import curator
+
     authorized = set(versions)
     now = time.time()
     ready = db.execute("SELECT scope FROM knowledge_batches WHERE state IN ('ready','no_common_topic')").fetchall()
@@ -214,71 +388,116 @@ def _knowledge_batch(vault, db, versions, folders, *, allow_new=True):
     pending = db.execute("""SELECT * FROM knowledge_batches
         WHERE state IN ('working','pending') ORDER BY rowid""").fetchall()
     for row in pending:
+        if row["scope"] in active_scopes:
+            continue
         manifest = json.loads(row["result"])
         if not set(manifest["versions"]).issubset(authorized):
             with db:
                 db.execute("UPDATE knowledge_batches SET state='superseded',error='local_only' WHERE scope=?",
                            (row["scope"],))
                 db.execute("DELETE FROM knowledge_sources WHERE scope=?", (row["scope"],))
+        elif mode == "curator" and manifest.get("mode") != "curator":
+            # 切入策展模式时释放旧大批量中断任务，改由轻量化增量策展接管。
+            with db:
+                db.execute("UPDATE knowledge_batches SET state='superseded',error='mode_upgraded' WHERE scope=?",
+                           (row["scope"],))
+                db.execute("DELETE FROM knowledge_sources WHERE scope=?", (row["scope"],))
         elif row["attempts"] < RETRY_LIMIT and row["next_at"] <= now:
+            if excluded_terms and _terms_conflict(_batch_focus_terms(vault, db, manifest["new_versions"], folders), excluded_terms):
+                continue
+            if row["state"] != "working":
+                with db:
+                    db.execute("UPDATE knowledge_batches SET state='working' WHERE scope=?", (row["scope"],))
+                row = db.execute("SELECT * FROM knowledge_batches WHERE scope=?", (row["scope"],)).fetchone()
             return row, manifest
     if not allow_new:
         return None, None
 
     observed = dict(db.execute("SELECT sha256,scope FROM knowledge_sources"))
     completed = [sha for sha in versions if observed.get(sha) in ready_scopes]
-    # 第一批可一并比较十篇。续批为允许使用的既有出处保留位置。
     new = [sha for sha in versions if sha not in observed]
     if not new:
         return None, None
-    comparison_count = min(len(new), KNOWLEDGE_BATCH_SIZE - 2)
-    peer_limit = min(KNOWLEDGE_PEER_LIMIT, KNOWLEDGE_BATCH_SIZE - comparison_count)
-    peers = _related_knowledge_sources(vault, db, new[:comparison_count], completed, folders, peer_limit)
-    new = new[:KNOWLEDGE_BATCH_SIZE - len(peers)] if not peers else new[:comparison_count]
-    manifest = {"versions": sorted(new + peers), "new_versions": sorted(new)}
+    if mode == "curator":
+        picked = _pick_curator_batch(
+            vault, db, new, folders, curator.MAX_CURATOR_BATCH,
+            excluded_terms=excluded_terms, preferred_avoid_domains=preferred_avoid_domains,
+            split_unrelated=split_unrelated,
+        )
+        if not picked:
+            return None, None
+        manifest = {"versions": sorted(picked), "new_versions": sorted(picked), "mode": "curator"}
+    else:
+        # 旧批量模式：第一批可一并比较十篇，续批为允许使用的既有出处保留位置。
+        comparison_count = min(len(new), KNOWLEDGE_BATCH_SIZE - 2)
+        peer_limit = min(KNOWLEDGE_PEER_LIMIT, KNOWLEDGE_BATCH_SIZE - comparison_count)
+        peers = _related_knowledge_sources(vault, db, new[:comparison_count], completed, folders, peer_limit)
+        new = new[:KNOWLEDGE_BATCH_SIZE - len(peers)] if not peers else new[:comparison_count]
+        manifest = {"versions": sorted(new + peers), "new_versions": sorted(new)}
     scope = semantic.fingerprint(manifest)
     with db:
         db.execute("""INSERT INTO knowledge_batches (scope,state,result) VALUES (?,'working',?)
                    ON CONFLICT(scope) DO UPDATE SET state='working',attempts=0,next_at=0,
                    error=NULL,result=excluded.result""", (scope, json.dumps(manifest)))
-        db.executemany("INSERT INTO knowledge_sources VALUES (?,?)", ((sha, scope) for sha in new))
+        db.executemany("INSERT INTO knowledge_sources VALUES (?,?)",
+                       ((sha, scope) for sha in manifest["new_versions"]))
     return db.execute("SELECT * FROM knowledge_batches WHERE scope=?", (scope,)).fetchone(), manifest
 
 
-def supplement_knowledge(vault, db, approvals):
-    from . import knowledge
+def _in_final_review(vault, sha):
+    """文章已产出初稿且尚未签发，处于签发前校读或返工阶段。"""
+    try:
+        folder = inside(vault, f".afr/analysis/{sha}")
+    except RequestError:
+        return False
+    if not folder.is_dir():
+        return False
+    return any(folder.glob("*-reader.json")) or any(folder.glob("*-source_topics.json"))
 
-    rows = db.execute("""SELECT w.sha256,w.folder,w.phase,w.error,w.attempts, s.scope,
+
+def _claim_knowledge_batch(vault, db, approvals, *, runtime_config=None, knowledge_mode="batch",
+                           active_scopes=frozenset(), excluded_terms=frozenset(),
+                           preferred_avoid_domains=frozenset(), split_unrelated=False):
+    config = runtime.ensure(runtime_config)
+    rows = db.execute("""SELECT w.sha256,w.folder,w.phase,w.error,w.attempts,w.next_at, s.scope,
         COALESCE((SELECT e.at FROM workflow_events e WHERE e.kind='article_signed' AND e.scope=w.sha256
                   ORDER BY e.id DESC LIMIT 1), w.admitted) AS signed_at
         FROM workflow w LEFT JOIN knowledge_sources s USING(sha256) ORDER BY w.admitted,w.rowid""").fetchall()
-    allowed = semantic.approved_versions(approvals)
+    allowed = semantic.approved_versions(approvals, destination=config.required_destinations(runtime.KNOWLEDGE_ROLES))
     approved = [row for row in rows if row["sha256"] in allowed]
-    # 同批正常签发时合并总结。已有可比证据等候满窗口后，可在长文继续处理时先更新。
-    pending_articles = any(row["phase"] != "ready" and row["error"] not in ARTICLE_NEEDS_RETRY
-                           and row["attempts"] < RETRY_LIMIT for row in approved)
-    cutoff = time.time() - KNOWLEDGE_MAX_WAIT_SECONDS
-    overdue = any(row["phase"] == "ready" and row["scope"] is None and row["signed_at"] <= cutoff
-                  for row in approved)
+    now = time.time()
+    # 失败退避、耗尽重试或需要人工处理的文章不拖住已签发批次，迟签材料在后续批次补入。
+    active_pending = [
+        row for row in approved
+        if row["phase"] != "ready"
+        and row["error"] not in ARTICLE_NEEDS_RETRY
+        and row["attempts"] < RETRY_LIMIT
+        and not (row["error"] not in (None, "local_only") and row["next_at"] > now)
+    ]
+    pending_articles = bool(active_pending)
+    wait_limit = KNOWLEDGE_CURATOR_WAIT_SECONDS if knowledge_mode == "curator" else KNOWLEDGE_MAX_WAIT_SECONDS
+    cutoff = now - wait_limit
+    unassigned_ready = [row["signed_at"] for row in approved if row["phase"] == "ready" and row["scope"] is None]
+    earliest_ready = min(unassigned_ready, default=None)
+    overdue = earliest_ready is not None and earliest_ready <= cutoff
+    if (overdue and len(active_pending) == 1
+            and _in_final_review(vault, active_pending[0]["sha256"])
+            and earliest_ready > cutoff - KNOWLEDGE_FINAL_REVIEW_GRACE_SECONDS):
+        # 常规等待到期时，若只剩一篇且已进入签发前校读，最多再宽限一次 5 秒。
+        overdue = False
     versions = [row["sha256"] for row in approved if row["phase"] == "ready"]
-    state, manifest = _knowledge_batch(vault, db, versions, {row["sha256"]: row["folder"] for row in approved},
-                                       allow_new=not pending_articles or overdue)
-    if state is None:
-        return
-    scope = state["scope"]
-    with db:
-        _event(db, scope, "knowledge_started")
-    try:
-        result = knowledge.run(vault, manifest["versions"], approvals, new_version_ids=manifest["new_versions"])
-    except (RequestError, OSError, sqlite3.Error) as exc:
-        error = str(exc) if isinstance(exc, RequestError) else "local_io_failed"
-        attempts = state["attempts"] + 1
-        next_at = int(time.time()) + 30 * attempts
-        with db:
-            db.execute("UPDATE knowledge_batches SET state='pending',error=?,attempts=?,next_at=? WHERE scope=?",
-                       (error, attempts, next_at, scope))
-            _event(db, scope, "knowledge_failed", error, next_at)
-        return
+    folders = {row["sha256"]: row["folder"] for row in approved}
+    state, manifest = _knowledge_batch(
+        vault, db, versions, folders,
+        allow_new=not pending_articles or overdue, mode=knowledge_mode,
+        active_scopes=active_scopes, excluded_terms=excluded_terms,
+        preferred_avoid_domains=preferred_avoid_domains,
+        split_unrelated=split_unrelated,
+    )
+    return state, manifest, folders
+
+
+def _record_knowledge_outcome(db, scope, manifest, result):
     phase = "ready"
     if result.get("topics") == 0:
         if result.get("deferred_topics"):
@@ -289,6 +508,41 @@ def supplement_knowledge(vault, db, approvals):
         db.execute("UPDATE knowledge_batches SET state=?,error=NULL,next_at=0,result=? WHERE scope=?",
                    (phase, json.dumps({**manifest, **result}, ensure_ascii=False), scope))
         _event(db, scope, "knowledge_finished")
+
+
+def _record_knowledge_failure(db, scope, previous_attempts, exc):
+    error = str(exc) if isinstance(exc, RequestError) else "local_io_failed"
+    attempts = previous_attempts + 1
+    next_at = int(time.time()) + _retry_delay(error, attempts)
+    with db:
+        db.execute("UPDATE knowledge_batches SET state='pending',error=?,attempts=?,next_at=? WHERE scope=?",
+                   (error, attempts, next_at, scope))
+        _event(db, scope, "knowledge_failed", error, next_at)
+
+
+def supplement_knowledge(vault, db, approvals, *, runtime_config=None, knowledge_mode="batch"):
+    from . import curator, knowledge
+
+    state, manifest, _ = _claim_knowledge_batch(
+        vault, db, approvals, runtime_config=runtime_config, knowledge_mode=knowledge_mode,
+    )
+    if state is None:
+        return
+    scope = state["scope"]
+    with db:
+        _event(db, scope, "knowledge_started")
+    try:
+        if manifest.get("mode") == "curator" or knowledge_mode == "curator":
+            result = curator.run(vault, manifest["new_versions"], approvals, runtime_config=runtime_config)
+        else:
+            kwargs = {"new_version_ids": manifest["new_versions"]}
+            if runtime_config is not None:
+                kwargs["runtime_config"] = runtime_config
+            result = knowledge.run(vault, manifest["versions"], approvals, **kwargs)
+    except (RequestError, OSError, sqlite3.Error) as exc:
+        _record_knowledge_failure(db, scope, state["attempts"], exc)
+        return
+    _record_knowledge_outcome(db, scope, manifest, result)
 
 
 def seed_baseline(vault, inbox, *, legacy_roots=(), legacy_db=None):
@@ -313,13 +567,13 @@ def seed_baseline(vault, inbox, *, legacy_roots=(), legacy_db=None):
         ):
             db_path = inside(vault, f".afr/{filename}")
             if db_path.is_file():
-                with contextlib.closing(sqlite3.connect(db_path.as_uri() + "?mode=ro", uri=True)) as db:
+                with contextlib.closing(storage.connect(db_path, readonly=True)) as db:
                     tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                     for table, query in queries.items():
                         if table in tables:
                             historical.update(sha for (sha,) in db.execute(query))
         if legacy_db is not None:
-            with contextlib.closing(sqlite3.connect(legacy_db.as_uri() + "?mode=ro", uri=True)) as db:
+            with contextlib.closing(storage.connect(legacy_db, readonly=True)) as db:
                 historical.update(sha for (sha,) in db.execute("""
                     SELECT json_extract(a.value, '$.object_sha256')
                     FROM evidence_snapshots s, json_each(s.artifact_manifest_json) a
@@ -431,19 +685,34 @@ def _index_ready_articles(vault, db, errors):
                 _event(db, sha, "article_indexed")
 
 
-def _knowledge_worker(vault, approvals):
+def _knowledge_worker(vault, approvals, runtime_config=None, knowledge_mode="batch"):
     with contextlib.closing(database(vault)) as db:
-        supplement_knowledge(vault, db, approvals)
+        kwargs = {}
+        if runtime_config is not None:
+            kwargs["runtime_config"] = runtime_config
+        if knowledge_mode != "batch":
+            kwargs["knowledge_mode"] = knowledge_mode
+        supplement_knowledge(vault, db, approvals, **kwargs)
+
+
+def _run_curator_lane(vault, manifest, approvals, runtime_config=None):
+    from . import curator
+
+    return curator.run(vault, manifest["new_versions"], approvals, runtime_config=runtime_config)
 
 
 class WatchJobs:
-    """监听器跨扫描保留正在运行的任务，所有篇内状态仍由监听主线程写入。"""
+    """监听器跨扫描保留正在运行的任务，所有状态库写入均由监听主线程串行完成。"""
 
-    def __init__(self):
-        self._article_pool = ThreadPoolExecutor(max_workers=ARTICLE_WORKERS)
-        self._knowledge_pool = ThreadPoolExecutor(max_workers=1)
+    def __init__(self, *, article_workers=None, knowledge_workers=None):
+        self.article_workers = resolve_article_workers(article_workers)
+        self.knowledge_workers = resolve_knowledge_workers(knowledge_workers)
+        self._article_pool = ThreadPoolExecutor(max_workers=self.article_workers)
+        self._knowledge_pool = ThreadPoolExecutor(max_workers=self.knowledge_workers)
         self.articles = {}
         self._knowledge = None
+        self._knowledge_lanes = {}
+        self.knowledge_error = None
         self._next_retry = None
         self.stopping = Event()
 
@@ -462,7 +731,7 @@ class WatchJobs:
             del self.articles[future]
             try:
                 count = future.result()
-            except (RequestError, OSError, sqlite3.Error) as exc:
+            except Exception as exc:
                 record_failure(db, row, exc)
                 continue
             with db:
@@ -470,9 +739,10 @@ class WatchJobs:
                     WHERE sha256=?""", (json.dumps(list(range(1, count + 1))), row["sha256"]))
                 _event(db, row["sha256"], "article_signed")
 
-    def schedule_articles(self, vault, db, approvals, preserve_original, attempted=None):
+    def schedule_articles(self, vault, db, approvals, preserve_original, attempted=None, *, runtime_config=None):
+        config = runtime.ensure(runtime_config)
         running = {row["sha256"] for row in self.articles.values()}
-        allowed = semantic.approved_versions(approvals)
+        allowed = semantic.approved_versions(approvals, destination=config.required_destinations(runtime.ARTICLE_ROLES))
         now = time.time()
         self._next_retry = None
         rows = db.execute("SELECT * FROM workflow WHERE phase!='ready' ORDER BY admitted,rowid").fetchall()
@@ -487,7 +757,7 @@ class WatchJobs:
                 continue
             if error != "local_only" and row["attempts"] >= RETRY_LIMIT:
                 continue
-            if len(self.articles) >= ARTICLE_WORKERS:
+            if len(self.articles) >= self.article_workers:
                 continue
             if error != "local_only" and row["next_at"] > now:
                 if self._next_retry is None or row["next_at"] < self._next_retry:
@@ -497,20 +767,87 @@ class WatchJobs:
                 _event(db, sha, "article_started")
             if attempted is not None:
                 attempted.add(sha)
-            future = self._article_pool.submit(process_article, vault, sha, approvals, preserve_original=preserve_original)
+            kwargs = {"preserve_original": preserve_original}
+            if runtime_config is not None:
+                kwargs["runtime_config"] = runtime_config
+            future = self._article_pool.submit(process_article, vault, sha, approvals, **kwargs)
             self.articles[future] = row
 
-    def schedule_knowledge(self, vault, approvals):
-        if self._knowledge is None or self._knowledge.done():
-            if self._knowledge is not None:
-                self._knowledge.result()
-            self._knowledge = self._knowledge_pool.submit(_knowledge_worker, vault, approvals)
+    def complete_knowledge(self, db):
+        for future, lane in list(self._knowledge_lanes.items()):
+            if not future.done():
+                continue
+            del self._knowledge_lanes[future]
+            scope = lane["scope"]
+            try:
+                result = future.result()
+            except Exception as exc:
+                _record_knowledge_failure(db, scope, lane["attempts"], exc)
+                if not isinstance(exc, (RequestError, OSError, sqlite3.Error)):
+                    self.knowledge_error = "local_io_failed"
+                continue
+            _record_knowledge_outcome(db, scope, lane["manifest"], result)
+            self.knowledge_error = None
+
+    def schedule_knowledge(self, vault, approvals, *, runtime_config=None, knowledge_mode="batch", db=None):
+        if knowledge_mode != "curator" or self.knowledge_workers <= 1:
+            if self._knowledge is None or self._knowledge.done():
+                if self._knowledge is not None:
+                    try:
+                        self._knowledge.result()
+                    except Exception as exc:
+                        self.knowledge_error = str(exc) if isinstance(exc, RequestError) else "local_io_failed"
+                    else:
+                        self.knowledge_error = None
+                if knowledge_mode != "batch":
+                    self._knowledge = self._knowledge_pool.submit(
+                        _knowledge_worker, vault, approvals, runtime_config, knowledge_mode,
+                    )
+                elif runtime_config is not None:
+                    self._knowledge = self._knowledge_pool.submit(_knowledge_worker, vault, approvals, runtime_config)
+                else:
+                    self._knowledge = self._knowledge_pool.submit(_knowledge_worker, vault, approvals)
+            return
+
+        ctx = contextlib.nullcontext(db) if db is not None else contextlib.closing(database(vault))
+        with ctx as conn:
+            self.complete_knowledge(conn)
+            while len(self._knowledge_lanes) < self.knowledge_workers:
+                active_scopes = frozenset(lane["scope"] for lane in self._knowledge_lanes.values())
+                active_terms = frozenset().union(*(lane["terms"] for lane in self._knowledge_lanes.values())) if self._knowledge_lanes else frozenset()
+                active_domains = frozenset().union(*(lane["domains"] for lane in self._knowledge_lanes.values())) if self._knowledge_lanes else frozenset()
+                state, manifest, folders = _claim_knowledge_batch(
+                    vault, conn, approvals, runtime_config=runtime_config, knowledge_mode="curator",
+                    active_scopes=active_scopes, excluded_terms=active_terms,
+                    preferred_avoid_domains=active_domains,
+                    split_unrelated=True,
+                )
+                if state is None:
+                    break
+                scope = state["scope"]
+                with conn:
+                    _event(conn, scope, "knowledge_started")
+                lane_terms = _batch_focus_terms(vault, conn, manifest["new_versions"], folders)
+                lane_domains = frozenset(
+                    dom for dom in (_folder_domain(folders.get(sha, "")) for sha in manifest["new_versions"]) if dom
+                )
+                future = self._knowledge_pool.submit(_run_curator_lane, vault, manifest, approvals, runtime_config)
+                self._knowledge_lanes[future] = {
+                    "scope": scope,
+                    "manifest": manifest,
+                    "attempts": state["attempts"],
+                    "terms": lane_terms,
+                    "domains": lane_domains,
+                }
 
     def wait(self, seconds):
         futures = list(self.articles)
-        if futures or self._next_retry is not None:
+        if self._knowledge is not None and not self._knowledge.done():
+            futures.append(self._knowledge)
+        futures.extend(f for f in self._knowledge_lanes if not f.done())
+        if self.articles or self._knowledge_lanes or self._next_retry is not None:
             seconds = min(seconds, 3)
-        if len(self.articles) < ARTICLE_WORKERS and self._next_retry is not None:
+        if len(self.articles) < self.article_workers and self._next_retry is not None:
             seconds = min(seconds, max(0, self._next_retry - time.time()))
         if futures:
             wait(futures, timeout=seconds, return_when=FIRST_COMPLETED)
@@ -519,7 +856,8 @@ class WatchJobs:
 
 
 def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=False, new_articles=False,
-          legacy_db=None, rename_generic=False, jobs=None):
+          legacy_db=None, rename_generic=False, jobs=None, runtime_config=None, knowledge_mode="batch",
+          article_workers=None):
     binding = None
     historical = frozenset()
     warning = None
@@ -579,21 +917,30 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
                                                  jobs.stopping if jobs is not None else None)
         if jobs is None:
             # 单次运行仍同步完成当前可执行的文章，供重放和现有调用方使用。
-            with WatchJobs() as current:
+            with WatchJobs(article_workers=article_workers) as current:
                 attempted = set()
                 _index_ready_articles(vault, db, collected["errors"])
-                current.schedule_articles(vault, db, approvals, preserve_original, attempted)
+                current.schedule_articles(vault, db, approvals, preserve_original, attempted,
+                                          runtime_config=runtime_config)
                 while current.articles:
                     wait(list(current.articles), return_when=FIRST_COMPLETED)
                     current.complete_articles(db)
                     _index_ready_articles(vault, db, collected["errors"])
-                    current.schedule_articles(vault, db, approvals, preserve_original, attempted)
-            supplement_knowledge(vault, db, approvals)
+                    current.schedule_articles(vault, db, approvals, preserve_original, attempted,
+                                              runtime_config=runtime_config)
+            kb_kwargs = {}
+            if runtime_config is not None:
+                kb_kwargs["runtime_config"] = runtime_config
+            if knowledge_mode != "batch":
+                kb_kwargs["knowledge_mode"] = knowledge_mode
+            supplement_knowledge(vault, db, approvals, **kb_kwargs)
         else:
             jobs.complete_articles(db)
             _index_ready_articles(vault, db, collected["errors"])
-            jobs.schedule_articles(vault, db, approvals, preserve_original)
-            jobs.schedule_knowledge(vault, approvals)
+            jobs.schedule_articles(vault, db, approvals, preserve_original, runtime_config=runtime_config)
+            jobs.schedule_knowledge(vault, approvals, runtime_config=runtime_config, knowledge_mode=knowledge_mode, db=db)
+            if jobs.knowledge_error:
+                result["errors"].append({"file": "knowledge_summary", "error": jobs.knowledge_error})
     return {**result, **status(vault)}
 
 
