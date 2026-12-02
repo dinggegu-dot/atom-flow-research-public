@@ -9,7 +9,7 @@ import sqlite3
 import sys
 from urllib.parse import quote
 
-from . import entities, knowledge, locations, questions, runtime, semantic, storage
+from . import entities, knowledge, legacy_mcp, locations, questions, runtime, semantic, storage
 from .intake import inside
 from .library import RequestError
 from .presentation import evidence_for
@@ -49,7 +49,7 @@ def tool(name, description, properties, required, *, read_only=True):
 TOOLS = {
     spec["name"]: spec for spec in (
         tool("list_articles", "列出当前会话获准使用的固定文章版本及其已校读的论述。", {}, []),
-        tool("search_articles", "按关键词与中英文实体别名跨篇检索已获准研报的标题、签发观点、卡片摘要及固定原文段落。",
+        tool("search_articles", "按关键词与中英文实体别名跨篇检索已获准研报。all/source 包含获准的迁移固定原文。",
              {"query": TEXT, "limit": LIMIT, "scope": ARTICLE_SEARCH_SCOPE}, ["query"]),
         tool("read_article", "分页读取获准固定原文。start 为从 1 开始的段号，offset 为段内字符位置；继续时使用 next。",
              {"article_sha": SHA, "start": REVISION, "limit": LIMIT, "offset": OFFSET},
@@ -157,6 +157,15 @@ class ResearchTools:
             + quote(relative_path, safe="")
         )
 
+    def _legacy_articles(self):
+        # 历史快照的读取授权仅用于文章工具，不加入问题、知识总结或写入的签发许可。
+        if not self.allow_signed or isinstance(self.approvals, semantic.WatchApprovals):
+            return None
+        policy = semantic.read_approval_policy(self.approvals, destination=self.destination, mode=0o600)
+        if policy.get("allow_signed_articles") is not True:
+            return None
+        return legacy_mcp.load(self.vault)
+
     def available_tools(self):
         return [spec for name, spec in TOOLS.items()
                 if (spec["annotations"]["readOnlyHint"] or self.allow_write)
@@ -232,7 +241,11 @@ class ResearchTools:
 
     def read_article(self, sha, start, limit, offset=0):
         folder, evidence = evidence_for(self.vault, sha)
-        parts = evidence["parts"]
+        source_path = f"{folder.relative_to(self.vault).as_posix()}/固定原文.md"
+        return self._read_parts(sha, source_path, evidence["parts"], start, limit, offset)
+
+    @staticmethod
+    def _read_parts(sha, source_path, parts, start, limit, offset):
         if not parts:
             raise RequestError("requires_ocr")
         if start > len(parts) or (offset and offset >= len(parts[start - 1]["text"])):
@@ -252,7 +265,7 @@ class ResearchTools:
                 "number": number,
                 "offset": offset,
                 "text": fragment,
-                "path": f"{folder.relative_to(self.vault).as_posix()}/固定原文.md#^e{number}",
+                "path": f"{source_path}#^e{number}",
                 "locator": part["locator"],
             })
             if len(fragment) < len(suffix):
@@ -469,6 +482,23 @@ class ResearchTools:
         result["next"] = {"offset": index} if index < len(approved) else None
         return result
 
+    def _match_sources(self, parts, source_path, groups):
+        matches = []
+        for number, text in enumerate(parts, 1):
+            folded = text.casefold()
+            if entities.matches_query(folded, groups):
+                pos = min(folded.index(alias) for group in groups for alias in group if alias in folded)
+                path = f"{source_path}#^e{number}"
+                matches.append({
+                    "evidence_number": number,
+                    "snippet": text[max(0, pos - 40):pos + 160].replace("\n", " "),
+                    "source_path": path,
+                    "obsidian_uri": self._obsidian_uri(path),
+                })
+                if len(matches) >= 3:
+                    break
+        return matches
+
     def search_articles(self, versions, query, limit=10, *, scope="all"):
         """按关键词与中英文实体别名跨篇检索已获准研报的标题、签发观点、卡片摘要与固定原文。"""
         groups = entities.query_groups(query)
@@ -494,7 +524,6 @@ class ResearchTools:
 
             matched_vps = []
             matched_cards = []
-            matched_parts = []
 
             if plan is not None and scope in ("all", "viewpoints"):
                 for vp in semantic.article_viewpoints(plan):
@@ -531,22 +560,9 @@ class ResearchTools:
                         if len(matched_cards) >= 3:
                             break
 
-            if scope in ("all", "source"):
-                for number, part in enumerate(evidence["parts"], 1):
-                    text = part["text"]
-                    folded = text.casefold()
-                    if entities.matches_query(folded, groups):
-                        pos = next((folded.find(alias) for grp in groups for alias in grp if alias in folded), 0)
-                        snippet = text[max(0, pos - 40):pos + 160].replace("\n", " ")
-                        source_rel = f"{rel_folder}/固定原文.md#^e{number}"
-                        matched_parts.append({
-                            "evidence_number": number,
-                            "snippet": snippet,
-                            "source_path": source_rel,
-                            "obsidian_uri": self._obsidian_uri(source_rel),
-                        })
-                        if len(matched_parts) >= 3:
-                            break
+            matched_parts = self._match_sources(
+                (part["text"] for part in evidence["parts"]), f"{rel_folder}/固定原文.md", groups,
+            ) if scope in ("all", "source") else []
 
             if not (title_hit or matched_vps or matched_cards or matched_parts):
                 continue
@@ -567,8 +583,20 @@ class ResearchTools:
                 entry["matched_sources"] = matched_parts
             ranked.append((-score, sha, entry))
 
+        legacy = (self._legacy_articles() or {}) if scope in ("all", "source") else {}
+        for article in legacy.values():
+            sources = self._match_sources(article.parts, article.path, groups)
+            title_hit = entities.matches_query(article.title.casefold(), groups)
+            if not (title_hit or sources):
+                continue
+            entry = {"sha256": article.sha, "title": article.title, "legacy": True,
+                     "folder": article.path.rpartition("/")[0], "source_path": article.path,
+                     "obsidian_uri": self._obsidian_uri(article.path)}
+            if sources:
+                entry["matched_sources"] = sources
+            ranked.append((-(4 * title_hit + len(sources)), article.sha, entry))
         ranked.sort(key=lambda item: (item[0], item[1]))
-        return {"hits": [item[2] for item in ranked[:limit]], "searched_articles": len(versions)}
+        return {"hits": [item[2] for item in ranked[:limit]], "searched_articles": len(versions) + len(legacy)}
 
     def get_workflow_status(self, versions):
         """返回脱敏的 AFR 处理进度与知识策展状态计数（不泄漏未授权文件名或内容）。"""
@@ -590,13 +618,18 @@ class ResearchTools:
                 pass
         authorized_topics = len(self.list_knowledge_topics(versions, limit=100)["topics"])
         curator_detail = dashboard._knowledge_progress_detail(self.vault)
-        return {
+        result = {
             "authorized_articles": len(versions),
             "authorized_knowledge_topics": authorized_topics,
             "workflow_phases": workflow_counts,
             "knowledge_batches": batch_counts,
             "active_curator": curator_detail or "空闲",
         }
+        legacy = self._legacy_articles()
+        if legacy is not None:
+            result["legacy_articles"] = len(legacy)
+            result["authorized_articles"] += len(legacy)
+        return result
 
     def call(self, name, args):
         if name not in TOOLS:
@@ -604,7 +637,13 @@ class ResearchTools:
         validate_arguments(TOOLS[name]["inputSchema"], args)
         versions = self._authorized_versions()
         if name == "list_articles":
-            return self.list_articles(versions)
+            result = self.list_articles(versions)
+            legacy = self._legacy_articles() or {}
+            result["articles"].extend(
+                {"sha256": article.sha, "title": article.title, "state": "legacy", "topics": []}
+                for article in legacy.values()
+            )
+            return result
         if name == "search_articles":
             return self.search_articles(versions, args["query"], args.get("limit", 10),
                                         scope=args.get("scope", "all"))
@@ -624,7 +663,15 @@ class ResearchTools:
         if name in ("read_article", "read_topic"):
             sha = args["article_sha"]
             if sha not in versions:
-                raise RequestError("local_only")
+                article = (self._legacy_articles() or {}).get(sha) if name == "read_article" else None
+                if article is None:
+                    raise RequestError("local_only")
+                parts = [{"text": text, "locator": {"kind": "markdown", "anchor": f"^e{number}"}}
+                         for number, text in enumerate(article.parts, 1)]
+                result = self._read_parts(sha, article.path, parts, args["start"], args["limit"],
+                                          args.get("offset", 0))
+                result["legacy"] = True
+                return result
             if name == "read_article":
                 return self.read_article(sha, args["start"], args["limit"], args.get("offset", 0))
             return self.read_topic(sha, args["topic_id"], args.get("offset", 0),

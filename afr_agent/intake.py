@@ -47,10 +47,12 @@ def source_bytes(path, *, dir_fd=None):
         return data
 
 
-def private_json(path, limit):
+def private_json(path, limit, *, mode=None):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         metadata = os.fstat(stream.fileno())
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+                or metadata.st_mode & 0o077
+                or (mode is not None and stat.S_IMODE(metadata.st_mode) != mode)):
             raise ValueError("private_file_required")
         raw = stream.read(limit + 1)
         if len(raw) > limit:

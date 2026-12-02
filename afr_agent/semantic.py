@@ -408,11 +408,11 @@ def policy_destinations(policy):
     return frozenset(dests)
 
 
-def read_approval_policy(approvals, *, destination="OpenAI Codex"):
+def read_approval_policy(approvals, *, destination="OpenAI Codex", mode=None):
     if approvals is None:
         return {}
     try:
-        policy = private_json(approvals, 1024 * 1024)
+        policy = private_json(approvals, 1024 * 1024, mode=mode)
     except (OSError, ValueError):
         return {}
     permitted = policy_destinations(policy)
