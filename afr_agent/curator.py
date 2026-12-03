@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import time
 
 from . import entities, knowledge, mcp, runtime, semantic
@@ -1003,6 +1004,12 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
                                     pass
                             state["batches"][application_batch] = receipt
                             knowledge._save(path, state)
+                            # 幂等写入脱敏逻辑信号出箱，供下游政策/新闻 Agent 与产业链 Agent 监听，失败不阻断知识发布。
+                            try:
+                                from . import fast_index
+                                fast_index.emit_topic_signals(vault, state, identifiers)
+                            except (OSError, ValueError, sqlite3.Error, RequestError):
+                                pass
                         elif not from_review_cache:
                             knowledge._archive_rejected(
                                 directory, f"{batch}-{checkpoint}-review",

@@ -41,6 +41,8 @@ OPTIONAL_VIEWPOINT_FIELDS = {
     "event_date": {"type": "string"},
     "stage": {"type": "string", "enum": list(VIEWPOINT_STAGE_ENUM)},
 }
+# 产业链增强可选字段：保持 EXTRACTION_VIEWPOINT_FIELDS 兼容，不强制旧契约输出。
+EXTRA_OPTIONAL_VIEWPOINT_KEYS = frozenset({"chain_node", "company_claims"})
 EXTRACTION_VIEWPOINT_FIELDS = {**VIEWPOINT_FIELDS, **OPTIONAL_VIEWPOINT_FIELDS}
 GROUP_FIELDS = {**{key: {"type": value} for key, value in FIELDS.items()},
                 "viewpoints": {"type": "array", "items": {
@@ -141,7 +143,7 @@ def validate_viewpoints(group):
     if not isinstance(viewpoints, list):
         raise RequestError("invalid_viewpoints")
     required_keys = set(VIEWPOINT_FIELDS)
-    allowed_keys = required_keys | set(OPTIONAL_VIEWPOINT_FIELDS)
+    allowed_keys = required_keys | set(OPTIONAL_VIEWPOINT_FIELDS) | set(EXTRA_OPTIONAL_VIEWPOINT_KEYS)
     for record in viewpoints:
         if (not isinstance(record, dict)
                 or not required_keys.issubset(record.keys())
@@ -163,6 +165,15 @@ def validate_viewpoints(group):
                 raise RequestError("invalid_viewpoints")
         if "stage" in record:
             if not isinstance(record["stage"], str) or record["stage"] not in VIEWPOINT_STAGES:
+                raise RequestError("invalid_viewpoints")
+        if "chain_node" in record:
+            if not isinstance(record["chain_node"], str) or len(record["chain_node"]) > 80:
+                raise RequestError("invalid_viewpoints")
+        if "company_claims" in record:
+            claims = record["company_claims"]
+            if (not isinstance(claims, list) or len(claims) > 12
+                    or any(not isinstance(item, dict) or not isinstance(item.get("company"), str)
+                           or not item["company"].strip() for item in claims)):
                 raise RequestError("invalid_viewpoints")
         for citation in record["evidence"]:
             if (not isinstance(citation, dict) or set(citation) != {"number", "quote"}

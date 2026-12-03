@@ -9,7 +9,7 @@ import sqlite3
 import sys
 from urllib.parse import quote
 
-from . import entities, knowledge, legacy_mcp, locations, questions, runtime, semantic, storage
+from . import entities, fast_index, knowledge, legacy_mcp, locations, questions, runtime, semantic, storage
 from .intake import inside
 from .library import RequestError
 from .presentation import evidence_for
@@ -72,6 +72,11 @@ TOOLS = {
              {"topic_id": KNOWLEDGE_TOPIC_ID, "offset": OFFSET, "limit": LIMIT}, ["topic_id"]),
         tool("get_workflow_status", "查看 AFR 知识库当前已签发文章数、排队状态与知识策展实时进度（仅返回脱敏计数与阶段）。",
              {}, []),
+        tool("build_research_pack", "毫秒级复合研究包：一次返回已获准来源相关的知识时间线、分歧与待核查点、签发观点、提及实体/阶段及固定原文片段（含 Obsidian 链接）。",
+             {"query": TEXT, "category": CATEGORY, "limit_topics": LIMIT, "limit_articles": LIMIT, "limit_passages": LIMIT},
+             ["query"]),
+        tool("list_logic_signals", "读取 AFR 知识入账生成的脱敏逻辑变化信号（仅含主题、脱敏关键词与来源引用，不含原文正文），供下游政策/新闻与产业链 Agent 消费。",
+             {"category": CATEGORY, "limit": LIMIT}, []),
         tool("update_question", "用户确认保存后，把本次讨论的 Markdown 追加到指定版本的研究问题笔记，保留此前内容。",
              {"id": TEXT, "expected_revision": REVISION, "body": TEXT},
              ["id", "expected_revision", "body"], read_only=False),
@@ -649,6 +654,24 @@ class ResearchTools:
                                         scope=args.get("scope", "all"))
         if name == "get_workflow_status":
             return self.get_workflow_status(versions)
+        if name == "build_research_pack":
+            return fast_index.build_research_pack(
+                self.vault,
+                versions,
+                args["query"],
+                legacy_articles=self._legacy_articles(),
+                category=args.get("category"),
+                limit_topics=min(args.get("limit_topics", 6), 30),
+                limit_articles=min(args.get("limit_articles", 8), 30),
+                limit_passages=min(args.get("limit_passages", 10), 40),
+            )
+        if name == "list_logic_signals":
+            return fast_index.list_logic_signals(
+                self.vault,
+                versions,
+                category=args.get("category"),
+                limit=args.get("limit", 30),
+            )
         if name == "list_knowledge_topics":
             return self.list_knowledge_topics(versions, category=args.get("category"), limit=args.get("limit", 50))
         if name == "search_knowledge":
