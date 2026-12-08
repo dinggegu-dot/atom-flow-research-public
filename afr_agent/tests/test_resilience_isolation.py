@@ -11,7 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from afr_agent import antigravity, dashboard, workflow
+from afr_agent import antigravity, curator, dashboard, knowledge, workflow
 from afr_agent.library import RequestError
 
 
@@ -424,6 +424,83 @@ class ResilienceIsolationTests(unittest.TestCase):
             self.assertIn("暂不支持格式的文件已跳过", text)
             self.assertIn(".xls", text)
             self.assertIn(".pptx", text)
+
+    def test_curator_evidence_links_repost_no_typeerror_and_strip_paths_and_exc_location(self):
+        old_sha = "a" * 64
+        new_sha = "b" * 64
+        state = {
+            "topics": {
+                "k-testtopic00000000000001": {
+                    "object": "测试对象",
+                    "dimension": "测试维度",
+                    "category": "tech_industry",
+                    "main_judgment": "主判断",
+                    "events": [
+                        {
+                            "id": "e-prior000000000000000001",
+                            "sha256": old_sha,
+                            "topic_id": 1,
+                            "evidence_number": 1,
+                            "date": "2026-12-01",
+                            "stage": "其他",
+                            "kind": "观点",
+                            "origin": "机构甲",
+                            "independence": "独立",
+                            "claim": "原判断",
+                            "supersedes": "",
+                            "relation": "新增",
+                            "related_event": "",
+                            "evidence_links": [
+                                {"sha256": old_sha, "relation": "佐证", "origin": "机构乙"},
+                            ],
+                        }
+                    ],
+                }
+            }
+        }
+        catalog = curator._authorized_catalog(state, frozenset({old_sha, new_sha}))
+        ev_links = catalog["k-testtopic00000000000001"]["recent_events"][0]["evidence_links"]
+        self.assertIsInstance(ev_links, list)
+        self.assertEqual(ev_links[0]["origin"], "机构乙")
+
+        permitted = {ev["id"]: ev for ev in catalog["k-testtopic00000000000001"]["recent_events"]}
+        pointers = {(new_sha, 1, 1): ("新研报", "这是完整引文用于佐证测试。")}
+        raw_events = [
+            {
+                "sha256": new_sha,
+                "topic_id": 1,
+                "evidence_number": 1,
+                "quote": "这是完整引文用于佐证测试。",
+                "origin": "机构丙",
+                "independence": "独立",
+                "stage": "其他",
+                "date": "2026-12-08",
+                "kind": "观点",
+                "claim": "独立佐证原判断",
+                "supersedes": "",
+                "relation": "佐证",
+                "related_event": "e-prior000000000000000001",
+                "ref": "",
+            }
+        ]
+        resolved, issues = knowledge._related_events_isolated(raw_events, pointers, permitted, frozenset({new_sha}))
+        self.assertEqual(issues, [])
+        self.assertEqual(len(resolved), 1)
+
+        stripped = curator._strip_vault_paths({
+            "topic_id": "k-1",
+            "note_path": "知识总结/a.md",
+            "events": [{"id": "e-1", "source_path": "资料库/a/原文.md#^e1", "claim": "ok"}],
+        })
+        self.assertNotIn("note_path", stripped)
+        self.assertNotIn("source_path", stripped["events"][0])
+        self.assertEqual(stripped["events"][0]["claim"], "ok")
+
+        try:
+            raise TypeError("boom")
+        except TypeError as exc:
+            detail = workflow._exception_detail(exc)
+        self.assertTrue(detail.startswith("TypeError@test_resilience_isolation.py:"))
 
 
 if __name__ == "__main__":

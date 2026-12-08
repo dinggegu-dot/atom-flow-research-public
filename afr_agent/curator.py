@@ -112,7 +112,7 @@ CURATOR_INSTRUCTIONS = """你是 AFR 的增量知识策展 Agent。输入包含�
    可用只读工具：
    - search_knowledge(query, limit, category)：按关键词/实体检索全库已授权主题与事件（自动支持常见中英文别名）；
    - list_knowledge_topics(category, limit)：列出某分类或全库已授权主题；
-   - read_knowledge_topic(topic_id, limit)：读取某主题完整时间线事件及其 e-... 事件 ID 与原文路径；
+   - read_knowledge_topic(topic_id, limit)：读取某主题完整时间线事件及其 e-... 事件 ID；
    - read_topic(article_sha, card_id)：读取某篇已授权文章指定卡片的完整摘要与观点；
    - read_article(article_sha, start, limit)：回读已授权文章的指定固定原文段。
 2. action="commit"：当你已核对完毕（或新建独立主题无需再查旧记录，或所需老主题的近期事件与 e-... 标识已在 preloaded_topics 中完整给出）时，**第 1 轮即可直接提交 updates**，不要重复查询 preloaded_topics 中已有的老主题，tool_calls 留空数组。
@@ -124,6 +124,7 @@ CURATOR_INSTRUCTIONS = """你是 AFR 的增量知识策展 Agent。输入包含�
 不要调用外部工具，仅返回符合 schema 的结构化 JSON。"""
 
 DELTA_REVIEW_INSTRUCTIONS = """你是 AFR 知识策展的独立差量校读者。输入包含新签发文章的核验观点、策展草案（draft.topics，从 1 开始编号）、所涉既有主题的已授权历史事件，以及程序自动发现的校验问题（draft_validation_issues，如有）。
+重要约束：你处于纯结构化 JSON 输出模式，严禁调用任何运行环境内置工具（如 read_file、write_file、command 等；当前沙箱无任何本地文件可读，调用内置工具会立刻中止本次任务）。请仅基于输入 JSON 信息直接输出校读裁决。
 
 请逐条核对每个草案主题是否忠实原文、对象与维度是否具体、日期/阶段/来源独立性/关系（进展/佐证/转载/分歧/更正）是否准确，并按**差量协议**输出（禁止无必要地重写已完全正确的主题）：
 - approved_topic_numbers：完全通过、无需修改的草案主题编号数组（1 起）；由程序原样签发；
@@ -335,12 +336,34 @@ def _authorized_catalog(state, authorized_versions):
                     "supersedes": event.get("supersedes", ""),
                     "relation": event.get("relation", ""),
                     "related_event": event.get("related_event", ""),
-                    "evidence_links": len(event.get("evidence_links", ())),
+                    "evidence_links": [
+                        {key: evidence.get(key, "") for key in ("sha256", "relation", "origin")}
+                        for evidence in event.get("evidence_links", ())
+                        if isinstance(evidence, dict) and evidence.get("sha256") in authorized_versions
+                    ],
                 }
                 for event in events
             ],
         }
     return catalog
+
+
+_CURATOR_OMITTED_PATH_KEYS = frozenset({
+    "source_path", "note_path", "board_path", "card_path", "support_paths", "path",
+})
+
+
+def _strip_vault_paths(value):
+    """剥离传给策展模型的本机文件路径字段，避免诱发 CLI 内置 read_file 工具调用。"""
+    if isinstance(value, dict):
+        return {
+            key: _strip_vault_paths(item)
+            for key, item in value.items()
+            if key not in _CURATOR_OMITTED_PATH_KEYS
+        }
+    if isinstance(value, list):
+        return [_strip_vault_paths(item) for item in value]
+    return value
 
 
 def _candidate_topic_headers(vault, approvals, destination, search_terms):
@@ -375,7 +398,7 @@ def _candidate_topic_headers(vault, approvals, destination, search_terms):
         if overlap <= 0:
             break
         try:
-            detail = tools.call("read_knowledge_topic", {"topic_id": tid, "limit": 8})
+            detail = _strip_vault_paths(tools.call("read_knowledge_topic", {"topic_id": tid, "limit": 8}))
         except RequestError:
             continue
         size = len(json.dumps(detail, ensure_ascii=False).encode("utf-8"))
@@ -510,11 +533,11 @@ def _execute_tool_calls(vault, approvals, destination, calls, pointers):
                 if isinstance(cit.get("number"), int) and isinstance(cit.get("text"), str):
                     pointers.setdefault((sha, card_id, cit["number"]), (data.get("title", ""), cit["text"]))
 
-        entry = {"tool": name, "args": args, "result": data}
+        entry = {"tool": name, "args": args, "result": _strip_vault_paths(data)}
         encoded_size = len(json.dumps(entry, ensure_ascii=False).encode("utf-8"))
         if encoded_size > budget:
             if name == "read_knowledge_topic" and isinstance(data.get("events"), list):
-                trimmed = {**data, "events": data["events"][:5], "truncated": True}
+                trimmed = _strip_vault_paths({**data, "events": data["events"][:5], "truncated": True})
                 entry = {"tool": name, "args": args, "result": trimmed}
                 encoded_size = len(json.dumps(entry, ensure_ascii=False).encode("utf-8"))
             if encoded_size > budget:
@@ -902,7 +925,11 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
                         turn_payload["tool_history"] = tool_history[-2:]
                     round_instructions = CURATOR_INSTRUCTIONS + "\n\n" + standard
                     if is_final:
-                        round_instructions += "\n\n这是最后一轮，必须输出 action=\"commit\" 并提交最终 updates。"
+                        round_instructions += (
+                            "\n\n这是最后一轮：严禁调用任何运行环境内置工具（如 read_file 等，沙箱为空目录无文件可读），"
+                            "也禁止再输出 action=\"tool_calls\"；请仅基于上方 JSON 中已有信息直接输出 "
+                            "action=\"commit\"、tool_calls=[] 与最终 updates。"
+                        )
                     turn_out, turn_timing = measured(
                         propose_runner, round_instructions, turn_payload, CURATOR_TURN_SCHEMA,
                         stopping=stopping, model=propose_route.model, effort=propose_route.effort,

@@ -190,6 +190,11 @@ def _retry_delay(error, attempts):
 def _exception_detail(exc):
     if isinstance(exc, RequestError):
         return getattr(exc, "detail", None)
+    tb = getattr(exc, "__traceback__", None)
+    while tb is not None and tb.tb_next is not None:
+        tb = tb.tb_next
+    if tb is not None:
+        return f"{type(exc).__name__}@{Path(tb.tb_frame.f_code.co_filename).name}:{tb.tb_lineno}"
     return type(exc).__name__
 
 

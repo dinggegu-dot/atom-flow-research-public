@@ -658,7 +658,12 @@ def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=N
                 if relation in EVIDENCE_RELATIONS:
                     origin = _normalized(event["origin"])
                     same_origin = origin == _normalized(target["origin"])
-                    linked_origins = {_normalized(proof["origin"]) for proof in target.get("evidence_links", ())}
+                    raw_links = target.get("evidence_links")
+                    linked_origins = {
+                        _normalized(proof["origin"])
+                        for proof in (raw_links if isinstance(raw_links, (list, tuple)) else ())
+                        if isinstance(proof, dict) and isinstance(proof.get("origin"), str)
+                    }
                     if (relation == "佐证" and (same_origin or event["sha256"] == target["sha256"])
                             or relation == "转载" and (not origin or not (
                                 same_origin or origin in linked_origins or origin in support_origins[target["id"]]))):

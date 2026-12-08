@@ -68,6 +68,8 @@ _BENIGN_LOG_FRAGMENTS = (
     "discovery.go:",
     "plugin_auth.go:",
     "cli_setting_manager.go:",
+    "errorreport.go:",
+    "failed to poll listexperiments",
     "failed to read conversations directory",
     "recordtrajectoryanalytics",
     "failed to resolve geminidir",
@@ -696,8 +698,14 @@ def run_structured(instructions, payload, schema, *, timeout=600, stopping=None,
     if program is None:
         raise RequestError("antigravity_unavailable")
     resolved_model, resolved_effort, model_flags, expected_models = _resolve_model_flags(model, effort)
+    sandbox_guard = (
+        "【只读结构化沙箱】严禁调用任何运行环境内置工具（如 read_file、write_file、command 等；"
+        "当前沙箱为空目录且全部内置工具均被拒绝，任何工具调用都会立即中止任务）。"
+        "请仅根据输入 JSON 直接返回符合 JSON Schema 的结构化结果。\n\n"
+    )
     prompt = (
-        instructions
+        sandbox_guard
+        + instructions
         + "\n\n<RESEARCH_DATA_JSON>\n"
         + json.dumps(payload, ensure_ascii=False)
         + "\n</RESEARCH_DATA_JSON>"
