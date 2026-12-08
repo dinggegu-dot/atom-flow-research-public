@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 import contextlib
-from datetime import datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -14,7 +14,7 @@ import sqlite3
 import time
 from urllib.parse import quote
 
-from . import entities, knowledge, locations, semantic, storage
+from . import entities, knowledge, locations, rotation_genre, semantic, storage
 from .intake import inside
 from .library import RequestError
 from .presentation import evidence_for
@@ -23,6 +23,10 @@ from .semantic import reviewed_plan
 
 INDEX_PATH = ".afr/search-index.sqlite"
 OUTBOX_PATH = ".afr/signals-outbox.sqlite"
+ROTATION_OUTBOX_PATH = ".afr/rotation-signals.sqlite"
+CLAIMS_OUTBOX_PATH = ".afr/claims-outbox.sqlite"
+TECH_OUTBOX_PATH = ".afr/tech-insights.sqlite"
+OUTPUTS_STAMP_PATH = ".afr/outputs-refresh.json"
 INDEX_SCHEMA_VERSION = "afr-fast-index-v1"
 
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
@@ -1135,3 +1139,748 @@ def list_logic_signals(
             if len(signals) >= limit:
                 break
     return {"signals": signals, "count": len(signals)}
+
+
+# ---------------------------------------------------------------------------
+# AFR 4.0 四路脱敏出箱扩展：市场轮动出箱 (rotation_signals) & 可核验预测主张 (verifiable_claims)
+# ---------------------------------------------------------------------------
+
+_TIME_HORIZON_RE = re.compile(
+    r"(202[5-9])\s*年?\s*(?:Q([1-4])|第([一二三四1-4])季度|([上下])半年|年底|年末|底)?"
+    r"|未来\s*(\d{1,2})\s*(个?月|周|年|季度)|([明后今]年)(?:Q([1-4])|([上下])半年|年底)?|短期内|年内|本季度|下季度"
+)
+_MEASURABLE_CUES = (
+    "%", "％", "亿", "万", "倍", "增长", "同比", "环比", "下滑", "承压", "量产", "交付", "定点",
+    "突破", "拐点", "见底", "企稳", "回升", "涨价", "扩产", "良率", "毛利率", "净利", "营收",
+    "市占率", "渗透率", "出货", "装机", "产能", "目标价", "估值", "订单", "降价", "过剩",
+)
+_REFUTE_CUES = ("风险", "承压", "不及预期", "推迟", "证伪", "下滑", "过剩", "回调", "谨慎", "警惕", "下修", "砍单", "走弱", "见顶")
+_NEUTRAL_CUES = ("分歧", "不确定", "待核", "观察", "有待", "尚难")
+_CLAIM_THEMES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("具身智能/机器人", ("机器人", "具身智能", "人形", "灵巧手", "丝杠", "减速器", "物理ai", "optimus", "宇树")),
+    ("算力/AI硬件", ("算力", "光模块", "cpo", "服务器", "gpu", "asic", "英伟达", "pcb", "液冷", "数据中心", "hbm")),
+    ("半导体/芯片", ("半导体", "芯片", "光刻", "晶圆", "存储", "台积电", "国产替代")),
+    ("电网/电力设备", ("电网", "电力", "特高压", "变压器", "储能", "算电协同")),
+    ("新能源/电池", ("固态电池", "锂电", "电池", "光伏", "风电", "宁德", "比亚迪", "电动车", "新能源")),
+    ("通信/海缆", ("通信", "海缆", "光纤", "卫星", "运营商")),
+    ("医药/创新药", ("医药", "创新药", "cxo", "医疗", "临床", "生物制品")),
+    ("消费/内需", ("消费", "白酒", "食品", "家电", "零售", "旅游", "内需")),
+    ("有色/化工/资源", ("有色", "黄金", "铜", "铝", "稀土", "化工", "原油", "煤炭", "大宗")),
+    ("军工/航天", ("军工", "商业航天", "低空", "航空", "航天", "船舶")),
+    ("宏观/策略/轮动", ("大盘", "沪深300", "策略", "轮动", "高低切", "降息", "通胀", "汇率", "流动性", "红利", "银行", "券商")),
+)
+
+
+def _init_rotation_outbox_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS rotation_signals (
+            signal_id TEXT PRIMARY KEY,
+            content_sha256 TEXT UNIQUE NOT NULL,
+            source_sha256 TEXT NOT NULL DEFAULT '',
+            asof_date TEXT NOT NULL,
+            speaker TEXT NOT NULL,
+            title TEXT NOT NULL,
+            market_stance TEXT NOT NULL,
+            stance_tone TEXT NOT NULL,
+            position_bias TEXT NOT NULL,
+            sectors_json TEXT NOT NULL,
+            triggers_json TEXT NOT NULL,
+            invalidations_json TEXT NOT NULL,
+            source_path TEXT NOT NULL DEFAULT '',
+            half_life_days INTEGER NOT NULL DEFAULT 14,
+            expires_at TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_rot_date ON rotation_signals(asof_date DESC);
+        """
+    )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(rotation_signals)")}
+    if "source_sha256" not in cols:
+        conn.execute("ALTER TABLE rotation_signals ADD COLUMN source_sha256 TEXT NOT NULL DEFAULT ''")
+    if "half_life_days" not in cols:
+        conn.execute("ALTER TABLE rotation_signals ADD COLUMN half_life_days INTEGER NOT NULL DEFAULT 14")
+    if "expires_at" not in cols:
+        conn.execute("ALTER TABLE rotation_signals ADD COLUMN expires_at TEXT NOT NULL DEFAULT ''")
+
+
+def _init_claims_outbox_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS verifiable_claims (
+            claim_id TEXT PRIMARY KEY,
+            source_sha256 TEXT NOT NULL,
+            article_title TEXT NOT NULL,
+            source_org TEXT NOT NULL,
+            author TEXT NOT NULL DEFAULT '',
+            theme TEXT NOT NULL,
+            debate_topic TEXT NOT NULL,
+            stance TEXT NOT NULL,
+            thesis TEXT NOT NULL,
+            verify_metric TEXT NOT NULL,
+            due_date TEXT NOT NULL,
+            published_date TEXT NOT NULL,
+            stage_level TEXT NOT NULL DEFAULT '',
+            entities_json TEXT NOT NULL DEFAULT '[]',
+            source_path TEXT NOT NULL DEFAULT '',
+            evidence_number INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_claims_due ON verifiable_claims(due_date ASC, published_date DESC);
+        CREATE INDEX IF NOT EXISTS idx_claims_sha ON verifiable_claims(source_sha256);
+        """
+    )
+
+
+def _infer_date_from_title(title: str, fallback: str = "") -> str:
+    s = rotation_genre.normalize_text(title)
+    m4 = re.search(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})", s)
+    if m4:
+        return f"{int(m4.group(1)):04d}-{int(m4.group(2)):02d}-{int(m4.group(3)):02d}"
+    m8 = re.search(r"(20\d{2})(\d{2})(\d{2})", s)
+    if m8 and 1 <= int(m8.group(2)) <= 12 and 1 <= int(m8.group(3)) <= 31:
+        return f"{m8.group(1)}-{m8.group(2)}-{m8.group(3)}"
+    m6 = re.search(r"(?<!\d)(2[4-9])(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)", s)
+    if m6:
+        return f"20{m6.group(1)}-{m6.group(2)}-{m6.group(3)}"
+    return fallback or date.today().isoformat()
+
+
+def _infer_claim_due_date(text: str, pub_date: str) -> str:
+    try:
+        base = date.fromisoformat(pub_date) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", pub_date or "") else date.today()
+    except ValueError:
+        base = date.today()
+    norm = rotation_genre.normalize_text(text)
+    m_q = re.search(r"(202[5-9])\s*年?\s*(?:Q([1-4])|第([一二三四1-4])季度)", norm, re.IGNORECASE)
+    if m_q:
+        yr = int(m_q.group(1))
+        q_raw = m_q.group(2) or m_q.group(3)
+        q_map = {"1": "03-31", "2": "06-30", "3": "09-30", "4": "12-31", "一": "03-31", "二": "06-30", "三": "09-30", "四": "12-31"}
+        return f"{yr}-{q_map.get(q_raw, '12-31')}"
+    m_h = re.search(r"(202[5-9])\s*年?\s*([上下])半年", norm)
+    if m_h:
+        return f"{int(m_h.group(1))}-{'06-30' if m_h.group(2) == '上' else '12-31'}"
+    m_y = re.search(r"(202[5-9])\s*年", norm)
+    if m_y:
+        yr = int(m_y.group(1))
+        if yr >= base.year:
+            return f"{yr}-12-31"
+    m_rel = re.search(r"未来\s*(\d{1,2})\s*(个?月|周|季度|年)", norm)
+    if m_rel:
+        n = min(int(m_rel.group(1)), 24)
+        unit = m_rel.group(2)
+        days = n * 7 if "周" in unit else (n * 90 if "季" in unit else (n * 365 if "年" in unit else n * 30))
+        return (base + timedelta(days=min(days, 730))).isoformat()
+    if "明年" in norm:
+        return f"{base.year + 1}-06-30"
+    if "年底" in norm or "年内" in norm:
+        return f"{base.year}-12-31"
+    return (base + timedelta(days=90)).isoformat()
+
+
+def _infer_claim_theme(blob: str) -> str:
+    low = blob.casefold()
+    for theme, kws in _CLAIM_THEMES:
+        if any(k in low for k in kws):
+            return theme
+    return "综合/产业研究"
+
+
+def _infer_claim_stance(kind: str, text: str) -> str:
+    k = (kind or "").casefold()
+    if k in _CONTESTED_KINDS or any(c in text for c in _REFUTE_CUES):
+        return "refute"
+    if any(c in text for c in _NEUTRAL_CUES):
+        return "neutral"
+    return "support"
+
+
+def sync_rotation_signals(vault: Path, conn_index: sqlite3.Connection | None = None) -> int:
+    """扫描已签发文章中的市场轮动体裁材料，幂等写入 `.afr/rotation-signals.sqlite`。"""
+    vault = Path(vault).resolve()
+    idx_path = inside(vault, INDEX_PATH)
+    own_conn = False
+    if conn_index is None:
+        if not idx_path.is_file():
+            return 0
+        conn_index = storage.connect(idx_path, readonly=True)
+        own_conn = True
+
+    out_path = inside(vault, ROTATION_OUTBOX_PATH)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    emitted = 0
+    try:
+        rows = conn_index.execute(
+            "SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0"
+        ).fetchall()
+        with contextlib.closing(storage.connect(out_path, readonly=False)) as out_conn:
+            _init_rotation_outbox_schema(out_conn)
+            with out_conn:
+                for sha, title, sp in rows:
+                    passages = [
+                        r[0]
+                        for r in conn_index.execute(
+                            "SELECT text FROM passages WHERE sha256=? ORDER BY evidence_number ASC LIMIT 35",
+                            (sha,),
+                        )
+                    ]
+                    if not passages:
+                        continue
+                    body = "\n".join(passages)
+                    g = rotation_genre.detect_document_genre(title or "", body)
+                    if g["genre"] != "market_rotation":
+                        continue
+                    asof = _infer_date_from_title(title or "")
+                    sig = rotation_genre.extract_rotation_signal(
+                        title or "",
+                        body,
+                        asof_date=asof,
+                        speaker=g.get("speaker") or "AFR策略研报",
+                        source_path=sp or "",
+                        sha256=sha,
+                    )
+                    half_life = 14
+                    try:
+                        exp = (date.fromisoformat(sig["asof_date"]) + timedelta(days=half_life)).isoformat()
+                    except ValueError:
+                        exp = ""
+                    out_conn.execute(
+                        """INSERT OR REPLACE INTO rotation_signals
+                           (signal_id, content_sha256, source_sha256, asof_date, speaker, title,
+                            market_stance, stance_tone, position_bias, sectors_json, triggers_json,
+                            invalidations_json, source_path, half_life_days, expires_at, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            sig["signal_id"],
+                            sig["content_sha256"],
+                            sha,
+                            sig["asof_date"],
+                            sig["speaker"],
+                            sig["title"],
+                            sig["market_stance"],
+                            sig["stance_tone"],
+                            sig["position_bias"],
+                            json.dumps(sig.get("sectors") or [], ensure_ascii=False),
+                            json.dumps(sig.get("triggers") or [], ensure_ascii=False),
+                            json.dumps(sig.get("invalidations") or [], ensure_ascii=False),
+                            sig.get("source_path") or "",
+                            half_life,
+                            exp,
+                            sig["created_at"],
+                        ),
+                    )
+                    emitted += 1
+    finally:
+        if own_conn and conn_index is not None:
+            conn_index.close()
+    return emitted
+
+
+_GENERIC_SPEAKERS = (
+    "作者", "报告", "原文", "发言人", "报告作者", "本文作者", "研报作者", "原文作者",
+    "本报告作者", "本策略周报作者", "策略周报作者", "会议发言人", "会议受访者", "受访者",
+    "主讲人", "原文主讲人", "讲者", "整理者", "未知",
+)
+
+
+def _clean_source_org(speaker: str, title: str) -> str:
+    spk = rotation_genre.normalize_text(speaker or "").strip()
+    base_spk = re.sub(r"[（(].*?[）)]", "", spk).strip()
+    if base_spk and base_spk not in _GENERIC_SPEAKERS and not any(base_spk == g for g in _GENERIC_SPEAKERS):
+        return spk[:48]
+    t = rotation_genre.normalize_text(title or "").strip()
+    return (t[:28] if t else "AFR 签发研报")
+
+
+def _workflow_admitted_dates(vault: Path) -> dict[str, str]:
+    wf_path = inside(vault, ".afr/workflow.sqlite")
+    out: dict[str, str] = {}
+    if not wf_path.is_file():
+        return out
+    try:
+        with contextlib.closing(storage.connect(wf_path, readonly=True)) as wconn:
+            for sha, ts in wconn.execute("SELECT sha256, admitted FROM workflow"):
+                if isinstance(sha, str) and isinstance(ts, (int, float)) and ts > 0:
+                    out[sha] = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().strftime("%Y-%m-%d")
+    except (OSError, sqlite3.Error):
+        pass
+    return out
+
+
+def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = None) -> int:
+    """从已签发结构化观点中提炼带时间窗/量化指标的可核验预测主张，写入 `.afr/claims-outbox.sqlite`。"""
+    vault = Path(vault).resolve()
+    idx_path = inside(vault, INDEX_PATH)
+    own_conn = False
+    if conn_index is None:
+        if not idx_path.is_file():
+            return 0
+        conn_index = storage.connect(idx_path, readonly=True)
+        own_conn = True
+
+    out_path = inside(vault, CLAIMS_OUTBOX_PATH)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    admitted_dates = _workflow_admitted_dates(vault)
+    emitted = 0
+    try:
+        art_map = {
+            r[0]: (r[1], r[2])
+            for r in conn_index.execute("SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0")
+        }
+        vp_rows = conn_index.execute(
+            """SELECT id, sha256, card_id, judgment, speaker, kind, stage, event_date,
+                      grounds_json, conditions_json, entities_json, evidence_json, chain_node
+               FROM viewpoints"""
+        ).fetchall()
+        with contextlib.closing(storage.connect(out_path, readonly=False)) as out_conn:
+            _init_claims_outbox_schema(out_conn)
+            with out_conn:
+                # 每次全量重建，彻底清除旧版本残留的泛称（如「本报告作者」）与非投资噪声
+                out_conn.execute("DELETE FROM verifiable_claims")
+                for row in vp_rows:
+                    (
+                        vid, sha, card_id, judgment, speaker, kind, stage, ev_date,
+                        grounds_raw, conds_raw, ents_raw, evs_raw, chain_node,
+                    ) = row
+                    if sha not in art_map:
+                        continue
+                    title, src_path = art_map[sha]
+                    # 屏蔽纯社会/地方治理/历史纪要，避免污染金融 TOPS 记分卡
+                    if src_path and any(skip in src_path for skip in ("资料档案/治理与地缘/", "资料档案/社会与劳动/", "资料档案/认知与方法/")):
+                        if not _TICKER_PATTERN.search(f"{title} {judgment}"):
+                            continue
+                    j_norm = rotation_genre.normalize_text(judgment or "")
+                    if len(j_norm) < 14:
+                        continue
+                    conds = json.loads(conds_raw or "[]")
+                    ents = json.loads(ents_raw or "[]")
+                    evs = json.loads(evs_raw or "[]")
+                    combined = f"{j_norm} {' '.join(conds)}"
+                    has_horizon = bool(_TIME_HORIZON_RE.search(combined))
+                    has_measurable = any(c in combined for c in _MEASURABLE_CUES)
+                    stage_lvl = _infer_stage_level(stage or "", combined)
+                    # 严苛门槛：必须同时具备可验证量化/阶段特征，且含时间窗或明确的 L2–L5 产业节点，过滤空泛观点
+                    if not ((has_horizon and has_measurable) or (stage_lvl in ("L2", "L3", "L4", "L5") and (ents or has_measurable))):
+                        continue
+
+                    fallback_day = admitted_dates.get(sha, "")
+                    pub_date = ev_date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(ev_date or "")) else _infer_date_from_title(title or "", fallback=fallback_day)
+                    due_date = _infer_claim_due_date(combined, pub_date)
+                    theme = _infer_claim_theme(f"{title} {j_norm} {' '.join(ents)} {chain_node or ''}")
+                    stance = _infer_claim_stance(kind or "", j_norm)
+                    spk = rotation_genre.normalize_text(speaker or "").strip()
+                    source_org = _clean_source_org(spk, title or "")
+                    debate = (chain_node or "").strip() or (ents[0] if ents else title[:32])
+                    metric = (conds[0][:140] if conds else f"核验「{j_norm[:55]}」在 {due_date} 前的公告/行情/产业数据兑现情况")
+                    ev_num = int(evs[0].get("number", 1)) if (evs and isinstance(evs[0], dict)) else 1
+                    cid = f"afr-{sha[:10]}-{card_id}-{vid}"
+
+                    out_conn.execute(
+                        """INSERT OR REPLACE INTO verifiable_claims
+                           (claim_id, source_sha256, article_title, source_org, author, theme,
+                            debate_topic, stance, thesis, verify_metric, due_date, published_date,
+                            stage_level, entities_json, source_path, evidence_number, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            cid,
+                            sha,
+                            title or "",
+                            source_org[:48],
+                            spk[:48],
+                            theme,
+                            debate[:64],
+                            stance,
+                            j_norm[:280],
+                            metric[:220],
+                            due_date,
+                            pub_date,
+                            stage_lvl,
+                            json.dumps(ents[:6], ensure_ascii=False),
+                            f"{src_path}#^e{ev_num}" if src_path else "",
+                            ev_num,
+                            now_iso,
+                        ),
+                    )
+                    emitted += 1
+    finally:
+        if own_conn and conn_index is not None:
+            conn_index.close()
+    return emitted
+
+
+_TECH_CATEGORIES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
+    ("boll_volatility", "布林带与波动收口", "boll_squeeze_breakout", ("布林", "boll", "开口", "收口", "上轨", "中轨", "下轨", "带宽")),
+    ("oscillator_divergence", "MACD / KDJ / 背离参数", "mistery_macd_kdj", ("macd", "kdj", "rsi", "背离", "背驰", "金叉", "死叉", "零轴", "水上")),
+    ("volume_chips", "量价结构与筹码锁仓", "platform_shrink_pullback", ("筹码", "获利盘", "锁仓", "洗盘", "震仓", "缩量", "放量", "换手", "量比", "平台突破", "平底")),
+    ("market_breadth_antidrop", "冰点宽度与逆风抗跌", "freeze_day_antidrop", ("冰点", "抗跌", "逆势", "宽度", "高低切", "情绪周期", "涨停梯队", "超额")),
+    ("ma_structure", "均线与多周期共振", "ma5_reclaim_trend", ("5日线", "五日线", "10日线", "20日线", "60日线", "均线", "破五", "反五", "回踩", "多头排列", "三周期", "周线", "月线")),
+    ("position_exit", "仓位金字塔与防守止损", "ma5_reclaim_trend", ("金字塔", "止损", "止盈", "逃顶", "仓位", "底仓", "分批", "回撤", "不追高")),
+)
+
+
+def _init_tech_outbox_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS tech_insights (
+            insight_id TEXT PRIMARY KEY,
+            source_sha256 TEXT NOT NULL,
+            article_title TEXT NOT NULL,
+            speaker TEXT NOT NULL,
+            category TEXT NOT NULL,
+            category_label TEXT NOT NULL,
+            hypothesis TEXT NOT NULL,
+            quant_hint TEXT NOT NULL DEFAULT '',
+            preset_id TEXT NOT NULL DEFAULT '',
+            published_date TEXT NOT NULL,
+            source_path TEXT NOT NULL DEFAULT '',
+            evidence_number INTEGER NOT NULL DEFAULT 1,
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_tech_cat ON tech_insights(category, published_date DESC);
+        """
+    )
+
+
+def sync_tech_insights(vault: Path, conn_index: sqlite3.Connection | None = None) -> int:
+    """AFR 4.5 第五路出箱：从已签发研报与市场观察中自动捕获技术指标与盘面细节假设，喂入技术研发实验室。"""
+    vault = Path(vault).resolve()
+    idx_path = inside(vault, INDEX_PATH)
+    own_conn = False
+    if conn_index is None:
+        if not idx_path.is_file():
+            return 0
+        conn_index = storage.connect(idx_path, readonly=True)
+        own_conn = True
+
+    out_path = inside(vault, TECH_OUTBOX_PATH)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    admitted_dates = _workflow_admitted_dates(vault)
+    emitted = 0
+    try:
+        art_map = {
+            r[0]: (r[1], r[2])
+            for r in conn_index.execute("SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0")
+        }
+        vp_rows = conn_index.execute(
+            """SELECT id, sha256, card_id, judgment, speaker, event_date, conditions_json, evidence_json
+               FROM viewpoints"""
+        ).fetchall()
+        with contextlib.closing(storage.connect(out_path, readonly=False)) as out_conn:
+            _init_tech_outbox_schema(out_conn)
+            with out_conn:
+                out_conn.execute("DELETE FROM tech_insights")
+                for vid, sha, card_id, judgment, speaker, ev_date, conds_raw, evs_raw in vp_rows:
+                    if sha not in art_map:
+                        continue
+                    title, src_path = art_map[sha]
+                    j_norm = rotation_genre.normalize_text(judgment or "")
+                    conds = json.loads(conds_raw or "[]")
+                    evs = json.loads(evs_raw or "[]")
+                    blob = f"{j_norm} {' '.join(conds)}".casefold()
+                    # 排除非金融社科/地缘治理文章及政治/社会博弈中的比喻性用词（如“政治筹码/高位筹码换手”），除非含明确K线/指标术语
+                    is_non_fin_folder = any(
+                        p in (src_path or "")
+                        for p in ("资料档案/治理与地缘/", "资料档案/社会与劳动/", "资料档案/认知与方法/")
+                    )
+                    is_social_metaphor = any(
+                        w in blob
+                        for w in ("政商", "旋转门", "政治博弈", "选举", "老百姓", "地方势力", "西方", "操盘周期", "社会操盘", "内外套利")
+                    )
+                    strict_chart_term = any(
+                        t in blob
+                        for t in ("布林", "boll", "macd", "kdj", "破五", "反五", "均线", "k线", "日线", "周线", "涨停", "回踩", "量比", "冰点", "止损")
+                    )
+                    if (is_non_fin_folder or is_social_metaphor) and not strict_chart_term:
+                        continue
+                    best = None
+                    best_hits = 0
+                    matched_terms: list[str] = []
+                    for cat, cat_lbl, preset_id, kws in _TECH_CATEGORIES:
+                        hits = [k for k in kws if k in blob]
+                        if len(hits) > best_hits:
+                            best_hits = len(hits)
+                            best = (cat, cat_lbl, preset_id)
+                            matched_terms = hits
+                    # 至少命中 2 个技术特征词（或 1 个强专用K线/指标词）才捕获；“筹码”需伴随交易技术上下文，防止命中政治/博弈比喻
+                    trading_tech_ctx = any(
+                        t in blob
+                        for t in (
+                            "获利盘", "套牢", "均线", "k线", "日线", "周线", "月线", "涨停", "放量", "缩量",
+                            "换手", "回踩", "突破", "买点", "卖点", "洗盘", "震仓", "支撑", "压力",
+                            "布林", "boll", "macd", "kdj", "rsi", "背离", "背驰", "金叉", "死叉", "破五", "反五",
+                            "量比", "冰点", "抗跌", "高低切", "趋势线", "缺口", "止损", "仓位",
+                        )
+                    )
+                    strong_single = any(
+                        t in blob
+                        for t in ("布林", "boll", "macd", "kdj", "破五", "反五", "冰点", "均线", "回踩", "背离", "金叉", "死叉", "缩量", "放量", "获利盘")
+                    )
+                    if not best or not trading_tech_ctx or (best_hits < 2 and not strong_single):
+                        continue
+                    cat, cat_lbl, preset_id = best
+                    fallback_day = admitted_dates.get(sha, "")
+                    pub_date = ev_date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(ev_date or "")) else _infer_date_from_title(title or "", fallback=fallback_day)
+                    ev_num = int(evs[0].get("number", 1)) if (evs and isinstance(evs[0], dict)) else 1
+                    iid = f"tech-{sha[:10]}-{card_id}-{vid}"
+                    q_hint = f"命中技术维度：{'、'.join(matched_terms[:4])}" + (f"；前提：{conds[0][:80]}" if conds else "")
+                    out_conn.execute(
+                        """INSERT OR REPLACE INTO tech_insights
+                           (insight_id, source_sha256, article_title, speaker, category, category_label,
+                            hypothesis, quant_hint, preset_id, published_date, source_path, evidence_number, created_at)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            iid,
+                            sha,
+                            title or "",
+                            _clean_source_org(speaker or "", title or ""),
+                            cat,
+                            cat_lbl,
+                            j_norm[:260],
+                            q_hint[:200],
+                            preset_id,
+                            pub_date,
+                            f"{src_path}#^e{ev_num}" if src_path else "",
+                            ev_num,
+                            now_iso,
+                        ),
+                    )
+                    emitted += 1
+    finally:
+        if own_conn and conn_index is not None:
+            conn_index.close()
+    return emitted
+
+
+def list_tech_insights(
+    vault: Path,
+    versions: frozenset[str],
+    *,
+    category: str | None = None,
+    limit: int = 40,
+) -> dict:
+    """只读读取获准来源对应的技术指标与盘面细节假设（供技术研发实验室消费）。"""
+    if not 1 <= limit <= 100:
+        raise RequestError("invalid_request")
+    vault = Path(vault).resolve()
+    out_path = inside(vault, TECH_OUTBOX_PATH)
+    if not out_path.is_file():
+        return {"insights": [], "count": 0}
+    allowed = set(versions)
+    insights: list[dict] = []
+    with contextlib.closing(storage.connect(out_path, readonly=True)) as conn:
+        query = (
+            "SELECT insight_id, source_sha256, article_title, speaker, category, category_label, "
+            "hypothesis, quant_hint, preset_id, published_date, source_path, evidence_number, created_at "
+            "FROM tech_insights"
+        )
+        params: list = []
+        if category:
+            query += " WHERE category=?"
+            params.append(category)
+        query += " ORDER BY published_date DESC LIMIT ?"
+        params.append(limit * 3)
+        for row in conn.execute(query, params):
+            iid, src_sha, art_title, spk, cat, cat_lbl, hyp, qh, pid, pub, sp, ev_num, cr = row
+            if src_sha not in allowed:
+                continue
+            insights.append({
+                "insight_id": iid,
+                "article_title": art_title,
+                "speaker": spk,
+                "category": cat,
+                "category_label": cat_lbl,
+                "hypothesis": hyp,
+                "quant_hint": qh,
+                "preset_id": pid,
+                "published_date": pub,
+                "source_path": sp or "",
+                "evidence_number": ev_num,
+                "obsidian_uri": _obsidian_uri(vault, sp) if sp else "",
+                "created_at": cr,
+            })
+            if len(insights) >= limit:
+                break
+    return {"insights": insights, "count": len(insights)}
+
+
+def refresh_all_outputs(
+    vault: Path,
+    versions: frozenset[str] | None = None,
+    *,
+    legacy_articles: dict | None = None,
+) -> dict:
+    """AFR 4.5 统一五路出箱增量刷新：FTS5 索引 + 产业逻辑信号 + 市场轮动信号 + 可核验卖方主张 + 技术细节假设。"""
+    vault = Path(vault).resolve()
+    t0 = time.perf_counter()
+    if versions is None:
+        wf_path = inside(vault, ".afr/workflow.sqlite")
+        found: set[str] = set()
+        if wf_path.is_file():
+            with contextlib.closing(storage.connect(wf_path, readonly=True)) as wconn:
+                for (sha,) in wconn.execute("SELECT sha256 FROM workflow WHERE phase='ready'"):
+                    if isinstance(sha, str) and len(sha) == 64:
+                        found.add(sha)
+        versions = frozenset(found)
+
+    conn, cache_hit = ensure_index(vault, versions, legacy_articles=legacy_articles)
+    try:
+        logic_cnt = sync_signals_from_ledger(vault)
+        rot_cnt = sync_rotation_signals(vault, conn)
+        claims_cnt = sync_verifiable_claims(vault, conn)
+        tech_cnt = sync_tech_insights(vault, conn)
+    finally:
+        conn.close()
+
+    stamp = {
+        "schema": "afr45-outputs-v2",
+        "refreshed_at": datetime.now(timezone.utc).isoformat(),
+        "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
+        "index_cache_hit": cache_hit,
+        "signed_articles": len(versions),
+        "logic_signals": logic_cnt,
+        "rotation_signals": rot_cnt,
+        "verifiable_claims": claims_cnt,
+        "tech_insights": tech_cnt,
+        "workflow_sig": _stat_sig(inside(vault, ".afr/workflow.sqlite")),
+        "ledger_sig": _stat_sig(inside(vault, f"{knowledge.STATE}/ledger.json")),
+    }
+    try:
+        stamp_path = inside(vault, OUTPUTS_STAMP_PATH)
+        stamp_path.parent.mkdir(parents=True, exist_ok=True)
+        stamp_path.write_text(json.dumps(stamp, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError:
+        pass
+    return stamp
+
+
+def list_rotation_signals(
+    vault: Path,
+    versions: frozenset[str],
+    *,
+    include_stale: bool = True,
+    limit: int = 30,
+) -> dict:
+    """只读读取获准来源对应的市场轮动结构化信号（严格按 versions 授权过滤，含时效半衰期判定）。"""
+    if not 1 <= limit <= 100:
+        raise RequestError("invalid_request")
+    vault = Path(vault).resolve()
+    out_path = inside(vault, ROTATION_OUTBOX_PATH)
+    if not out_path.is_file():
+        return {"signals": [], "count": 0}
+    allowed = set(versions)
+    today_iso = date.today().isoformat()
+    signals: list[dict] = []
+    with contextlib.closing(storage.connect(out_path, readonly=True)) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(rotation_signals)")}
+        has_src_sha = "source_sha256" in cols
+        has_exp = "expires_at" in cols
+        sel = (
+            "SELECT signal_id, content_sha256, "
+            + ("source_sha256, " if has_src_sha else "content_sha256, ")
+            + "asof_date, speaker, title, market_stance, stance_tone, position_bias, "
+            + "sectors_json, triggers_json, invalidations_json, source_path, "
+            + ("half_life_days, expires_at, " if has_exp else "14, '', ")
+            + "created_at FROM rotation_signals ORDER BY asof_date DESC, created_at DESC LIMIT ?"
+        )
+        for row in conn.execute(sel, (limit * 3,)):
+            (
+                sig_id, csha, src_sha, asof, speaker, title, stance, tone, pos_bias,
+                sec_raw, trig_raw, inv_raw, sp, hl_days, exp_at, created_at,
+            ) = row
+            check_sha = src_sha or csha
+            if check_sha not in allowed:
+                continue
+            is_stale = bool(exp_at and today_iso > exp_at)
+            if not include_stale and is_stale:
+                continue
+            signals.append(
+                {
+                    "signal_id": sig_id,
+                    "asof_date": asof,
+                    "speaker": speaker,
+                    "title": title,
+                    "market_stance": stance,
+                    "stance_tone": tone,
+                    "position_bias": pos_bias,
+                    "sectors": json.loads(sec_raw or "[]"),
+                    "triggers": json.loads(trig_raw or "[]"),
+                    "invalidations": json.loads(inv_raw or "[]"),
+                    "half_life_days": int(hl_days or 14),
+                    "expires_at": exp_at or "",
+                    "is_stale": is_stale,
+                    "source_path": sp or "",
+                    "obsidian_uri": _obsidian_uri(vault, sp) if sp else "",
+                    "created_at": created_at,
+                }
+            )
+            if len(signals) >= limit:
+                break
+    return {"signals": signals, "count": len(signals)}
+
+
+def list_verifiable_claims(
+    vault: Path,
+    versions: frozenset[str],
+    *,
+    theme: str | None = None,
+    limit: int = 40,
+) -> dict:
+    """只读读取获准来源对应的可核验预测主张（供 TOPS 卖方记分卡与到期复盘）。"""
+    if not 1 <= limit <= 100:
+        raise RequestError("invalid_request")
+    vault = Path(vault).resolve()
+    out_path = inside(vault, CLAIMS_OUTBOX_PATH)
+    if not out_path.is_file():
+        return {"claims": [], "count": 0}
+    allowed = set(versions)
+    claims: list[dict] = []
+    with contextlib.closing(storage.connect(out_path, readonly=True)) as conn:
+        query = (
+            "SELECT claim_id, source_sha256, article_title, source_org, author, theme, "
+            "debate_topic, stance, thesis, verify_metric, due_date, published_date, "
+            "stage_level, entities_json, source_path, evidence_number, created_at "
+            "FROM verifiable_claims"
+        )
+        params: list = []
+        if theme:
+            query += " WHERE theme LIKE ?"
+            params.append(f"%{theme}%")
+        query += " ORDER BY published_date DESC, due_date ASC LIMIT ?"
+        params.append(limit * 3)
+        for row in conn.execute(query, params):
+            (
+                cid, src_sha, art_title, org, author, th, debate, stance, thesis,
+                metric, due, pub, stg_lvl, ents_raw, sp, ev_num, created_at,
+            ) = row
+            if src_sha not in allowed:
+                continue
+            claims.append(
+                {
+                    "claim_id": cid,
+                    "article_title": art_title,
+                    "source_org": org,
+                    "author": author,
+                    "theme": th,
+                    "debate_topic": debate,
+                    "stance": stance,
+                    "thesis": thesis,
+                    "verify_metric": metric,
+                    "due_date": due,
+                    "published_date": pub,
+                    "stage_level": stg_lvl,
+                    "entities": json.loads(ents_raw or "[]"),
+                    "source_path": sp or "",
+                    "evidence_number": ev_num,
+                    "obsidian_uri": _obsidian_uri(vault, sp) if sp else "",
+                    "created_at": created_at,
+                }
+            )
+            if len(claims) >= limit:
+                break
+    return {"claims": claims, "count": len(claims)}

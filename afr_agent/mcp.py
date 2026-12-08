@@ -77,6 +77,12 @@ TOOLS = {
              ["query"]),
         tool("list_logic_signals", "读取 AFR 知识入账生成的脱敏逻辑变化信号（仅含主题、脱敏关键词与来源引用，不含原文正文），供下游政策/新闻与产业链 Agent 消费。",
              {"category": CATEGORY, "limit": LIMIT}, []),
+        tool("list_rotation_signals", "读取 AFR 从获准市场轮动/策略周报中提炼的结构化轮动信号（大盘阶段、仓位纪律、板块角色、触发与失效条件、半衰期状态，不含原文正文）。",
+             {"limit": LIMIT}, []),
+        tool("list_verifiable_claims", "读取 AFR 从获准研报中提炼的可核验时间窗预测主张（命题、来源机构、到期核查日、验证口径与原文锚点），供卖方记分卡与复盘核查。",
+             {"theme": TEXT, "limit": LIMIT}, []),
+        tool("list_tech_insights", "读取 AFR 从获准研报与市场观察中自动捕获的技术指标与盘面细节假设（均线/布林/MACD/筹码/冰点抗跌等），供技术指标研发实验室回测验证。",
+             {"category": CATEGORY, "limit": LIMIT}, []),
         tool("update_question", "用户确认保存后，把本次讨论的 Markdown 追加到指定版本的研究问题笔记，保留此前内容。",
              {"id": TEXT, "expected_revision": REVISION, "body": TEXT},
              ["id", "expected_revision", "body"], read_only=False),
@@ -671,6 +677,26 @@ class ResearchTools:
                 versions,
                 category=args.get("category"),
                 limit=args.get("limit", 30),
+            )
+        if name == "list_rotation_signals":
+            return fast_index.list_rotation_signals(
+                self.vault,
+                versions,
+                limit=args.get("limit", 30),
+            )
+        if name == "list_verifiable_claims":
+            return fast_index.list_verifiable_claims(
+                self.vault,
+                versions,
+                theme=args.get("theme"),
+                limit=args.get("limit", 40),
+            )
+        if name == "list_tech_insights":
+            return fast_index.list_tech_insights(
+                self.vault,
+                versions,
+                category=args.get("category"),
+                limit=args.get("limit", 40),
             )
         if name == "list_knowledge_topics":
             return self.list_knowledge_topics(versions, category=args.get("category"), limit=args.get("limit", 50))

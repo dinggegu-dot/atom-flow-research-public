@@ -46,6 +46,8 @@ def main():
     watch.add_argument("--interval", type=float, default=3)
     watch.add_argument("--once", action="store_true")
     watch.add_argument("--new-articles", action="store_true", help="按首次启用后的新投放自动授权")
+    watch.add_argument("--auto-rebind-device", action="store_true",
+                       help="macOS 重启导致 APFS 设备号顺延时，若规范路径与目录 inode 未变则自动安全重绑基线")
     watch.add_argument("--rename-generic", action="store_true", help="按原件修改日期为投放目录的未命名研报补名")
     watch.add_argument("--knowledge-mode", choices=("curator", "batch"), default="curator",
                        help="知识总结调度模式：curator（默认，工具驱动增量策展+差量校读）或 batch（旧批量模式）")
@@ -78,12 +80,13 @@ def main():
     dashboard = actions.add_parser("dashboard", help="更新 Obsidian 阅读首页")
     views = actions.add_parser("refresh-views", help="从本机知识记录重绘知识白板和时间线")
     views.add_argument("--topic", action="append", help="仅重绘指定知识主题和相关导航，可重复")
+    outputs_cmd = actions.add_parser("refresh-outputs", help="增量刷新 FTS5 索引与产业/轮动/可核验主张四路出箱")
     retry = actions.add_parser("retry", help="重排待处理版本")
     retry.add_argument("--sha256", required=True)
     adopt = actions.add_parser("adopt-candidate", help="采纳已校读的跨篇候选研究问题")
     adopt.add_argument("--batch", required=True)
     adopt.add_argument("--position", required=True, type=int)
-    for cmd in (read, search, scan, evidence, publish, process, watch, curate, baseline, rebind, status, dashboard, views, retry, adopt):
+    for cmd in (read, search, scan, evidence, publish, process, watch, curate, baseline, rebind, status, dashboard, views, outputs_cmd, retry, adopt):
         cmd.add_argument("--vault", type=Path, required=True)
     try:
         args = parser.parse_args()
@@ -165,7 +168,8 @@ def main():
                                           rename_generic=args.rename_generic, jobs=jobs,
                                           runtime_config=cycle_runtime,
                                           knowledge_mode=args.knowledge_mode,
-                                          article_workers=article_workers)
+                                          article_workers=article_workers,
+                                          auto_rebind_device=args.auto_rebind_device)
                     if view_error:
                         data["knowledge_view_error"] = view_error
                     active = frozenset(row["sha256"] for row in jobs.articles.values()) if jobs else frozenset()
@@ -192,6 +196,10 @@ def main():
             protected = refresh_views(vault, force=True, selected=args.topic)
             data = {"state": "no_knowledge" if protected is None else "protected" if protected else "refreshed",
                     "protected_paths": protected or []}
+        elif args.action == "refresh-outputs":
+            from . import fast_index, legacy_mcp
+            legacy = legacy_mcp.load(vault)
+            data = fast_index.refresh_all_outputs(vault, legacy_articles=legacy)
         elif args.action == "dashboard":
             from .dashboard import refresh_canvas
             data = refresh_canvas(vault)

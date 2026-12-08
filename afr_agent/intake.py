@@ -5,6 +5,7 @@ import ctypes
 from datetime import date, datetime
 import errno
 import hashlib
+from html.parser import HTMLParser
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ from .library import RequestError
 from .filing import classify_article, is_generic_title
 from . import locations, storage
 
-SUPPORTED = {".docx", ".pdf", ".md", ".txt"}
+SUPPORTED = {".docx", ".pdf", ".md", ".txt", ".html", ".htm"}
 MAX_BYTES = 100 * 1024 * 1024
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 _DATED_STEM = re.compile(r"(\d{8}|\d{4}-\d{2}-\d{2}|\d{4}年\d{2}月\d{2}日)"
@@ -140,6 +141,152 @@ def _order_pdf_blocks(items, page_width):
     return ordered
 
 
+class _HtmlUnitParser(HTMLParser):
+    """纯标准库 HTML 文本与表格提取器：剔除脚本样式，保留标题、段落与 Markdown 表格。"""
+
+    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template", "iframe", "object"})
+    _HEADING_TAGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
+    _BLOCK_TAGS = frozenset({"p", "li", "blockquote", "pre", "dt", "dd", "div", "section", "article", "header", "aside", "figcaption"})
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.skip_depth = 0
+        self.in_title = False
+        self.title_buf = []
+        self.heading_level = 0
+        self.heading_buf = []
+        self.in_table = False
+        self.table_rows = []
+        self.current_row = None
+        self.current_cell = None
+        self.block_buf = []
+        self.parts = []
+        self._seq = 0
+
+    def _clean(self, buf):
+        return re.sub(r"[ \t\r\f\v]+", " ", "".join(buf)).strip()
+
+    def _flush_block(self):
+        if not self.block_buf:
+            return
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in "".join(self.block_buf).splitlines()]
+        text = "\n".join(ln for ln in lines if ln).strip()
+        self.block_buf.clear()
+        if text:
+            self._seq += 1
+            self.parts.append(dict(kind="paragraph", text=text, locator={"html_block": self._seq}))
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self.skip_depth += 1
+            return
+        if self.skip_depth:
+            return
+        if t == "title":
+            self.in_title = True
+            return
+        if t in self._HEADING_TAGS and not self.in_table:
+            self._flush_block()
+            self.heading_level = self._HEADING_TAGS[t]
+            self.heading_buf.clear()
+            return
+        if t == "table":
+            self._flush_block()
+            self.in_table = True
+            self.table_rows = []
+            return
+        if self.in_table:
+            if t == "tr":
+                self.current_row = []
+            elif t in ("td", "th"):
+                if self.current_row is None:
+                    self.current_row = []
+                self.current_cell = []
+            elif t == "br" and self.current_cell is not None:
+                self.current_cell.append(" ")
+            return
+        if t == "br":
+            self.block_buf.append("\n")
+        elif t in self._BLOCK_TAGS:
+            self._flush_block()
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self.skip_depth = max(0, self.skip_depth - 1)
+            return
+        if self.skip_depth:
+            return
+        if t == "title":
+            self.in_title = False
+            return
+        if t in self._HEADING_TAGS and self.heading_level and not self.in_table:
+            txt = self._clean(self.heading_buf)
+            lvl = self.heading_level
+            self.heading_level = 0
+            self.heading_buf.clear()
+            if txt:
+                self._seq += 1
+                self.parts.append(dict(kind="heading", text=f"{'#' * lvl} {txt}", locator={"html_block": self._seq}))
+            return
+        if self.in_table:
+            if t in ("td", "th") and self.current_cell is not None:
+                if self.current_row is not None:
+                    self.current_row.append(self._clean(self.current_cell))
+                self.current_cell = None
+            elif t == "tr" and self.current_row is not None:
+                if any(c for c in self.current_row):
+                    self.table_rows.append(self.current_row)
+                self.current_row = None
+            elif t == "table":
+                self.in_table = False
+                md = _format_markdown_table(self.table_rows)
+                self.table_rows = []
+                if md:
+                    self._seq += 1
+                    self.parts.append(dict(kind="table", text=md, locator={"html_block": self._seq}))
+            return
+        if t in self._BLOCK_TAGS:
+            self._flush_block()
+
+    def handle_data(self, data):
+        if self.skip_depth or not data:
+            return
+        if self.in_title:
+            self.title_buf.append(data)
+        elif self.heading_level:
+            self.heading_buf.append(data)
+        elif self.in_table and self.current_cell is not None:
+            self.current_cell.append(data)
+        elif not self.in_table:
+            self.block_buf.append(data)
+
+    def finalize(self):
+        self._flush_block()
+        title = self._clean(self.title_buf)
+        if title:
+            has_top_h1 = any(p["kind"] == "heading" and p["text"].startswith("# ") for p in self.parts[:3])
+            if not has_top_h1:
+                self.parts.insert(0, dict(kind="heading", text=f"# {title}", locator={"html_block": 0}))
+        return self.parts
+
+
+def _extract_html_parts(data):
+    for enc in ("utf-8-sig", "gb18030"):
+        try:
+            html_text = data.decode(enc)
+            break
+        except UnicodeDecodeError:
+            html_text = None
+    if html_text is None:
+        html_text = data.decode("utf-8", errors="replace")
+    parser = _HtmlUnitParser()
+    parser.feed(html_text)
+    parser.close()
+    return parser.finalize()
+
+
 def units(path, data, sha, db):
     rep = frozen(db, sha)
     if not rep and path.suffix.lower() == ".docx":
@@ -198,6 +345,8 @@ def units(path, data, sha, db):
                 if not ordered:
                     gaps.append(f"第 {n} 页需要 OCR")
             gaps.append("仅提取 PDF 文字，图表与版面仍需核对")
+    elif path.suffix.lower() in {".html", ".htm"}:
+        parts = _extract_html_parts(data)
     else:
         text = data.decode("utf-8-sig")
         offset = 0

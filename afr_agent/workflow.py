@@ -611,7 +611,46 @@ def read_baseline(path):
     return state, versions
 
 
-def load_baseline(vault, inbox, approvals):
+def _rebind_baseline_unlocked(vault, inbox, *, old_device, new_device):
+    """在已持有 watcher_lock 的前提下原子更新设备号（仅当路径与目录 inode 均一致时允许）。"""
+    path = inside(vault, ".afr/automatic-baseline.json")
+    try:
+        original = path.lstat()
+    except FileNotFoundError as exc:
+        raise BaselineError("baseline_required") from exc
+    state, versions = read_baseline(path)
+    canonical, current_device, inode = inbox_identity(inbox)
+    if current_device != new_device:
+        raise RequestError("inbox_changed")
+    result = {"historical_versions": len(versions), "rebound": False}
+    if state["inbox"] == [canonical, new_device, inode]:
+        return result
+    if state["inbox"] != [canonical, old_device, inode]:
+        raise BaselineError("invalid_baseline")
+
+    expected = [canonical, new_device, inode]
+    state["inbox"][1] = new_device
+    # 暂存到同一目录，仅替换设备号，保留历史版本与私有文件权限。
+    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as stream:
+        temporary = stream.name
+        try:
+            fd = stream.fileno()
+            if os.fstat(fd).st_gid != original.st_gid:
+                os.fchown(fd, -1, original.st_gid)
+            os.fchmod(fd, stat.S_IMODE(original.st_mode))
+            json.dump(state, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(fd)
+            if inbox_identity(inbox) != expected or path.lstat() != original:
+                raise RequestError("inbox_changed")
+            os.replace(temporary, path)
+        finally:
+            if os.path.exists(temporary):
+                os.unlink(temporary)
+    return {**result, "rebound": True}
+
+
+def load_baseline(vault, inbox, approvals, *, auto_rebind_device=False):
     check_intake_roots(vault, inbox)
     if approvals is None:
         raise RequestError("approval_path_required")
@@ -619,8 +658,17 @@ def load_baseline(vault, inbox, approvals):
         if approvals.resolve().is_relative_to(root.resolve()) or approvals.absolute().is_relative_to(root.absolute()):
             raise RequestError("invalid_approval_path")
     state, versions = read_baseline(inside(vault, ".afr/automatic-baseline.json"))
-    if state["inbox"] != inbox_identity(inbox):
-        raise BaselineError("invalid_baseline")
+    current = inbox_identity(inbox)
+    if state["inbox"] != current:
+        # macOS 重启后 APFS 设备号 st_dev 可能顺延；仅当规范路径与目录 inode 完全一致且显式启用自愈时安全更新设备号。
+        if (auto_rebind_device
+                and state["inbox"][0] == current[0]
+                and state["inbox"][2] == current[2]
+                and state["inbox"][1] != current[1]):
+            _rebind_baseline_unlocked(vault, inbox, old_device=state["inbox"][1], new_device=current[1])
+            state, versions = read_baseline(inside(vault, ".afr/automatic-baseline.json"))
+        if state["inbox"] != current:
+            raise BaselineError("invalid_baseline")
     return state["inbox"], versions
 
 
@@ -629,41 +677,7 @@ def rebind_baseline(vault, inbox, *, old_device, new_device):
     if min(old_device, new_device) < 0 or old_device == new_device:
         raise RequestError("invalid_request")
     with watcher_lock(vault):
-        path = inside(vault, ".afr/automatic-baseline.json")
-        try:
-            original = path.lstat()
-        except FileNotFoundError as exc:
-            raise BaselineError("baseline_required") from exc
-        state, versions = read_baseline(path)
-        canonical, current_device, inode = inbox_identity(inbox)
-        if current_device != new_device:
-            raise RequestError("inbox_changed")
-        result = {"historical_versions": len(versions), "rebound": False}
-        if state["inbox"] == [canonical, new_device, inode]:
-            return result
-        if state["inbox"] != [canonical, old_device, inode]:
-            raise BaselineError("invalid_baseline")
-
-        expected = [canonical, new_device, inode]
-        state["inbox"][1] = new_device
-        # 暂存到同一目录，仅替换设备号，保留历史版本与私有文件权限。
-        with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False) as stream:
-            temporary = stream.name
-            try:
-                fd = stream.fileno()
-                if os.fstat(fd).st_gid != original.st_gid:
-                    os.fchown(fd, -1, original.st_gid)
-                os.fchmod(fd, stat.S_IMODE(original.st_mode))
-                json.dump(state, stream, ensure_ascii=False, indent=2)
-                stream.flush()
-                os.fsync(fd)
-                if inbox_identity(inbox) != expected or path.lstat() != original:
-                    raise RequestError("inbox_changed")
-                os.replace(temporary, path)
-            finally:
-                if os.path.exists(temporary):
-                    os.unlink(temporary)
-        return {**result, "rebound": True}
+        return _rebind_baseline_unlocked(vault, inbox, old_device=old_device, new_device=new_device)
 
 
 def _index_ready_articles(vault, db, errors):
@@ -855,15 +869,46 @@ class WatchJobs:
             time.sleep(seconds)
 
 
+def _maybe_refresh_fast_outputs(vault, db, errors):
+    """AFR 4.0：当已签发文章数或知识账本发生真实变化时，自动增量刷新索引与四路脱敏出箱（空闲轮询 <0.5ms 零开销）。"""
+    from . import fast_index, knowledge
+
+    try:
+        ready_shas = frozenset(
+            row[0] for row in db.execute("SELECT sha256 FROM workflow WHERE phase='ready'")
+            if isinstance(row[0], str) and len(row[0]) == 64
+        )
+        if not ready_shas:
+            return None
+        ledger_sig = fast_index._stat_sig(inside(vault, f"{knowledge.STATE}/ledger.json"))
+        stamp_path = inside(vault, fast_index.OUTPUTS_STAMP_PATH)
+        if (stamp_path.is_file()
+                and inside(vault, fast_index.INDEX_PATH).is_file()
+                and inside(vault, fast_index.ROTATION_OUTBOX_PATH).is_file()
+                and inside(vault, fast_index.CLAIMS_OUTBOX_PATH).is_file()
+                and inside(vault, fast_index.TECH_OUTBOX_PATH).is_file()):
+            try:
+                prev = json.loads(stamp_path.read_text(encoding="utf-8"))
+                if (prev.get("signed_articles") == len(ready_shas)
+                        and prev.get("ledger_sig") == ledger_sig):
+                    return None
+            except (OSError, ValueError):
+                pass
+        return fast_index.refresh_all_outputs(vault, ready_shas)
+    except (RequestError, OSError, ValueError, sqlite3.Error) as exc:
+        errors.append({"file": "fast_outputs", "error": str(exc) if isinstance(exc, RequestError) else type(exc).__name__})
+        return None
+
+
 def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=False, new_articles=False,
           legacy_db=None, rename_generic=False, jobs=None, runtime_config=None, knowledge_mode="batch",
-          article_workers=None):
+          article_workers=None, auto_rebind_device=False):
     binding = None
     historical = frozenset()
     warning = None
     if new_articles:
         try:
-            binding, historical = load_baseline(vault, inbox, approvals)
+            binding, historical = load_baseline(vault, inbox, approvals, auto_rebind_device=auto_rebind_device)
         except BaselineError as exc:
             warning = {"code": str(exc), "mode": "local_intake_only"}
     try:
@@ -941,6 +986,7 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             jobs.schedule_knowledge(vault, approvals, runtime_config=runtime_config, knowledge_mode=knowledge_mode, db=db)
             if jobs.knowledge_error:
                 result["errors"].append({"file": "knowledge_summary", "error": jobs.knowledge_error})
+        _maybe_refresh_fast_outputs(vault, db, result["errors"])
     return {**result, **status(vault)}
 
 
