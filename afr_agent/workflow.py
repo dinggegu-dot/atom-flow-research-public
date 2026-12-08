@@ -5,6 +5,7 @@ import contextlib
 import fcntl
 import json
 import os
+from pathlib import Path
 import re
 import sqlite3
 import stat
@@ -19,6 +20,24 @@ from .intake import (SUPPORTED, InboxChanged, check_inbox_identity, check_intake
 from .library import RequestError
 
 RETRY_LIMIT = 3
+TRANSIENT_RETRY_LIMIT = 6
+INFRA_ERRORS = frozenset({
+    "antigravity_network",
+    "antigravity_rate_limited",
+    "antigravity_timeout",
+    "antigravity_crashed",
+    "antigravity_authentication",
+    "codex_rate_limited",
+    "codex_timeout",
+    "codex_authentication",
+})
+AUTH_ERRORS = frozenset({"antigravity_authentication", "codex_authentication"})
+CIRCUIT_BASE_COOLDOWN = 45
+CIRCUIT_MAX_COOLDOWN = 300
+CIRCUIT_FAILURE_THRESHOLD = 2
+CONTROL_QUEUE_DIR = ".afr/control-queue"
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_SCOPE_HEX = re.compile(r"[0-9a-f]{8,64}")
 KNOWLEDGE_BATCH_SIZE = 10
 KNOWLEDGE_PEER_LIMIT = 4
 ARTICLE_WORKERS = 2
@@ -99,8 +118,11 @@ def database(vault):
     )""")
     db.execute("""CREATE TABLE IF NOT EXISTS workflow_events (
         id INTEGER PRIMARY KEY, scope TEXT NOT NULL, kind TEXT NOT NULL, at REAL NOT NULL,
-        error TEXT, retry_at INTEGER
+        error TEXT, retry_at INTEGER, detail TEXT
     )""")
+    columns = {row[1] for row in db.execute("PRAGMA table_info(workflow_events)")}
+    if "detail" not in columns:
+        db.execute("ALTER TABLE workflow_events ADD COLUMN detail TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS workflow_events_scope ON workflow_events(kind,scope,id)")
     return db
 
@@ -144,21 +166,36 @@ def process_article(vault, identifier, approvals, *, preserve_original, runtime_
     return count
 
 
-def _event(db, scope, kind, error=None, retry_at=None):
-    db.execute("INSERT INTO workflow_events(scope,kind,at,error,retry_at) VALUES (?,?,?,?,?)",
-               (scope, kind, time.time(), error, retry_at))
+def retry_limit_for(error):
+    """外部基础设施瞬时故障允许更多次退避重试，内容校读问题保持原有 3 次上限。"""
+    return TRANSIENT_RETRY_LIMIT if error in INFRA_ERRORS else RETRY_LIMIT
+
+
+def _event(db, scope, kind, error=None, retry_at=None, detail=None):
+    cleaned_detail = str(detail)[:240] if detail else None
+    db.execute("INSERT INTO workflow_events(scope,kind,at,error,retry_at,detail) VALUES (?,?,?,?,?,?)",
+               (scope, kind, time.time(), error, retry_at, cleaned_detail))
 
 
 def _retry_delay(error, attempts):
     if error in {"codex_rate_limited", "antigravity_rate_limited"}:
-        return 120 * (2 ** max(0, attempts - 1))
-    if error in {"codex_authentication", "antigravity_authentication"}:
-        return 300 * max(1, attempts)
+        return min(1800, 120 * (2 ** max(0, attempts - 1)))
+    if error in AUTH_ERRORS:
+        return min(1800, 300 * max(1, attempts))
+    if error in {"antigravity_network", "antigravity_crashed", "antigravity_timeout", "codex_timeout"}:
+        return min(900, 30 * (2 ** max(0, attempts - 1)))
     return 30 * max(1, attempts)
+
+
+def _exception_detail(exc):
+    if isinstance(exc, RequestError):
+        return getattr(exc, "detail", None)
+    return type(exc).__name__
 
 
 def record_failure(db, row, exc):
     error = str(exc) if isinstance(exc, RequestError) else "local_io_failed"
+    detail = _exception_detail(exc)
     attempts = 0 if error == "local_only" else row["attempts"] + 1
     next_at = 0 if error in ARTICLE_NEEDS_RETRY else int(time.time()) + _retry_delay(error, attempts)
     with db:
@@ -166,7 +203,8 @@ def record_failure(db, row, exc):
             db.execute("UPDATE workflow SET plan=NULL WHERE sha256=?", (row["sha256"],))
         db.execute("UPDATE workflow SET error=?,attempts=?,next_at=? WHERE sha256=?",
                    (error, attempts, next_at, row["sha256"]))
-        _event(db, row["sha256"], "article_failed", error, next_at)
+        _event(db, row["sha256"], "article_failed", error, next_at, detail=detail)
+    return error, detail
 
 
 def _signed_knowledge_terms(vault, db, versions, folders):
@@ -402,7 +440,7 @@ def _knowledge_batch(vault, db, versions, folders, *, allow_new=True, mode="batc
                 db.execute("UPDATE knowledge_batches SET state='superseded',error='mode_upgraded' WHERE scope=?",
                            (row["scope"],))
                 db.execute("DELETE FROM knowledge_sources WHERE scope=?", (row["scope"],))
-        elif row["attempts"] < RETRY_LIMIT and row["next_at"] <= now:
+        elif row["attempts"] < retry_limit_for(row["error"]) and row["next_at"] <= now:
             if excluded_terms and _terms_conflict(_batch_focus_terms(vault, db, manifest["new_versions"], folders), excluded_terms):
                 continue
             if row["state"] != "working":
@@ -471,7 +509,7 @@ def _claim_knowledge_batch(vault, db, approvals, *, runtime_config=None, knowled
         row for row in approved
         if row["phase"] != "ready"
         and row["error"] not in ARTICLE_NEEDS_RETRY
-        and row["attempts"] < RETRY_LIMIT
+        and row["attempts"] < retry_limit_for(row["error"])
         and not (row["error"] not in (None, "local_only") and row["next_at"] > now)
     ]
     pending_articles = bool(active_pending)
@@ -512,12 +550,14 @@ def _record_knowledge_outcome(db, scope, manifest, result):
 
 def _record_knowledge_failure(db, scope, previous_attempts, exc):
     error = str(exc) if isinstance(exc, RequestError) else "local_io_failed"
+    detail = _exception_detail(exc)
     attempts = previous_attempts + 1
     next_at = int(time.time()) + _retry_delay(error, attempts)
     with db:
         db.execute("UPDATE knowledge_batches SET state='pending',error=?,attempts=?,next_at=? WHERE scope=?",
                    (error, attempts, next_at, scope))
-        _event(db, scope, "knowledge_failed", error, next_at)
+        _event(db, scope, "knowledge_failed", error, next_at, detail=detail)
+    return error, detail
 
 
 def supplement_knowledge(vault, db, approvals, *, runtime_config=None, knowledge_mode="batch"):
@@ -540,9 +580,10 @@ def supplement_knowledge(vault, db, approvals, *, runtime_config=None, knowledge
                 kwargs["runtime_config"] = runtime_config
             result = knowledge.run(vault, manifest["versions"], approvals, **kwargs)
     except (RequestError, OSError, sqlite3.Error) as exc:
-        _record_knowledge_failure(db, scope, state["attempts"], exc)
-        return
+        error, detail = _record_knowledge_failure(db, scope, state["attempts"], exc)
+        return ("failed", error, detail)
     _record_knowledge_outcome(db, scope, manifest, result)
+    return ("ok", None, None)
 
 
 def seed_baseline(vault, inbox, *, legacy_roots=(), legacy_db=None):
@@ -706,13 +747,93 @@ def _knowledge_worker(vault, approvals, runtime_config=None, knowledge_mode="bat
             kwargs["runtime_config"] = runtime_config
         if knowledge_mode != "batch":
             kwargs["knowledge_mode"] = knowledge_mode
-        supplement_knowledge(vault, db, approvals, **kwargs)
+        return supplement_knowledge(vault, db, approvals, **kwargs)
 
 
 def _run_curator_lane(vault, manifest, approvals, runtime_config=None):
     from . import curator
 
     return curator.run(vault, manifest["new_versions"], approvals, runtime_config=runtime_config)
+
+
+class RuntimeCircuitBreaker:
+    """基础设施级熔断器：遇到代理/网络/认证抖动时暂停派发并单篇探路，防止整批排队文章白白耗尽重试。"""
+
+    def __init__(self, *, threshold=CIRCUIT_FAILURE_THRESHOLD, base_cooldown=CIRCUIT_BASE_COOLDOWN,
+                 max_cooldown=CIRCUIT_MAX_COOLDOWN):
+        self.threshold = max(1, int(threshold))
+        self.base_cooldown = max(1, int(base_cooldown))
+        self.max_cooldown = max(self.base_cooldown, int(max_cooldown))
+        self.consecutive_infra = 0
+        self.trips = 0
+        self.open_until = 0.0
+        self.reason = None
+        self.probing = False
+
+    @staticmethod
+    def is_infra_failure(error, detail=None):
+        if error in INFRA_ERRORS:
+            return True
+        if error == "antigravity_failed" and isinstance(detail, str) and "stage=init" in detail:
+            return True
+        return False
+
+    def reset(self):
+        self.consecutive_infra = 0
+        self.trips = 0
+        self.open_until = 0.0
+        self.reason = None
+        self.probing = False
+
+    def record_success(self):
+        self.reset()
+
+    def record_failure(self, error, detail=None, *, now=None):
+        ts = time.time() if now is None else now
+        if not self.is_infra_failure(error, detail):
+            self.probing = False
+            return False
+        self.consecutive_infra += 1
+        self.reason = error
+        immediate = error in AUTH_ERRORS
+        if self.probing or immediate or self.consecutive_infra >= self.threshold:
+            self.trips += 1
+            self.probing = False
+            base = 120 if immediate else self.base_cooldown
+            cooldown = min(self.max_cooldown, base * (2 ** (self.trips - 1)))
+            self.open_until = ts + cooldown
+            return True
+        return False
+
+    def allow_dispatch(self, *, active_count, now=None):
+        if self.trips == 0:
+            return True
+        ts = time.time() if now is None else now
+        if ts < self.open_until:
+            return False
+        # 冷却结束后进入半开探路状态，全系统只放行 1 个任务探路。
+        return active_count == 0 and not self.probing
+
+    def mark_probe_dispatched(self):
+        if self.trips > 0:
+            self.probing = True
+
+    def next_wakeup(self, *, now=None):
+        if self.trips == 0:
+            return None
+        ts = time.time() if now is None else now
+        return self.open_until if self.open_until > ts else None
+
+    def snapshot(self, *, now=None):
+        if self.trips == 0:
+            return None
+        ts = time.time() if now is None else now
+        return {
+            "state": "open" if ts < self.open_until else "half_open",
+            "reason": self.reason or "antigravity_network",
+            "resume_at": int(self.open_until),
+            "trips": self.trips,
+        }
 
 
 class WatchJobs:
@@ -728,6 +849,7 @@ class WatchJobs:
         self._knowledge_lanes = {}
         self.knowledge_error = None
         self._next_retry = None
+        self.breaker = RuntimeCircuitBreaker()
         self.stopping = Event()
 
     def __enter__(self):
@@ -738,6 +860,10 @@ class WatchJobs:
         self._article_pool.shutdown(cancel_futures=True)
         self._knowledge_pool.shutdown(cancel_futures=True)
 
+    def _active_total(self):
+        running_kb = len(self._knowledge_lanes) + (1 if self._knowledge is not None and not self._knowledge.done() else 0)
+        return len(self.articles) + running_kb
+
     def complete_articles(self, db):
         for future, row in list(self.articles.items()):
             if not future.done():
@@ -746,8 +872,10 @@ class WatchJobs:
             try:
                 count = future.result()
             except Exception as exc:
-                record_failure(db, row, exc)
+                error, detail = record_failure(db, row, exc)
+                self.breaker.record_failure(error, detail)
                 continue
+            self.breaker.record_success()
             with db:
                 db.execute("""UPDATE workflow SET phase='ready',error=NULL,next_at=0,deferred=?,question_count=0
                     WHERE sha256=?""", (json.dumps(list(range(1, count + 1))), row["sha256"]))
@@ -758,7 +886,7 @@ class WatchJobs:
         running = {row["sha256"] for row in self.articles.values()}
         allowed = semantic.approved_versions(approvals, destination=config.required_destinations(runtime.ARTICLE_ROLES))
         now = time.time()
-        self._next_retry = None
+        self._next_retry = self.breaker.next_wakeup(now=now)
         rows = db.execute("SELECT * FROM workflow WHERE phase!='ready' ORDER BY admitted,rowid").fetchall()
         for row in rows:
             sha, error = row["sha256"], row["error"]
@@ -769,10 +897,15 @@ class WatchJobs:
                     with db:
                         db.execute("UPDATE workflow SET error='local_only' WHERE sha256=?", (sha,))
                 continue
-            if error != "local_only" and row["attempts"] >= RETRY_LIMIT:
+            if error != "local_only" and row["attempts"] >= retry_limit_for(error):
                 continue
             if len(self.articles) >= self.article_workers:
                 continue
+            if not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
+                wakeup = self.breaker.next_wakeup(now=now)
+                if wakeup is not None and (self._next_retry is None or wakeup < self._next_retry):
+                    self._next_retry = wakeup
+                break
             if error != "local_only" and row["next_at"] > now:
                 if self._next_retry is None or row["next_at"] < self._next_retry:
                     self._next_retry = row["next_at"]
@@ -786,6 +919,7 @@ class WatchJobs:
                 kwargs["runtime_config"] = runtime_config
             future = self._article_pool.submit(process_article, vault, sha, approvals, **kwargs)
             self.articles[future] = row
+            self.breaker.mark_probe_dispatched()
 
     def complete_knowledge(self, db):
         for future, lane in list(self._knowledge_lanes.items()):
@@ -796,23 +930,38 @@ class WatchJobs:
             try:
                 result = future.result()
             except Exception as exc:
-                _record_knowledge_failure(db, scope, lane["attempts"], exc)
+                error, detail = _record_knowledge_failure(db, scope, lane["attempts"], exc)
+                self.breaker.record_failure(error, detail)
                 if not isinstance(exc, (RequestError, OSError, sqlite3.Error)):
                     self.knowledge_error = "local_io_failed"
                 continue
+            self.breaker.record_success()
             _record_knowledge_outcome(db, scope, lane["manifest"], result)
             self.knowledge_error = None
 
     def schedule_knowledge(self, vault, approvals, *, runtime_config=None, knowledge_mode="batch", db=None):
+        now = time.time()
         if knowledge_mode != "curator" or self.knowledge_workers <= 1:
             if self._knowledge is None or self._knowledge.done():
                 if self._knowledge is not None:
+                    outcome = None
                     try:
-                        self._knowledge.result()
+                        outcome = self._knowledge.result()
                     except Exception as exc:
                         self.knowledge_error = str(exc) if isinstance(exc, RequestError) else "local_io_failed"
+                        self.breaker.record_failure(self.knowledge_error, _exception_detail(exc))
                     else:
                         self.knowledge_error = None
+                        if isinstance(outcome, tuple) and outcome:
+                            if outcome[0] == "ok":
+                                self.breaker.record_success()
+                            elif outcome[0] == "failed":
+                                self.breaker.record_failure(outcome[1], outcome[2])
+                        elif self.breaker.probing and not self.articles:
+                            self.breaker.probing = False
+                    self._knowledge = None
+                if not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
+                    return
                 if knowledge_mode != "batch":
                     self._knowledge = self._knowledge_pool.submit(
                         _knowledge_worker, vault, approvals, runtime_config, knowledge_mode,
@@ -821,12 +970,15 @@ class WatchJobs:
                     self._knowledge = self._knowledge_pool.submit(_knowledge_worker, vault, approvals, runtime_config)
                 else:
                     self._knowledge = self._knowledge_pool.submit(_knowledge_worker, vault, approvals)
+                self.breaker.mark_probe_dispatched()
             return
 
         ctx = contextlib.nullcontext(db) if db is not None else contextlib.closing(database(vault))
         with ctx as conn:
             self.complete_knowledge(conn)
             while len(self._knowledge_lanes) < self.knowledge_workers:
+                if not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
+                    break
                 active_scopes = frozenset(lane["scope"] for lane in self._knowledge_lanes.values())
                 active_terms = frozenset().union(*(lane["terms"] for lane in self._knowledge_lanes.values())) if self._knowledge_lanes else frozenset()
                 active_domains = frozenset().union(*(lane["domains"] for lane in self._knowledge_lanes.values())) if self._knowledge_lanes else frozenset()
@@ -853,6 +1005,7 @@ class WatchJobs:
                     "terms": lane_terms,
                     "domains": lane_domains,
                 }
+                self.breaker.mark_probe_dispatched()
 
     def wait(self, seconds):
         futures = list(self.articles)
@@ -981,11 +1134,23 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             supplement_knowledge(vault, db, approvals, **kb_kwargs)
         else:
             jobs.complete_articles(db)
+            jobs.complete_knowledge(db)
+            running_articles = frozenset(row["sha256"] for row in jobs.articles.values())
+            running_knowledge = frozenset(lane["scope"] for lane in jobs._knowledge_lanes.values())
+            drain_control_queue(
+                vault, db,
+                running_articles=running_articles,
+                running_knowledge=running_knowledge,
+                breaker=jobs.breaker,
+            )
             _index_ready_articles(vault, db, collected["errors"])
             jobs.schedule_articles(vault, db, approvals, preserve_original, runtime_config=runtime_config)
             jobs.schedule_knowledge(vault, approvals, runtime_config=runtime_config, knowledge_mode=knowledge_mode, db=db)
             if jobs.knowledge_error:
                 result["errors"].append({"file": "knowledge_summary", "error": jobs.knowledge_error})
+            circuit = jobs.breaker.snapshot()
+            if circuit is not None:
+                result["circuit"] = circuit
         _maybe_refresh_fast_outputs(vault, db, result["errors"])
     return {**result, **status(vault)}
 
@@ -1004,33 +1169,192 @@ def watcher_lock(vault):
         yield
 
 
-def retry(vault, identifier):
-    with watcher_lock(vault), contextlib.closing(database(vault)) as db, db:
+def _apply_retry_locked(db, *, identifier=None, scope=None, all_failed=False, include_knowledge=True,
+                        include_human=False, running_articles=frozenset(), running_knowledge=frozenset()):
+    """在已持有唯一写权时重置失败文章或知识批次，严格避开正在运行中的任务。"""
+    if all_failed:
+        art_changed = 0
+        for row in db.execute(
+            "SELECT sha256, error FROM workflow WHERE phase!='ready' AND error IS NOT NULL AND error!='local_only'"
+        ).fetchall():
+            sha, err = row["sha256"], row["error"]
+            if sha in running_articles:
+                continue
+            if not include_human and err in ARTICLE_NEEDS_RETRY:
+                continue
+            art_changed += db.execute(
+                "UPDATE workflow SET error=NULL,attempts=0,next_at=0 WHERE sha256=? AND phase!='ready'",
+                (sha,),
+            ).rowcount
+        kb_changed = 0
+        if include_knowledge:
+            for row in db.execute(
+                "SELECT scope, error FROM knowledge_batches WHERE state IN ('pending','needs_retry') "
+                "AND error IS NOT NULL AND error!='local_only'"
+            ).fetchall():
+                kb_scope = row["scope"]
+                if kb_scope in running_knowledge:
+                    continue
+                kb_changed += db.execute(
+                    "UPDATE knowledge_batches SET state='pending',error=NULL,attempts=0,next_at=0 WHERE scope=?",
+                    (kb_scope,),
+                ).rowcount
+        if art_changed or kb_changed:
+            _event(db, "control", "control_retry", detail=f"all_failed:articles={art_changed},knowledge={kb_changed}")
+        return {"articles": art_changed, "knowledge_batches": kb_changed}
+
+    if scope:
+        if scope in running_knowledge:
+            return {"articles": 0, "knowledge_batches": 0, "skipped_running": True}
         changed = db.execute(
-            "UPDATE workflow SET error=NULL,attempts=0,next_at=0 WHERE sha256=? AND phase!='ready'",
-            (identifier,),
+            "UPDATE knowledge_batches SET state='pending',error=NULL,attempts=0,next_at=0 "
+            "WHERE scope=? AND state IN ('pending','needs_retry')",
+            (scope,),
         ).rowcount
-        if not changed:
-            changed = db.execute("""UPDATE knowledge_batches SET error=NULL,attempts=0,next_at=0
-                WHERE state='pending' AND scope=(
-                    SELECT scope FROM knowledge_sources WHERE sha256=?
-                )""", (identifier,)).rowcount
-        if not changed:
-            changed = db.execute("""UPDATE knowledge_batches SET state='pending',error=NULL,attempts=0,next_at=0
-                WHERE state IN ('ready','needs_retry') AND json_extract(result,'$.topics')=0
-                  AND json_extract(result,'$.deferred_topics')>0 AND scope=(
-                    SELECT scope FROM knowledge_sources WHERE sha256=?
-                )""", (identifier,)).rowcount
-        if not changed:
-            empty = db.execute("""SELECT b.scope FROM knowledge_batches AS b
-                  JOIN knowledge_sources AS s USING(scope) WHERE s.sha256=?
-                  AND b.state IN ('ready','no_common_topic') AND json_extract(b.result,'$.topics')=0
-                  AND json_extract(b.result,'$.index_path') IS NULL""", (identifier,)).fetchone()
-            if empty is not None:
-                scope = empty["scope"]
-                db.execute("UPDATE knowledge_batches SET state='superseded' WHERE scope=?", (scope,))
-                db.execute("DELETE FROM knowledge_sources WHERE scope=?", (scope,))
-                changed = 1
+        if changed:
+            _event(db, scope, "control_retry", detail="scope")
+        return {"articles": 0, "knowledge_batches": changed}
+
+    if identifier in running_articles:
+        return {"articles": 0, "knowledge_batches": 0, "skipped_running": True}
+    changed = db.execute(
+        "UPDATE workflow SET error=NULL,attempts=0,next_at=0 WHERE sha256=? AND phase!='ready'",
+        (identifier,),
+    ).rowcount
+    kb_changed = 0
     if not changed:
+        kb_changed = db.execute("""UPDATE knowledge_batches SET error=NULL,attempts=0,next_at=0
+            WHERE state='pending' AND scope=(
+                SELECT scope FROM knowledge_sources WHERE sha256=?
+            )""", (identifier,)).rowcount
+    if not changed and not kb_changed:
+        kb_changed = db.execute("""UPDATE knowledge_batches SET state='pending',error=NULL,attempts=0,next_at=0
+            WHERE state IN ('ready','needs_retry') AND json_extract(result,'$.topics')=0
+              AND json_extract(result,'$.deferred_topics')>0 AND scope=(
+                SELECT scope FROM knowledge_sources WHERE sha256=?
+            )""", (identifier,)).rowcount
+    if not changed and not kb_changed:
+        empty = db.execute("""SELECT b.scope FROM knowledge_batches AS b
+              JOIN knowledge_sources AS s USING(scope) WHERE s.sha256=?
+              AND b.state IN ('ready','no_common_topic') AND json_extract(b.result,'$.topics')=0
+              AND json_extract(b.result,'$.index_path') IS NULL""", (identifier,)).fetchone()
+        if empty is not None:
+            empty_scope = empty["scope"]
+            db.execute("UPDATE knowledge_batches SET state='superseded' WHERE scope=?", (empty_scope,))
+            db.execute("DELETE FROM knowledge_sources WHERE scope=?", (empty_scope,))
+            kb_changed = 1
+    if changed or kb_changed:
+        _event(db, identifier, "control_retry", detail=f"single:articles={changed},knowledge={kb_changed}")
+    return {"articles": changed, "knowledge_batches": kb_changed}
+
+
+def _enqueue_control_request(vault, payload):
+    """在监听守护进程在线时原子投递控制指令，避免抢锁或中断正在运行的文章。"""
+    queue_dir = inside(vault, CONTROL_QUEUE_DIR)
+    queue_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(queue_dir, 0o700)
+    filename = f"{time.time_ns()}-{os.getpid()}-{os.urandom(4).hex()}.json"
+    target = queue_dir / filename
+    with tempfile.NamedTemporaryFile(dir=queue_dir, mode="w", encoding="utf-8", delete=False) as stream:
+        staged = Path(stream.name)
+        try:
+            os.fchmod(stream.fileno(), 0o600)
+            json.dump(payload, stream, ensure_ascii=False)
+            stream.flush()
+            os.fsync(stream.fileno())
+            os.replace(staged, target)
+        finally:
+            if staged.exists():
+                staged.unlink(missing_ok=True)
+    return filename
+
+
+def drain_control_queue(vault, db, *, running_articles=frozenset(), running_knowledge=frozenset(), breaker=None):
+    """监听主线程每轮消费热重排指令队列，保持单写者安全并在收到重排时立即重置熔断器。"""
+    try:
+        queue_dir = inside(vault, CONTROL_QUEUE_DIR)
+    except RequestError:
+        return 0
+    if not queue_dir.is_dir() or queue_dir.is_symlink():
+        return 0
+    processed = 0
+    for path in sorted(queue_dir.glob("*.json")):
+        if path.is_symlink() or not path.is_file():
+            continue
+        try:
+            payload = private_json(path, 64 * 1024)
+        except (OSError, ValueError, RequestError):
+            path.unlink(missing_ok=True)
+            continue
+        if isinstance(payload, dict) and payload.get("action") == "retry":
+            identifier = payload.get("sha256")
+            scope = payload.get("scope")
+            all_failed = bool(payload.get("all_failed"))
+            include_knowledge = bool(payload.get("include_knowledge", True))
+            include_human = bool(payload.get("include_human", False))
+            valid_id = identifier is None or (isinstance(identifier, str) and bool(_HEX64.fullmatch(identifier)))
+            valid_scope = scope is None or (isinstance(scope, str) and bool(_SCOPE_HEX.fullmatch(scope)))
+            if valid_id and valid_scope and (all_failed or identifier or scope):
+                with db:
+                    _apply_retry_locked(
+                        db,
+                        identifier=identifier,
+                        scope=scope,
+                        all_failed=all_failed,
+                        include_knowledge=include_knowledge,
+                        include_human=include_human,
+                        running_articles=running_articles,
+                        running_knowledge=running_knowledge,
+                    )
+                if breaker is not None:
+                    breaker.reset()
+                processed += 1
+        path.unlink(missing_ok=True)
+    return processed
+
+
+def retry(vault, identifier=None, *, all_failed=False, include_knowledge=True, include_human=False, scope=None):
+    """重排失败的文章或知识批次：监听离线时立即落库，监听在线时无中断热投递到控制队列。"""
+    if not all_failed and not identifier and not scope:
+        raise RequestError("invalid_request")
+    if identifier is not None and (not isinstance(identifier, str) or not _HEX64.fullmatch(identifier)):
+        raise RequestError("invalid_request")
+    if scope is not None and (not isinstance(scope, str) or not _SCOPE_HEX.fullmatch(scope)):
+        raise RequestError("invalid_request")
+    try:
+        with watcher_lock(vault), contextlib.closing(database(vault)) as db, db:
+            counts = _apply_retry_locked(
+                db,
+                identifier=identifier,
+                scope=scope,
+                all_failed=all_failed,
+                include_knowledge=include_knowledge,
+                include_human=include_human,
+            )
+    except RequestError as exc:
+        if str(exc) != "watcher_running":
+            raise
+        request_id = _enqueue_control_request(vault, {
+            "version": 1,
+            "action": "retry",
+            "sha256": identifier,
+            "scope": scope,
+            "all_failed": bool(all_failed),
+            "include_knowledge": bool(include_knowledge),
+            "include_human": bool(include_human),
+        })
+        result = {"state": "queued_live", "request": request_id}
+        if identifier:
+            result["sha256"] = identifier
+        if scope:
+            result["scope"] = scope
+        if all_failed:
+            result["all_failed"] = True
+        return result
+    if all_failed:
+        return {"state": "queued", "all_failed": True, **counts}
+    if not counts["articles"] and not counts["knowledge_batches"]:
         raise RequestError("not_found")
+    if scope:
+        return {"scope": scope, "state": "queued"}
     return {"sha256": identifier, "state": "queued"}

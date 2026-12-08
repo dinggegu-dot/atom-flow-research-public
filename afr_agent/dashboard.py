@@ -3,6 +3,7 @@ import contextlib
 import fcntl
 from datetime import datetime
 import json
+from pathlib import Path
 import re
 import time
 from zoneinfo import ZoneInfo
@@ -28,6 +29,8 @@ ERRORS = {
     "antigravity_rate_limited": "Antigravity 模型限流或额度紧张",
     "antigravity_context_too_large": "单次送入内容超出 Antigravity 上下文上限",
     "antigravity_unavailable": "未找到可用的 Antigravity CLI 命令或模型",
+    "antigravity_network": "网络或代理连接中断（Antigravity）",
+    "antigravity_crashed": "Antigravity 进程异常退出",
     "invalid_antigravity_output": "Antigravity 返回格式无效",
     "antigravity_failed": "Antigravity 调用失败",
     "review_requires_human": "校读后仍有内容需要判断",
@@ -139,7 +142,7 @@ def _phase(row, moments, active, now, *, vault=None):
     if error:
         reason = ERRORS.get(error, f"处理遇到问题（{plain(error)}）")
         retry = row["next_at"]
-        if retry and row["attempts"] < workflow.RETRY_LIMIT:
+        if retry and row["attempts"] < workflow.retry_limit_for(error):
             return f"{reason}，原文已保留，" + (f"{_clock(retry)}后重试" if retry > now else "等待重试")
         return f"{reason}，原文已保留，待处理"
     if moments.get("article_started") is not None:
@@ -272,17 +275,21 @@ def _receipt_line(vault, result):
     return f"知识总结模型 · {model} · 两轮调用合计 {elapsed} · token {total}"
 
 
-def render(vault, db, active=(), warning=None, *, as_canvas=False):
+def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None, unsupported=()):
     posted = db.execute("""SELECT b.rowid AS batch_rowid, b.*, e.at AS published FROM workflow_events e
         JOIN knowledge_batches b ON b.scope=e.scope WHERE e.kind='knowledge_finished'
         ORDER BY e.at DESC,e.id DESC LIMIT 1""").fetchone()
     posted_rowid = posted["batch_rowid"] if posted else -1
-    current = db.execute("""SELECT * FROM knowledge_batches
+    infra_placeholders = ",".join("?" for _ in workflow.INFRA_ERRORS)
+    current = db.execute(f"""SELECT * FROM knowledge_batches
         WHERE state='working'
-           OR (state='pending' AND attempts < ?)
+           OR (state='pending' AND (
+                attempts < ?
+                OR (error IN ({infra_placeholders}) AND attempts < ?)
+           ))
            OR (state IN ('pending','needs_retry') AND rowid > ?)
         ORDER BY CASE WHEN state='working' THEN 0 ELSE 1 END, rowid DESC LIMIT 1""",
-        (workflow.RETRY_LIMIT, posted_rowid)).fetchone()
+        (workflow.RETRY_LIMIT, *sorted(workflow.INFRA_ERRORS), workflow.TRANSIENT_RETRY_LIMIT, posted_rowid)).fetchone()
     result = json.loads(posted["result"]) if posted else {}
     active_result = json.loads(current["result"]) if current else {}
     scopes = set(result.get("new_versions", ()))
@@ -357,7 +364,7 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False):
             status = "已签发，白板文件待核对"
             blocked += 1
         elif (sha in active or not row["error"]
-              or row["next_at"] and row["attempts"] < workflow.RETRY_LIMIT and row["error"] != "local_only"):
+              or row["next_at"] and row["attempts"] < workflow.retry_limit_for(row["error"]) and row["error"] != "local_only"):
             pending += 1
         else:
             blocked += 1
@@ -367,10 +374,17 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False):
         progress.append(f"- **{plain(name)}**　{status} · 排队 {wait} · 返工与重试记录 {row['attempts']} 次")
     if warning:
         label = "投放目录需要重新核对，当前只收录原文"
+    elif isinstance(circuit, dict) and circuit.get("state") == "open":
+        reason = ERRORS.get(circuit.get("reason"), "网络或模型服务波动")
+        resume_at = circuit.get("resume_at") or 0
+        label = (f"{reason}，已熔断保护 · {_clock(resume_at)}自动探路恢复"
+                 if resume_at > now else f"{reason}，正在准备单篇探路恢复")
+    elif isinstance(circuit, dict) and circuit.get("state") == "half_open":
+        label = "网络波动冷却结束，正在单篇探路检测恢复"
     elif current and current["state"] == "working":
         kb_detail = _knowledge_progress_detail(vault)
         label = f"正在整理知识总结（{kb_detail}）" if kb_detail else "正在整理知识总结"
-    elif current and current["state"] == "pending" and current["attempts"] < workflow.RETRY_LIMIT:
+    elif current and current["state"] == "pending" and current["attempts"] < workflow.retry_limit_for(current["error"]):
         next_at = current["next_at"]
         reason = ERRORS.get(current["error"], "知识总结暂未完成")
         label = f"{reason} · {_clock(next_at)}后重试" if next_at > now else f"{reason} · 等待重试"
@@ -398,6 +412,9 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False):
     if posted:
         context = "上一批" if newer else ""
         details.append("> " + context + _receipt_line(vault, result))
+    if unsupported:
+        suffixes = sorted({Path(item).suffix.lower() or "无后缀" for item in unsupported})
+        details.append(f"> 投放目录另有 {len(unsupported)} 个暂不支持格式的文件已跳过（{'、'.join(suffixes[:4])}）")
     details.extend([">", *[f"> {line}" for line in progress]])
     archive = "资料档案/资料索引.md"
     checks = "资料档案/读取核验/读取核验.md"
@@ -446,12 +463,12 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False):
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def refresh(vault, *, active=(), warning=None):
+def refresh(vault, *, active=(), warning=None, circuit=None, unsupported=()):
     from .workflow import database
 
     with contextlib.closing(database(vault)) as db:
         db.execute("BEGIN")
-        content = render(vault, db, active, warning)
+        content = render(vault, db, active, warning, circuit=circuit, unsupported=unsupported)
     path = inside(vault, HOME)
     receipt = inside(vault, HOME_STATE)
     with inside(vault, ".afr/reading-home.lock").open("a") as lock:
@@ -494,7 +511,7 @@ def refresh(vault, *, active=(), warning=None):
 
 
 
-def refresh_canvas(vault, *, active=(), warning=None):
+def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=()):
     from collections import Counter, defaultdict
     from .workflow import database
 
@@ -503,7 +520,7 @@ def refresh_canvas(vault, *, active=(), warning=None):
         fcntl.flock(lock, fcntl.LOCK_EX)
         with contextlib.closing(database(vault)) as db:
             db.execute("BEGIN")
-            home = render(vault, db, active, warning, as_canvas=True)
+            home = render(vault, db, active, warning, as_canvas=True, circuit=circuit, unsupported=unsupported)
             ready = db.execute("SELECT sha256,folder FROM workflow WHERE phase='ready'").fetchall()
         ledger = knowledge._state(inside(vault, f"{knowledge.STATE}/ledger.json"))
         mapping = locations.load(vault)

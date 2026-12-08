@@ -1,5 +1,6 @@
 """使用本机 Google Antigravity CLI（agy）执行隔离的结构化语义任务。"""
 from collections import deque
+import contextlib
 import json
 import os
 from pathlib import Path
@@ -7,6 +8,7 @@ import pwd
 import re
 import selectors
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -20,10 +22,13 @@ from .library import RequestError
 
 DEFAULT_MODEL = "gemini-4-neon"
 DEFAULT_EFFORT = "medium"
+DEFAULT_MAX_CONCURRENT = 4
+DEFAULT_LAUNCH_STAGGER_SECONDS = 1.0
 _VALID_MODEL = re.compile(r"[A-Za-z0-9._-]{1,80}")
 _VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "auto"})
 _SANDBOX = Path("/usr/bin/sandbox-exec")
 _STDERR_LIMIT = 65_536
+_DETAIL_LIMIT = 240
 
 GOOGLE_MODELS = {
     "gemini-4-neon": ("Gemini 4 Neon", ("low", "medium", "high", "xhigh")),
@@ -58,8 +63,52 @@ _SETTINGS = {
     },
 }
 
+# 忽略隔离沙箱预期产生的全局插件/历史目录只读提示与退出取消噪声。
+_BENIGN_LOG_FRAGMENTS = (
+    "discovery.go:",
+    "plugin_auth.go:",
+    "cli_setting_manager.go:",
+    "failed to read conversations directory",
+    "recordtrajectoryanalytics",
+    "failed to resolve geminidir",
+    "failed to get cs path",
+    "not reloading plugin mcp servers",
+)
+_NETWORK_KEYWORDS = (
+    "eof",
+    "unexpected eof",
+    "connection reset",
+    "broken pipe",
+    "connection refused",
+    "no such host",
+    "network is unreachable",
+    "tls handshake",
+    "dial tcp",
+    "proxyconnect",
+    "temporary failure in name resolution",
+    "bad gateway",
+    "502",
+    "504",
+    "connection closed",
+    "socket is not connected",
+    "host is down",
+    "no route to host",
+)
+_CRASH_KEYWORDS = (
+    "raising signal",
+    "fatal error:",
+    "sigbus",
+    "sigsegv",
+    "segmentation fault",
+    "bus error",
+    "panic:",
+)
+
 _model_cache = {}
 _model_lock = threading.Lock()
+_concurrency_cond = threading.Condition()
+_active_calls = 0
+_last_launch_at = 0.0
 
 
 def _owner_home():
@@ -67,6 +116,61 @@ def _owner_home():
         return Path(pwd.getpwuid(os.getuid()).pw_dir)
     except KeyError:
         return Path.home()
+
+
+def _max_concurrent():
+    raw = os.environ.get("AFR_ANTIGRAVITY_MAX_CONCURRENT", "").strip()
+    if raw:
+        try:
+            return max(1, min(int(raw), 12))
+        except ValueError:
+            pass
+    return DEFAULT_MAX_CONCURRENT
+
+
+def _launch_stagger_seconds():
+    raw = os.environ.get("AFR_ANTIGRAVITY_LAUNCH_STAGGER", "").strip()
+    if raw:
+        try:
+            return max(0.0, min(float(raw), 10.0))
+        except ValueError:
+            pass
+    return DEFAULT_LAUNCH_STAGGER_SECONDS
+
+
+@contextlib.contextmanager
+def _concurrency_slot(*, timeout, stopping):
+    """控制全进程同时在飞的 agy 子进程上限并平滑错峰启动，避免代理与本机 Keychain 惊群冲击。"""
+    global _active_calls, _last_launch_at
+    deadline = time.monotonic() + max(1.0, float(timeout))
+    limit = _max_concurrent()
+    stagger = _launch_stagger_seconds()
+    acquired = False
+    with _concurrency_cond:
+        while True:
+            if stopping is not None and stopping.is_set():
+                raise RequestError("local_only")
+            now = time.monotonic()
+            if now >= deadline:
+                raise RequestError("antigravity_timeout", detail="stage=queue_slot")
+            if _active_calls >= limit:
+                _concurrency_cond.wait(timeout=min(0.2, deadline - now))
+                continue
+            wait_stagger = (_last_launch_at + stagger) - now
+            if stagger > 0 and _last_launch_at > 0 and wait_stagger > 0:
+                _concurrency_cond.wait(timeout=min(wait_stagger, 0.2, deadline - now))
+                continue
+            _active_calls += 1
+            _last_launch_at = time.monotonic()
+            acquired = True
+            break
+    try:
+        yield
+    finally:
+        if acquired:
+            with _concurrency_cond:
+                _active_calls = max(0, _active_calls - 1)
+                _concurrency_cond.notify_all()
 
 
 def _validate_executable(candidate):
@@ -109,21 +213,35 @@ def executable():
     return None
 
 
+def _prepare_isolated_home(staging):
+    """为单次调用构造独立临时 HOME：仅软链 Keychains 复用来机登录，彻底隔离全局会话库。"""
+    iso_home = staging / "home"
+    iso_home.mkdir(mode=0o700, exist_ok=True)
+    if sys.platform == "darwin":
+        real_keychains = _owner_home() / "Library" / "Keychains"
+        if real_keychains.exists():
+            lib_dir = iso_home / "Library"
+            lib_dir.mkdir(mode=0o700, exist_ok=True)
+            link_path = lib_dir / "Keychains"
+            if not link_path.exists() and not link_path.is_symlink():
+                link_path.symlink_to(real_keychains)
+    return iso_home
+
+
 def _seatbelt(program, staging, private_directories=()):
     home = _owner_home()
-    # 复用本机 Keychain 登录，阻断个人规则、插件、本地目录和业务库暴露给隔离会话。
+    # 复用本机 Keychain 登录，彻底阻断个人规则、插件、全局会话库和业务库暴露给隔离会话。
     discovery = [
         home / ".gemini" / name
-        for name in ("agents", "extensions", "skills", "AGENTS.md", "GEMINI.md", "settings.json")
+        for name in (
+            "agents", "extensions", "skills", "AGENTS.md", "GEMINI.md", "settings.json",
+            "antigravity", "antigravity-cli",
+        )
     ]
     discovery += [home / name for name in (".agents", "AGENTS.md", "GEMINI.md")]
     discovery += [
         home / ".gemini/config" / name
         for name in ("agents", "plugins", "skills", "hooks.json", "mcp_config.json", "rules", "sidecars")
-    ]
-    discovery += [
-        home / ".gemini/antigravity-cli" / name
-        for name in ("settings.json", "hooks.json", "mcp_config.json", "plugins", "skills", "rules", "agents")
     ]
     discovery += [
         home / name
@@ -147,11 +265,17 @@ def _seatbelt(program, staging, private_directories=()):
     ])
 
 
-def _environment(staging):
+def _environment(staging, iso_home=None):
+    target_home = iso_home if iso_home is not None else (staging / "home")
+    if not target_home.exists():
+        target_home = _owner_home()
     env = {
         "PATH": "/usr/bin:/bin",
-        "HOME": str(_owner_home()),
+        "HOME": str(target_home),
         "TMPDIR": str(staging),
+        "XDG_CONFIG_HOME": str(target_home / ".config"),
+        "XDG_DATA_HOME": str(target_home / ".local/share"),
+        "XDG_CACHE_HOME": str(target_home / ".cache"),
         "LANG": os.environ.get("LANG", "en_US.UTF-8"),
     }
     if "LC_ALL" in os.environ:
@@ -178,7 +302,7 @@ def _parse_models_output(output):
 
 
 def available_models(*, refresh=False):
-    """查询当前本机 Antigravity 账号可用模型目录（支持后台无界面 Keychain 认证）。"""
+    """查询当前本机 Antigravity 账号可用模型目录（独立临时 HOME + 无界面 Keychain 认证）。"""
     program = executable()
     if program is None:
         return {}
@@ -189,6 +313,7 @@ def available_models(*, refresh=False):
                 return cached
         with tempfile.TemporaryDirectory(prefix="afr-antigravity-models-") as temporary:
             staging = Path(temporary).resolve()
+            iso_home = _prepare_isolated_home(staging)
             command = [str(program), "--log-file", str(staging / "cli.log"), "models"]
             if sys.platform == "darwin":
                 policy = staging / "list.sb"
@@ -196,8 +321,8 @@ def available_models(*, refresh=False):
                 command = [str(_SANDBOX), "-f", str(policy), *command]
             try:
                 listing = subprocess.run(
-                    command, env=_environment(staging), cwd=staging, stdin=subprocess.DEVNULL,
-                    capture_output=True, text=True, timeout=10, check=True,
+                    command, env=_environment(staging, iso_home), cwd=staging, stdin=subprocess.DEVNULL,
+                    capture_output=True, text=True, timeout=15, check=True,
                 )
                 models = _parse_models_output(listing.stdout)
             except (OSError, subprocess.SubprocessError):
@@ -250,9 +375,80 @@ def _resolve_model_flags(model, effort):
     )
 
 
-def _classify_failure(error_text="", stderr=b""):
+def _scrub_diagnostic_text(text, *, limit=120):
+    """脱敏清洗技术错误提示：仅保留 ASCII 英文技术报错符号，杜绝回显研报正文或敏感凭证。"""
+    if not text:
+        return ""
+    cleaned = re.sub(r"https?://\S+", "<url>", str(text))
+    cleaned = re.sub(
+        r"(?:bearer\s+\S+|(?:token|key|secret|authorization)\s*[=:]\s*\S+|(?:sk|AIza)[A-Za-z0-9_-]{8,})",
+        "<redacted>",
+        cleaned,
+        flags=re.I,
+    )
+    cleaned = re.sub(r"/Users/[^\s\"',]+", "<home-path>", cleaned)
+    # 剥离非 ASCII 字符与大段引号内容，仅保留技术错误码和简短英文诊断。
+    cleaned = re.sub(r"[^\x20-\x7e]+", " ", cleaned)
+    cleaned = " ".join(cleaned.split()).strip()
+    return cleaned[:limit]
+
+
+def _cli_log_error_hint(log_path):
+    """在临时目录销毁前提取 cli.log 尾部最后一条脱敏错误签名（跳过沙箱预期噪声和正文）。"""
+    if log_path is None or not log_path.is_file():
+        return ""
+    try:
+        raw = log_path.read_bytes()[-65_536:].decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+    candidates = []
+    for line in raw.splitlines():
+        low = line.lower()
+        if "planner_response" in low or "research_data_json" in low or "structured_output" in low:
+            continue
+        if any(noise in low for noise in _BENIGN_LOG_FRAGMENTS):
+            continue
+        if (
+            re.match(r"^[EF]\d{4}\s", line)
+            or "raising signal" in low
+            or "fatal error:" in low
+            or "panic:" in low
+            or "rpc error:" in low
+            or "status=" in low and "error" in low
+        ):
+            # 去掉 glog 时间戳前缀保留模块与错误摘要。
+            body = re.sub(r"^[EF]\d{4}\s+\d\d:\d\d:\d\d\.\d+\s+\d+\s+", "", line)
+            candidates.append(body)
+    if not candidates:
+        return ""
+    return _scrub_diagnostic_text(candidates[-1], limit=140)
+
+
+def _format_detail(*, stage, rc=None, reason=None, hint=None):
+    parts = [f"stage={stage}"]
+    if rc is not None:
+        if rc < 0:
+            try:
+                sig_name = signal.Signals(-rc).name
+            except ValueError:
+                sig_name = f"SIG{-rc}"
+            parts.append(f"rc={rc}({sig_name})")
+        else:
+            parts.append(f"rc={rc}")
+    if reason:
+        parts.append(f"reason={_scrub_diagnostic_text(reason, limit=80)}")
+    if hint:
+        parts.append(f"hint={_scrub_diagnostic_text(hint, limit=120)}")
+    return ";".join(parts)[:_DETAIL_LIMIT]
+
+
+def _classify_failure(error_text="", stderr=b"", *, returncode=None, cli_hint="", stage="stream"):
     stderr_text = stderr.decode(errors="replace") if isinstance(stderr, (bytes, bytearray)) else str(stderr or "")
-    combined = f"{error_text or ''} {stderr_text}".lower()
+    combined = f"{error_text or ''} {stderr_text} {cli_hint or ''}".lower()
+    if returncode is not None and returncode < 0:
+        return "antigravity_crashed"
+    if any(word in combined for word in _CRASH_KEYWORDS):
+        return "antigravity_crashed"
     if any(word in combined for word in (
         "401", "unauthorized", "unauthenticated", "authentication", "log in", "login",
         "sign in", "credential", "keychain", "token expired", "permission_denied",
@@ -268,8 +464,13 @@ def _classify_failure(error_text="", stderr=b""):
         "prompt is too long", "request too large", "input_budget", "exceeds the maximum number of tokens",
     )):
         return "antigravity_context_too_large"
-    if any(word in combined for word in ("timeout", "timed out", "deadline_exceeded")):
+    if any(word in combined for word in _NETWORK_KEYWORDS):
+        return "antigravity_network"
+    if any(word in combined for word in ("timeout", "timed out", "deadline_exceeded", "context deadline exceeded")):
         return "antigravity_timeout"
+    # init 阶段未输出任何协议事件即退出（典型表现为代理/TLS 断流超时退出），归类为网络故障以触发熔断与长退避。
+    if stage == "init" and not (error_text or "").strip():
+        return "antigravity_network"
     return "antigravity_failed"
 
 
@@ -291,7 +492,22 @@ def _extract_usage(counts):
     return usage or None
 
 
-def _exchange_stream_json(proc, *, staging, expected_models, schema, packet, timeout, stopping):
+def _fail_with_context(proc, *, stage, error_text="", stderr_buf=b"", log_path=None, force_code=None, reason=None):
+    rc = proc.poll()
+    if rc is None:
+        try:
+            rc = proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            rc = None
+    cli_hint = _cli_log_error_hint(log_path)
+    stderr_text = stderr_buf.decode(errors="replace") if isinstance(stderr_buf, (bytes, bytearray)) else str(stderr_buf or "")
+    hint_source = error_text or cli_hint or stderr_text
+    code = force_code or _classify_failure(error_text, stderr_buf, returncode=rc, cli_hint=cli_hint, stage=stage)
+    detail = _format_detail(stage=stage, rc=rc, reason=reason, hint=hint_source)
+    raise RequestError(code, detail=detail)
+
+
+def _exchange_stream_json(proc, *, staging, expected_models, schema, packet, timeout, stopping, log_path=None):
     deadline = time.monotonic() + timeout
     stdout_buf = bytearray()
     stderr_buf = bytearray()
@@ -315,7 +531,7 @@ def _exchange_stream_json(proc, *, staging, expected_models, schema, packet, tim
                 raise RequestError("local_only")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise RequestError("antigravity_timeout")
+                raise RequestError("antigravity_timeout", detail=f"stage=stream;timeout={int(timeout)}s")
             if not sel.get_map():
                 return
             ready = sel.select(timeout=min(0.2, remaining))
@@ -387,10 +603,13 @@ def _exchange_stream_json(proc, *, staging, expected_models, schema, packet, tim
         # 1. 先核验 Antigravity CLI 的 init 回执，确认严格模式、工作目录和 JSON Schema 已生效。
         init = next_event()
         if init is None:
-            raise RequestError(_classify_failure("", stderr_buf))
+            _fail_with_context(proc, stage="init", stderr_buf=stderr_buf, log_path=log_path, reason="eof_before_init")
         if init["event"] == "result":
             result_obj = init.get("result") or {}
-            raise RequestError(_classify_failure(str(result_obj.get("error", "")), stderr_buf))
+            _fail_with_context(
+                proc, stage="init", error_text=str(result_obj.get("error", "")),
+                stderr_buf=stderr_buf, log_path=log_path, reason="early_result",
+            )
         config = init.get("init") if isinstance(init.get("init"), dict) else {}
         session = init.get("conversation_id")
         if (
@@ -401,7 +620,15 @@ def _exchange_stream_json(proc, *, staging, expected_models, schema, packet, tim
             or config.get("permission_mode") != "strict"
             or config.get("json_schema") != schema
         ):
-            raise RequestError("antigravity_failed")
+            reason = (
+                f"bad_init:event={init.get('event')},perm={config.get('permission_mode')},"
+                f"model={config.get('model')},cwd_match={config.get('cwd') == str(staging)},"
+                f"schema_match={config.get('json_schema') == schema}"
+            )
+            _fail_with_context(
+                proc, stage="init", stderr_buf=stderr_buf, log_path=log_path,
+                force_code="antigravity_failed", reason=reason,
+            )
 
         # 2. 通过非阻塞多路复用发送单轮用户消息并关闭 stdin（EOF 结束输入）。
         os.set_blocking(proc.stdin.fileno(), False)
@@ -414,35 +641,55 @@ def _exchange_stream_json(proc, *, staging, expected_models, schema, packet, tim
         while True:
             event = next_event()
             if event is None:
-                raise RequestError(_classify_failure("", stderr_buf))
+                _fail_with_context(proc, stage="stream", stderr_buf=stderr_buf, log_path=log_path, reason="eof_before_result")
             if event["event"] == "step_update":
                 step = event.get("step_update") if isinstance(event.get("step_update"), dict) else {}
+                step_type = step.get("step_type")
+                tool_info = step.get("tool_info")
+                subagent_info = step.get("subagent_info")
                 if (
                     step.get("conversation_id") != session
-                    or step.get("step_type") not in ("user_input", "agent_response", "checkpoint", "finish", "error_message")
-                    or step.get("tool_info")
-                    or step.get("subagent_info")
+                    or step_type not in ("user_input", "agent_response", "checkpoint", "finish", "error_message")
+                    or tool_info
+                    or subagent_info
                 ):
-                    raise RequestError("antigravity_failed")
+                    tool_name = tool_info.get("name", "tool") if isinstance(tool_info, dict) else ("yes" if tool_info else "none")
+                    reason = f"step_rejected:type={step_type},tool={tool_name},subagent={bool(subagent_info)}"
+                    _fail_with_context(
+                        proc, stage="step_update", stderr_buf=stderr_buf, log_path=log_path,
+                        force_code="antigravity_failed", reason=reason,
+                    )
                 continue
             if event["event"] != "result":
-                raise RequestError("antigravity_failed")
+                _fail_with_context(
+                    proc, stage="stream", stderr_buf=stderr_buf, log_path=log_path,
+                    force_code="antigravity_failed", reason=f"unexpected_event:{event.get('event')}",
+                )
             result_obj = event.get("result") if isinstance(event.get("result"), dict) else {}
             result_session = result_obj.get("conversation_id")
             if result_session is not None and result_session != session:
-                raise RequestError("antigravity_failed")
+                _fail_with_context(
+                    proc, stage="result", stderr_buf=stderr_buf, log_path=log_path,
+                    force_code="antigravity_failed", reason="session_mismatch",
+                )
             if result_obj.get("status") != "SUCCESS":
-                raise RequestError(_classify_failure(str(result_obj.get("error", "")), stderr_buf))
+                _fail_with_context(
+                    proc, stage="result", error_text=str(result_obj.get("error", "")),
+                    stderr_buf=stderr_buf, log_path=log_path, reason=f"status={result_obj.get('status')}",
+                )
             if result_session != session:
-                raise RequestError("antigravity_failed")
+                _fail_with_context(
+                    proc, stage="result", stderr_buf=stderr_buf, log_path=log_path,
+                    force_code="antigravity_failed", reason="missing_result_session",
+                )
             reply = result_obj.get("structured_output")
             if not isinstance(reply, dict):
-                raise RequestError("invalid_antigravity_output")
+                raise RequestError("invalid_antigravity_output", detail="stage=result;reason=non_dict_structured_output")
             return reply, _extract_usage(result_obj.get("usage"))
 
 
 def run_structured(instructions, payload, schema, *, timeout=600, stopping=None, model=None, effort=None):
-    """通过隔离的本机 Antigravity CLI 执行单轮只读结构化输出。"""
+    """通过隔离的本机 Antigravity CLI 执行单轮只读结构化输出（每次独立临时 HOME，零全局会话残留）。"""
     if stopping is not None and stopping.is_set():
         raise RequestError("local_only")
     program = executable()
@@ -456,8 +703,11 @@ def run_structured(instructions, payload, schema, *, timeout=600, stopping=None,
         + "\n</RESEARCH_DATA_JSON>"
     )
     packet = (json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n").encode("utf-8")
-    with tempfile.TemporaryDirectory(prefix="afr-antigravity-") as temporary:
+    with _concurrency_slot(timeout=timeout, stopping=stopping), \
+            tempfile.TemporaryDirectory(prefix="afr-antigravity-") as temporary:
         staging = Path(temporary).resolve()
+        iso_home = _prepare_isolated_home(staging)
+        log_path = staging / "cli.log"
         settings_path = staging / "settings.json"
         settings_path.write_text(json.dumps(_SETTINGS), encoding="utf-8")
         schema_path = staging / "schema.json"
@@ -473,7 +723,7 @@ def run_structured(instructions, payload, schema, *, timeout=600, stopping=None,
             "--output-format", "stream-json",
             "--json-schema", str(schema_path),
             "--print-timeout", f"{max(1, int(timeout))}s",
-            "--log-file", str(staging / "cli.log"),
+            "--log-file", str(log_path),
         ]
         if sys.platform == "darwin":
             policy_path = staging / "role.sb"
@@ -483,14 +733,14 @@ def run_structured(instructions, payload, schema, *, timeout=600, stopping=None,
             proc = subprocess.Popen(
                 command,
                 cwd=staging,
-                env=_environment(staging),
+                env=_environment(staging, iso_home),
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 start_new_session=True,
             )
         except OSError:
-            raise RequestError("antigravity_unavailable") from None
+            raise RequestError("antigravity_unavailable", detail="stage=spawn;reason=oserror") from None
         try:
             reply, usage = _exchange_stream_json(
                 proc,
@@ -500,6 +750,7 @@ def run_structured(instructions, payload, schema, *, timeout=600, stopping=None,
                 packet=packet,
                 timeout=timeout,
                 stopping=stopping,
+                log_path=log_path,
             )
         except BaseException:
             if proc.poll() is None:

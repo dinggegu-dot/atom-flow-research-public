@@ -81,8 +81,12 @@ def main():
     views = actions.add_parser("refresh-views", help="从本机知识记录重绘知识白板和时间线")
     views.add_argument("--topic", action="append", help="仅重绘指定知识主题和相关导航，可重复")
     outputs_cmd = actions.add_parser("refresh-outputs", help="增量刷新 FTS5 索引与产业/轮动/可核验主张四路出箱")
-    retry = actions.add_parser("retry", help="重排待处理版本")
-    retry.add_argument("--sha256", required=True)
+    retry = actions.add_parser("retry", help="重排待处理版本（支持后台监听运行时热重排与批量重排）")
+    retry.add_argument("--sha256", default=None, help="单个待重排文章的原件 SHA-256")
+    retry.add_argument("--scope", default=None, help="单个待重排知识批次的 scope 标识")
+    retry.add_argument("--all-failed", action="store_true", help="批量重排全部失败的文章与知识批次（默认保留需人工判断项）")
+    retry.add_argument("--include-human", action="store_true", help="配合 --all-failed 一并重排需人工复核项")
+    retry.add_argument("--no-knowledge", action="store_true", help="配合 --all-failed 仅重排文章，不重排知识批次")
     adopt = actions.add_parser("adopt-candidate", help="采纳已校读的跨篇候选研究问题")
     adopt.add_argument("--batch", required=True)
     adopt.add_argument("--position", required=True, type=int)
@@ -176,7 +180,13 @@ def main():
                     snapshot = (dict(data), active)
                     if snapshot != dashboard_state:
                         try:
-                            dashboard.refresh_canvas(vault, active=active, warning=data.get("warning"))
+                            dashboard.refresh_canvas(
+                                vault,
+                                active=active,
+                                warning=data.get("warning"),
+                                circuit=data.get("circuit"),
+                                unsupported=data.get("unsupported") or (),
+                            )
                         except (OSError, ValueError, sqlite3.Error) as exc:
                             error = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
                             data["dashboard_error"] = error
@@ -208,7 +218,14 @@ def main():
             data = progress(vault)
         elif args.action == "retry":
             from .workflow import retry as requeue
-            data = requeue(vault, args.sha256)
+            data = requeue(
+                vault,
+                args.sha256,
+                all_failed=args.all_failed,
+                include_knowledge=not args.no_knowledge,
+                include_human=args.include_human,
+                scope=args.scope,
+            )
         elif args.action == "adopt-candidate":
             from .reconcile import adopt_candidate
             data = adopt_candidate(vault, args.batch, args.position)
