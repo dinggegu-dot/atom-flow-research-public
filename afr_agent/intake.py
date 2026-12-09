@@ -6,6 +6,7 @@ from datetime import date, datetime
 import errno
 import hashlib
 from html.parser import HTMLParser
+import io
 import json
 import os
 from pathlib import Path
@@ -14,6 +15,8 @@ import sqlite3
 import stat
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
 import zlib
 from zoneinfo import ZoneInfo
 
@@ -21,7 +24,7 @@ from .library import RequestError
 from .filing import classify_article, is_generic_title
 from . import locations, storage
 
-SUPPORTED = {".docx", ".pdf", ".md", ".txt", ".html", ".htm"}
+SUPPORTED = {".docx", ".pdf", ".md", ".txt", ".html", ".htm", ".pptx"}
 MAX_BYTES = 100 * 1024 * 1024
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 _DATED_STEM = re.compile(r"(\d{8}|\d{4}-\d{2}-\d{2}|\d{4}年\d{2}月\d{2}日)"
@@ -287,6 +290,207 @@ def _extract_html_parts(data):
     return parser.finalize()
 
 
+_PPTX_NS = {
+    "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+}
+_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+
+
+def _pptx_slide_order(archive):
+    """依据 presentation.xml 及其关系文件恢复真实幻灯片顺序，缺失时按 slide 编号兜底。"""
+    names = set(archive.namelist())
+    ordered = []
+    if "ppt/presentation.xml" in names and "ppt/_rels/presentation.xml.rels" in names:
+        try:
+            rels_root = ET.fromstring(archive.read("ppt/_rels/presentation.xml.rels"))
+            rel_map = {}
+            for rel in rels_root.findall(f"{{{_REL_NS}}}Relationship"):
+                rid = rel.attrib.get("Id", "")
+                target = rel.attrib.get("Target", "")
+                if rid and target:
+                    norm = target.lstrip("/")
+                    if not norm.startswith("ppt/"):
+                        norm = "ppt/" + norm.lstrip("./")
+                    rel_map[rid] = norm
+            pres_root = ET.fromstring(archive.read("ppt/presentation.xml"))
+            rid_attr = f"{{{_PPTX_NS['r']}}}id"
+            for sld in pres_root.findall(".//p:sldIdLst/p:sldId", _PPTX_NS):
+                target = rel_map.get(sld.attrib.get(rid_attr, ""))
+                if target in names and target not in ordered:
+                    ordered.append(target)
+        except (ET.ParseError, KeyError, ValueError):
+            ordered = []
+    if not ordered:
+        slides = [n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)]
+        slides.sort(key=lambda n: int(re.search(r"slide(\d+)\.xml$", n).group(1)))
+        ordered = slides
+    return ordered
+
+
+def _pptx_notes_target(archive, slide_name):
+    base = Path(slide_name).name
+    rels_name = f"ppt/slides/_rels/{base}.rels"
+    if rels_name not in archive.namelist():
+        return None
+    try:
+        root = ET.fromstring(archive.read(rels_name))
+    except (ET.ParseError, KeyError):
+        return None
+    for rel in root.findall(f"{{{_REL_NS}}}Relationship"):
+        if "notesSlide" in (rel.attrib.get("Type") or ""):
+            target = (rel.attrib.get("Target") or "").replace("\\", "/")
+            resolved = os.path.normpath(os.path.join("ppt/slides", target)).replace("\\", "/")
+            if resolved in archive.namelist():
+                return resolved
+    return None
+
+
+def _pptx_paragraph_text(p_elem):
+    chunks = []
+    for elem in p_elem.iter():
+        tag = elem.tag
+        if tag.endswith("}t") and elem.text:
+            chunks.append(elem.text)
+        elif tag.endswith("}br"):
+            chunks.append("\n")
+        elif tag.endswith("}tab"):
+            chunks.append(" ")
+    text = "".join(chunks)
+    lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+def _extract_pptx_parts(data):
+    """纯标准库解析 PPTX：按展示顺序提取每页标题、文本框段落、Markdown 表格及演讲者备注。"""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except (zipfile.BadZipFile, ValueError):
+        raise RequestError("unsupported_file") from None
+    parts, gaps = [], []
+    with zf as archive:
+        slides = _pptx_slide_order(archive)
+        if not slides:
+            raise RequestError("unsupported_file")
+        for slide_idx, slide_name in enumerate(slides, 1):
+            try:
+                root = ET.fromstring(archive.read(slide_name))
+            except (ET.ParseError, KeyError):
+                gaps.append(f"第 {slide_idx} 页 XML 解析失败")
+                continue
+            slide_parts = []
+            block_seq = 0
+            # 1. 遍历页面内普通形状（标题与文本）和图形框架（表格）
+            for node in root.findall(".//p:spTree/*", _PPTX_NS):
+                local = node.tag.rsplit("}", 1)[-1]
+                if local == "sp":
+                    ph = node.find(".//p:nvSpPr/p:nvPr/p:ph", _PPTX_NS)
+                    ph_type = (ph.attrib.get("type") or "").lower() if ph is not None else ""
+                    if ph_type in {"sldnum", "dt", "ftr", "hdr"}:
+                        continue
+                    paras = [
+                        txt for txt in (_pptx_paragraph_text(p) for p in node.findall(".//p:txBody/a:p", _PPTX_NS))
+                        if txt
+                    ]
+                    if not paras:
+                        continue
+                    joined = "\n".join(paras)
+                    block_seq += 1
+                    if ph_type in {"title", "ctrtitle"}:
+                        slide_parts.append(dict(
+                            kind="heading",
+                            text=f"## 第 {slide_idx} 页：{joined.splitlines()[0]}",
+                            locator={"slide": slide_idx, "block": block_seq},
+                        ))
+                        if len(paras) > 1:
+                            block_seq += 1
+                            slide_parts.append(dict(
+                                kind="paragraph",
+                                text="\n".join(paras[1:]),
+                                locator={"slide": slide_idx, "block": block_seq},
+                            ))
+                    else:
+                        slide_parts.append(dict(
+                            kind="paragraph",
+                            text=joined,
+                            locator={"slide": slide_idx, "block": block_seq},
+                        ))
+                elif local == "graphicFrame":
+                    for tbl in node.findall(".//a:tbl", _PPTX_NS):
+                        rows = []
+                        for tr in tbl.findall("./a:tr", _PPTX_NS):
+                            cells = []
+                            for tc in tr.findall("./a:tc", _PPTX_NS):
+                                cell_lines = [
+                                    txt for txt in (_pptx_paragraph_text(p) for p in tc.findall(".//a:p", _PPTX_NS))
+                                    if txt
+                                ]
+                                cells.append(" ".join(cell_lines))
+                            if any(cells):
+                                rows.append(cells)
+                        md = _format_markdown_table(rows)
+                        if md:
+                            block_seq += 1
+                            slide_parts.append(dict(
+                                kind="table",
+                                text=md,
+                                locator={"slide": slide_idx, "block": block_seq},
+                            ))
+                elif local == "grpSp":
+                    # 组合图形中的文字（常见于流程图与产业结构图解）
+                    grp_lines = []
+                    for p in node.findall(".//a:p", _PPTX_NS):
+                        txt = _pptx_paragraph_text(p)
+                        if txt and txt not in grp_lines:
+                            grp_lines.append(txt)
+                    if grp_lines:
+                        block_seq += 1
+                        slide_parts.append(dict(
+                            kind="paragraph",
+                            text="\n".join(grp_lines),
+                            locator={"slide": slide_idx, "block": block_seq},
+                        ))
+
+            # 2. 提取演讲者备注
+            notes_target = _pptx_notes_target(archive, slide_name)
+            if notes_target:
+                try:
+                    nroot = ET.fromstring(archive.read(notes_target))
+                    note_lines = []
+                    for sp in nroot.findall(".//p:spTree/p:sp", _PPTX_NS):
+                        ph = sp.find(".//p:nvSpPr/p:nvPr/p:ph", _PPTX_NS)
+                        ph_type = (ph.attrib.get("type") or "").lower() if ph is not None else ""
+                        if ph_type in {"sldnum", "sldimg", "dt", "ftr", "hdr"}:
+                            continue
+                        for p in sp.findall(".//p:txBody/a:p", _PPTX_NS):
+                            txt = _pptx_paragraph_text(p)
+                            if txt and not re.fullmatch(r"\d+", txt):
+                                note_lines.append(txt)
+                    if note_lines:
+                        block_seq += 1
+                        slide_parts.append(dict(
+                            kind="paragraph",
+                            text="【演讲备注】" + "\n".join(note_lines),
+                            locator={"slide": slide_idx, "block": block_seq, "notes": True},
+                        ))
+                except (ET.ParseError, KeyError):
+                    pass
+
+            if slide_parts:
+                if slide_parts[0]["kind"] != "heading":
+                    slide_parts.insert(0, dict(
+                        kind="heading",
+                        text=f"## 第 {slide_idx} 页",
+                        locator={"slide": slide_idx, "block": 0},
+                    ))
+                parts.extend(slide_parts)
+            else:
+                gaps.append(f"第 {slide_idx} 页无可读文字（可能为纯图页）")
+    gaps.append("已提取 PPTX 幻灯片文字、表格与演讲备注，纯图版面仍可回看原件")
+    return parts, gaps
+
+
 def units(path, data, sha, db):
     rep = frozen(db, sha)
     if not rep and path.suffix.lower() == ".docx":
@@ -347,6 +551,8 @@ def units(path, data, sha, db):
             gaps.append("仅提取 PDF 文字，图表与版面仍需核对")
     elif path.suffix.lower() in {".html", ".htm"}:
         parts = _extract_html_parts(data)
+    elif path.suffix.lower() == ".pptx":
+        parts, gaps = _extract_pptx_parts(data)
     else:
         text = data.decode("utf-8-sig")
         offset = 0

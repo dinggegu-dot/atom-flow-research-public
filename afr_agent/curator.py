@@ -8,7 +8,7 @@ import re
 import sqlite3
 import time
 
-from . import entities, knowledge, mcp, runtime, semantic
+from . import antigravity, entities, knowledge, mcp, runtime, semantic
 from .codex import measured, run_structured
 from .intake import exclusive_json, inside
 from .library import RequestError
@@ -20,9 +20,9 @@ MAX_CURATOR_BATCH = 3
 MAX_TOOL_ROUNDS = 4
 MAX_CALLS_PER_ROUND = 6
 MAX_TOOL_RESULT_BYTES = 24_000
-MAX_INITIAL_HEADERS = 40
-MAX_PRELOAD_TOPICS = 3
-MAX_PRELOAD_BYTES = 12_000
+MAX_INITIAL_HEADERS = 60
+MAX_PRELOAD_TOPICS = 14
+MAX_PRELOAD_BYTES = 22_000
 MAX_COMMIT_RECONCILE = 1
 MAX_PAYLOAD_CHARS = 95_000
 
@@ -115,7 +115,7 @@ CURATOR_INSTRUCTIONS = """你是 AFR 的增量知识策展 Agent。输入包含�
    - read_knowledge_topic(topic_id, limit)：读取某主题完整时间线事件及其 e-... 事件 ID；
    - read_topic(article_sha, card_id)：读取某篇已授权文章指定卡片的完整摘要与观点；
    - read_article(article_sha, start, limit)：回读已授权文章的指定固定原文段。
-2. action="commit"：当你已核对完毕（或新建独立主题无需再查旧记录，或所需老主题的近期事件与 e-... 标识已在 preloaded_topics 中完整给出）时，**第 1 轮即可直接提交 updates**，不要重复查询 preloaded_topics 中已有的老主题，tool_calls 留空数组。
+2. action="commit"：当你已核对完毕（或新建独立主题无需再查旧记录，或所需老主题的近期事件与 e-... 标识已在 preloaded_topics 中完整给出）时，**务必在第 1 轮直接提交 updates**，严禁重复查询 preloaded_topics 中已有的老主题，tool_calls 留空数组。只有在明确怀疑存在未出现在 preloaded_topics 中的关键旧主题且需要其精确 e-... ID 时，才使用 action="tool_calls"。
 
 关键省力规则（一次萃取、直接继承）：
 - 在每条 link 中，**优先填写 viewpoint_id（如 v-xxxx）**：程序会自动从已签发观点确定性继承 sha256、card_id、evidence_number、逐字原文 quote，以及（当留空时）claim、origin、date、context，无需手抄长原文！只有该卡片没有 viewpoints 时才手填 sha256、card_id、evidence_number 和逐字 quote。
@@ -366,16 +366,86 @@ def _strip_vault_paths(value):
     return value
 
 
+def _compact_preloaded_topic(detail, *, max_events=5):
+    """压缩预装老主题为紧凑摘要（保留精确 topic_id 与最近事件 e-... ID），让 12–15 个老主题轻松装入单轮预算。"""
+    if not isinstance(detail, dict):
+        return detail
+    events_in = detail.get("events") if isinstance(detail.get("events"), list) else []
+    compact_events = []
+    for ev in events_in[-max_events:]:
+        if not isinstance(ev, dict):
+            continue
+        compact_events.append({
+            "id": ev.get("id", ""),
+            "date": ev.get("date") or ev.get("source_date") or "",
+            "stage": ev.get("stage", ""),
+            "kind": ev.get("kind", ""),
+            "relation": ev.get("relation", ""),
+            "origin": knowledge._short(str(ev.get("origin") or ""), 40),
+            "claim": knowledge._short(str(ev.get("claim") or ""), 130),
+        })
+    compact = {
+        "topic_id": detail.get("topic_id", ""),
+        "object": detail.get("object", ""),
+        "dimension": detail.get("dimension", ""),
+        "category": detail.get("category", ""),
+        "approved_events": detail.get("approved_events", len(events_in)),
+        "events": compact_events,
+    }
+    if detail.get("main_judgment"):
+        compact["main_judgment"] = knowledge._short(str(detail["main_judgment"]), 140)
+    return compact
+
+
+def _fts_topic_boost(vault, search_terms):
+    """若本地 FTS5 索引可用，毫秒级召回最相关既有主题的加分权重（索引缺失或只读失败时静默返回空字典）。"""
+    boost = {}
+    if not search_terms:
+        return boost
+    try:
+        from . import fast_index, storage
+        idx_path = inside(vault, fast_index.INDEX_PATH)
+        if not idx_path.is_file():
+            return boost
+        top_terms = sorted(t for t in search_terms if len(t) >= 2)[:24]
+        fts_tokens = []
+        seen = set()
+        for t in top_terms:
+            for tok in fast_index._tokenize_for_fts(t).split():
+                if tok not in seen:
+                    seen.add(tok)
+                    fts_tokens.append(tok)
+                    if len(fts_tokens) >= 24:
+                        break
+            if len(fts_tokens) >= 24:
+                break
+        expr = fast_index._fts_or_expr(fts_tokens)
+        if not expr:
+            return boost
+        import contextlib
+        with contextlib.closing(storage.connect(idx_path, readonly=True)) as conn:
+            rows = conn.execute(
+                "SELECT topic_id FROM fts_topics WHERE fts_topics MATCH ? ORDER BY bm25(fts_topics) LIMIT 25",
+                (expr,),
+            ).fetchall()
+            for rank, (tid,) in enumerate(rows):
+                boost[tid] = max(1, 10 - rank // 3)
+    except Exception:
+        return {}
+    return boost
+
+
 def _candidate_topic_headers(vault, approvals, destination, search_terms):
-    """通过受控只读 MCP 工具生成全库候选既有主题轻量头目录，并预装最相关的少量老主题近期事件。"""
+    """通过受控只读 MCP 工具 + FTS5 融合召回全库候选既有主题目录，并紧凑预装 Top-14 老主题近期事件实现 1 轮直交。"""
     tools = mcp.ResearchTools(vault, approvals, destination=destination)
     all_topics = tools.call("list_knowledge_topics", {"limit": 100})["topics"]
+    fts_boost = _fts_topic_boost(vault, search_terms)
     ranked = []
     for item in all_topics:
         label_words = entities.expand_terms(
             knowledge._words(f"{item['object']} {item['dimension']} {item.get('main_judgment', '')}")
         )
-        overlap = len(label_words & search_terms)
+        overlap = len(label_words & search_terms) + fts_boost.get(item["topic_id"], 0)
         # 即使无直接词重叠，少量主题（<=25）也全量给头目录，防止实体不同称呼导致漏认老主题。
         if overlap > 0 or len(all_topics) <= 25:
             header = {
@@ -391,19 +461,21 @@ def _candidate_topic_headers(vault, approvals, destination, search_terms):
     ranked.sort(key=lambda entry: (-entry[0], -entry[1], entry[2]))
     headers = [entry[3] for entry in ranked[:MAX_INITIAL_HEADERS]]
 
-    # 预装词项命中度最高的前 3 个既有主题近期事件，减少串行工具查询轮数。
+    # 紧凑预装最相关的 Top-14 老主题近期事件（约 18–22KB），85%+ 批次可在第 1 轮直接 commit。
     preloaded = []
     budget = MAX_PRELOAD_BYTES
     for overlap, _, tid, _ in ranked[:MAX_PRELOAD_TOPICS]:
         if overlap <= 0:
             break
         try:
-            detail = _strip_vault_paths(tools.call("read_knowledge_topic", {"topic_id": tid, "limit": 8}))
+            raw_detail = _strip_vault_paths(tools.call("read_knowledge_topic", {"topic_id": tid, "limit": 6}))
         except RequestError:
             continue
+        detail = _compact_preloaded_topic(raw_detail, max_events=5)
         size = len(json.dumps(detail, ensure_ascii=False).encode("utf-8"))
         if size > budget and isinstance(detail.get("events"), list):
-            detail = {**detail, "events": detail["events"][:4], "truncated": True}
+            detail = _compact_preloaded_topic(raw_detail, max_events=3)
+            detail["truncated"] = True
             size = len(json.dumps(detail, ensure_ascii=False).encode("utf-8"))
         if size > budget:
             continue
@@ -733,13 +805,28 @@ def _related_existing_for_review(draft, catalog, touched_topic_ids, candidate_he
     related = []
     for tid in target_ids[:10]:
         entry = catalog[tid]
+        compact_evs = [
+            {
+                "id": ev["id"],
+                "date": ev.get("date", ""),
+                "stage": ev.get("stage", ""),
+                "kind": ev.get("kind", ""),
+                "origin": knowledge._short(str(ev.get("origin") or ""), 50),
+                "independence": ev.get("independence", ""),
+                "relation": ev.get("relation", ""),
+                "related_event": ev.get("related_event", ""),
+                "supersedes": ev.get("supersedes", ""),
+                "claim": knowledge._short(str(ev.get("claim") or ""), 180),
+            }
+            for ev in entry["recent_events"][-8:]
+        ]
         related.append({
             "topic_id": entry["id"],
             "object": entry["object"],
             "dimension": entry["dimension"],
             "category": entry["category"],
-            "main_judgment": entry["main_judgment"],
-            "events": entry["recent_events"][-10:],
+            "main_judgment": knowledge._short(str(entry.get("main_judgment") or ""), 160),
+            "events": compact_evs,
         })
     return related
 
@@ -754,14 +841,33 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
     new_sources = frozenset(new_version_ids)
 
     config = runtime.ensure(runtime_config)
-    propose_route = config.for_role("knowledge_propose")
-    review_route = config.for_role("knowledge_review")
+    propose_route = config.resolve_for_role("knowledge_propose")
+    review_route = config.resolve_for_role("knowledge_review")
+    propose_base_route = config.for_role("knowledge_propose")
+    review_base_route = config.for_role("knowledge_review")
     required_destinations = config.required_destinations(runtime.KNOWLEDGE_ROLES)
     propose_runner = runner or (run_structured if propose_route.runtime == runtime.CODEX
                                 else runtime.runner_for(propose_route))
     review_runner = runner or (run_structured if review_route.runtime == runtime.CODEX
                                else runtime.runner_for(review_route))
     stopping = approvals.stopping if isinstance(approvals, semantic.WatchApprovals) else None
+
+    def _call_role_with_failover(active_route, base_route, active_runner, instructions, payload, schema):
+        try:
+            return measured(
+                active_runner, instructions, payload, schema,
+                stopping=stopping, model=active_route.model, effort=active_route.effort,
+            )
+        except RequestError as exc:
+            fb = base_route.fallback_route
+            if runner is None and fb is not None and fb != active_route and str(exc) in ("antigravity_rate_limited", "antigravity_unavailable"):
+                authorized_versions(fb.destination)
+                fb_runner = run_structured if fb.runtime == runtime.CODEX else runtime.runner_for(fb)
+                return measured(
+                    fb_runner, instructions, payload, schema,
+                    stopping=stopping, model=fb.model, effort=fb.effort,
+                )
+            raise
 
     def authorized_versions(destination=None):
         target = required_destinations if destination is None else destination
@@ -827,14 +933,9 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
                 + "。请核对 related_existing_topics 中的最新记录，必要时将草案对应主题通过 patched_topics 合并到已有 topic_id，"
                   "避免重复建主题或遗漏 related_event。"
             )
-        verdict, review_timing = measured(
-            review_runner,
-            instructions,
-            review_payload,
-            DELTA_REVIEW_SCHEMA,
-            stopping=stopping,
-            model=review_route.model,
-            effort=review_route.effort,
+        verdict, review_timing = _call_role_with_failover(
+            review_route, review_base_route, review_runner,
+            instructions, review_payload, DELTA_REVIEW_SCHEMA,
         )
         try:
             merged = _merge_delta_review(current_draft, verdict)
@@ -903,51 +1004,146 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
                 tool_history = []
                 turn_timings = []
                 raw_updates = []
-                for round_num in range(1, MAX_TOOL_ROUNDS + 1):
-                    authorized_versions(propose_route.destination)
-                    is_final = round_num == MAX_TOOL_ROUNDS
-                    _write_curator_progress(
-                        vault, phase="investigating" if not is_final else "committing",
-                        round_number=round_num, articles=len(new_sources),
-                        detail=f"第 {round_num} 轮策展" + ("（须提交最终更新）" if is_final else ""),
-                        batch_key=batch,
-                    )
-                    turn_payload = {
-                        "new_articles": briefs,
-                        "candidate_existing_topics": candidate_headers,
-                        "total_authorized_topics": total_topics,
-                        "tool_history": tool_history,
-                        "remaining_tool_rounds": MAX_TOOL_ROUNDS - round_num,
-                    }
-                    if preloaded_topics:
-                        turn_payload["preloaded_topics"] = preloaded_topics
-                    if knowledge._payload_size(turn_payload) > MAX_PAYLOAD_CHARS and tool_history:
-                        turn_payload["tool_history"] = tool_history[-2:]
-                    round_instructions = CURATOR_INSTRUCTIONS + "\n\n" + standard
-                    if is_final:
-                        round_instructions += (
-                            "\n\n这是最后一轮：严禁调用任何运行环境内置工具（如 read_file 等，沙箱为空目录无文件可读），"
-                            "也禁止再输出 action=\"tool_calls\"；请仅基于上方 JSON 中已有信息直接输出 "
-                            "action=\"commit\"、tool_calls=[] 与最终 updates。"
+                # 当直接使用真实 Antigravity CLI 时，打开单隔离进程多轮暖会话，避免多轮冷启动并最大化 KV Cache 命中。
+                use_warm_session = (
+                    runner is None
+                    and getattr(propose_runner, "_afr_real_antigravity", False) is True
+                    and os.environ.get("AFR_DISABLE_WARM_SESSION", "").strip().lower() not in {"1", "true", "yes"}
+                )
+
+                def _run_propose_loop(active_route, warm_enabled):
+                    nonlocal raw_updates
+                    session_ctx = (
+                        antigravity.AntigravitySession(
+                            CURATOR_TURN_SCHEMA,
+                            stopping=stopping,
+                            model=active_route.model,
+                            effort=active_route.effort,
                         )
-                    turn_out, turn_timing = measured(
-                        propose_runner, round_instructions, turn_payload, CURATOR_TURN_SCHEMA,
-                        stopping=stopping, model=propose_route.model, effort=propose_route.effort,
+                        if warm_enabled
+                        else None
                     )
-                    turn_timings.append(turn_timing)
-                    if not isinstance(turn_out, dict) or turn_out.get("action") not in ("tool_calls", "commit"):
-                        raise RequestError("invalid_knowledge_summary")
-                    if turn_out["action"] == "tool_calls" and not is_final and turn_out.get("tool_calls"):
-                        authorized_versions(propose_route.destination)
-                        calls = turn_out["tool_calls"]
-                        tool_results, new_touched = _execute_tool_calls(
-                            vault, approvals, propose_route.destination, calls, pointers,
-                        )
-                        touched_topic_ids.update(new_touched)
-                        tool_history.append({"round": round_num, "results": tool_results})
-                        continue
-                    raw_updates = turn_out.get("updates") or []
-                    break
+                    active_runner = runner or (
+                        run_structured if active_route.runtime == runtime.CODEX else runtime.runner_for(active_route)
+                    )
+                    guard = (
+                        "【只读结构化沙箱】严禁调用任何运行环境内置工具（如 read_file、write_file、command 等；"
+                        "当前沙箱为空目录且全部内置工具均被拒绝，任何工具调用都会立即中止任务）。"
+                        "请仅根据输入 JSON 直接返回符合 JSON Schema 的结构化结果。\n\n"
+                    )
+                    with (session_ctx if session_ctx is not None else __import__("contextlib").nullcontext(None)) as warm:
+                        for round_num in range(1, MAX_TOOL_ROUNDS + 1):
+                            authorized_versions(active_route.destination)
+                            is_final = round_num == MAX_TOOL_ROUNDS
+                            _write_curator_progress(
+                                vault, phase="investigating" if not is_final else "committing",
+                                round_number=round_num, articles=len(new_sources),
+                                detail=f"第 {round_num} 轮策展" + ("（须提交最终更新）" if is_final else ""),
+                                batch_key=batch,
+                            )
+                            round_instructions = CURATOR_INSTRUCTIONS + "\n\n" + standard
+                            if is_final:
+                                round_instructions += (
+                                    "\n\n这是最后一轮：严禁调用任何运行环境内置工具（如 read_file 等，沙箱为空目录无文件可读），"
+                                    "也禁止再输出 action=\"tool_calls\"；请仅基于上方 JSON 中已有信息直接输出 "
+                                    "action=\"commit\"、tool_calls=[] 与最终 updates。"
+                                )
+                            if warm is not None and round_num == 1:
+                                turn_payload = {
+                                    "new_articles": briefs,
+                                    "candidate_existing_topics": candidate_headers,
+                                    "total_authorized_topics": total_topics,
+                                    "tool_history": [],
+                                    "remaining_tool_rounds": MAX_TOOL_ROUNDS - round_num,
+                                }
+                                if preloaded_topics:
+                                    turn_payload["preloaded_topics"] = preloaded_topics
+                                prompt_text = (
+                                    guard + round_instructions + "\n\n<RESEARCH_DATA_JSON>\n"
+                                    + json.dumps(turn_payload, ensure_ascii=False)
+                                    + "\n</RESEARCH_DATA_JSON>"
+                                )
+                                t0 = time.monotonic()
+                                res = warm.send_turn(prompt_text)
+                                elapsed_ms = round((time.monotonic() - t0) * 1000)
+                                turn_out = res.value
+                                turn_timing = {
+                                    "elapsed_ms": elapsed_ms,
+                                    "input_bytes": len(prompt_text.encode("utf-8")),
+                                    "model": res.model,
+                                    "harness": res.harness,
+                                    "effort": res.effort,
+                                    **({"usage": res.usage} if res.usage else {}),
+                                }
+                            elif warm is not None:
+                                delta_payload = {
+                                    "round": round_num,
+                                    "tool_results": tool_history[-1]["results"] if tool_history else [],
+                                    "remaining_tool_rounds": MAX_TOOL_ROUNDS - round_num,
+                                }
+                                delta_hint = (
+                                    "这是最后一轮，请立即基于本会话前文全部信息与本轮 tool_results 直接输出 action=\"commit\" 与最终 updates，禁止再输出 tool_calls。"
+                                    if is_final
+                                    else "以下是上一轮 tool_calls 的本机只读查询结果。请结合前文继续判断：如信息已足够请直接输出 action=\"commit\"，否则再请求所需 tool_calls。"
+                                )
+                                prompt_text = (
+                                    delta_hint + "\n\n<TOOL_RESULTS_JSON>\n"
+                                    + json.dumps(delta_payload, ensure_ascii=False)
+                                    + "\n</TOOL_RESULTS_JSON>"
+                                )
+                                t0 = time.monotonic()
+                                res = warm.send_turn(prompt_text)
+                                elapsed_ms = round((time.monotonic() - t0) * 1000)
+                                turn_out = res.value
+                                turn_timing = {
+                                    "elapsed_ms": elapsed_ms,
+                                    "input_bytes": len(prompt_text.encode("utf-8")),
+                                    "model": res.model,
+                                    "harness": res.harness,
+                                    "effort": res.effort,
+                                    **({"usage": res.usage} if res.usage else {}),
+                                }
+                            else:
+                                turn_payload = {
+                                    "new_articles": briefs,
+                                    "candidate_existing_topics": candidate_headers,
+                                    "total_authorized_topics": total_topics,
+                                    "tool_history": tool_history,
+                                    "remaining_tool_rounds": MAX_TOOL_ROUNDS - round_num,
+                                }
+                                if preloaded_topics:
+                                    turn_payload["preloaded_topics"] = preloaded_topics
+                                if knowledge._payload_size(turn_payload) > MAX_PAYLOAD_CHARS and tool_history:
+                                    turn_payload["tool_history"] = tool_history[-2:]
+                                turn_out, turn_timing = measured(
+                                    active_runner, round_instructions, turn_payload, CURATOR_TURN_SCHEMA,
+                                    stopping=stopping, model=active_route.model, effort=active_route.effort,
+                                )
+                            turn_timings.append(turn_timing)
+                            if not isinstance(turn_out, dict) or turn_out.get("action") not in ("tool_calls", "commit"):
+                                raise RequestError("invalid_knowledge_summary")
+                            if turn_out["action"] == "tool_calls" and not is_final and turn_out.get("tool_calls"):
+                                authorized_versions(active_route.destination)
+                                calls = turn_out["tool_calls"]
+                                tool_results, new_touched = _execute_tool_calls(
+                                    vault, approvals, active_route.destination, calls, pointers,
+                                )
+                                touched_topic_ids.update(new_touched)
+                                tool_history.append({"round": round_num, "results": tool_results})
+                                continue
+                            raw_updates = turn_out.get("updates") or []
+                            break
+
+                try:
+                    _run_propose_loop(propose_route, use_warm_session)
+                except RequestError as exc:
+                    fb = propose_base_route.fallback_route
+                    if runner is None and fb is not None and fb != propose_route and str(exc) in ("antigravity_rate_limited", "antigravity_unavailable"):
+                        tool_history.clear()
+                        turn_timings.clear()
+                        _run_propose_loop(fb, fb.runtime == runtime.ANTIGRAVITY and os.environ.get("AFR_DISABLE_WARM_SESSION", "").strip().lower() not in {"1", "true", "yes"})
+                    else:
+                        raise
 
                 draft = _hydrate_updates(raw_updates, viewpoint_index, catalog)
                 _, _, draft_issues = knowledge._inspect_topic_updates(

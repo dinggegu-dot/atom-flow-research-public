@@ -108,6 +108,8 @@ _CRASH_KEYWORDS = (
 
 _model_cache = {}
 _model_lock = threading.Lock()
+_usage_cache = {"expires": 0.0, "snapshot": None}
+_usage_lock = threading.Lock()
 _concurrency_cond = threading.Condition()
 _active_calls = 0
 _last_launch_at = 0.0
@@ -331,6 +333,370 @@ def available_models(*, refresh=False):
                 models = {}
         _model_cache[program] = (time.monotonic() + (60.0 if models else 8.0), models)
         return models
+
+
+def _parse_usage_output(output):
+    """解析 `agy usage` 实时输出，提取 Gemini 与 Claude/GPT 两个额度池的 5 小时及周余量百分比。"""
+    pools = {}
+    cleaned = re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", output or "")
+    for raw_line in cleaned.replace("\r", "\n").splitlines():
+        line = " ".join(raw_line.split()).strip()
+        if not line:
+            continue
+        low = line.lower()
+        pool = None
+        if low.startswith("gemini"):
+            pool = "gemini"
+        elif low.startswith("claude") or "gpt" in low:
+            pool = "claude_gpt"
+        if pool is None:
+            continue
+        m_pct = re.search(r"(\d{1,3})%", line)
+        if not m_pct:
+            continue
+        pct = max(0, min(100, int(m_pct.group(1))))
+        entry = pools.setdefault(pool, {})
+        if "five hour" in low or "5 hour" in low or "5h" in low:
+            entry["five_hour_pct"] = pct
+        elif "weekly" in low:
+            entry["weekly_pct"] = pct
+    return pools
+
+
+def usage_snapshot(*, refresh=False, ttl=90.0):
+    """缓存探测本机 `agy usage` 额度快照（隔离临时 HOME + 无界面 Keychain 认证），失败返回空字典。"""
+    if os.environ.get("AFR_DISABLE_USAGE_PROBE", "").strip().lower() in {"1", "true", "yes"}:
+        return {}
+    program = executable()
+    if program is None:
+        return {}
+    now = time.monotonic()
+    with _usage_lock:
+        if not refresh and _usage_cache["snapshot"] is not None and now < _usage_cache["expires"]:
+            return dict(_usage_cache["snapshot"])
+    pools = {}
+    with tempfile.TemporaryDirectory(prefix="afr-antigravity-usage-") as temporary:
+        staging = Path(temporary).resolve()
+        iso_home = _prepare_isolated_home(staging)
+        command = [str(program), "--log-file", str(staging / "cli.log"), "usage"]
+        if sys.platform == "darwin":
+            policy = staging / "usage.sb"
+            policy.write_text(_seatbelt(program, staging), encoding="utf-8")
+            command = [str(_SANDBOX), "-f", str(policy), *command]
+        try:
+            proc = subprocess.run(
+                command, env=_environment(staging, iso_home), cwd=staging, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=12, check=True,
+            )
+            pools = _parse_usage_output(proc.stdout)
+        except (OSError, subprocess.SubprocessError):
+            pools = {}
+    with _usage_lock:
+        _usage_cache["snapshot"] = pools
+        _usage_cache["expires"] = time.monotonic() + (ttl if pools else 30.0)
+    return dict(pools)
+
+
+def model_quota_pool(model):
+    m = (model or configured_model()).strip().lower()
+    if m.startswith("gemini"):
+        return "gemini"
+    if m.startswith("claude") or m.startswith("gpt"):
+        return "claude_gpt"
+    return "other"
+
+
+def should_failover_model(model, *, min_five_hour_pct=10, min_weekly_pct=3, snapshot=None):
+    """当目标模型所属额度池的 5 小时或周余量低于阈值时建议自动切换至备用池。"""
+    pool = model_quota_pool(model)
+    if pool not in ("gemini", "claude_gpt"):
+        return False
+    snap = snapshot if snapshot is not None else usage_snapshot()
+    info = snap.get(pool)
+    if not isinstance(info, dict):
+        return False
+    five_h = info.get("five_hour_pct")
+    weekly = info.get("weekly_pct")
+    if isinstance(five_h, int) and five_h <= min_five_hour_pct:
+        return True
+    if isinstance(weekly, int) and weekly <= min_weekly_pct:
+        return True
+    return False
+
+
+def _extract_reply_dict(result_obj):
+    reply = result_obj.get("structured_output")
+    if not isinstance(reply, dict):
+        resp_text = result_obj.get("response")
+        if isinstance(resp_text, str):
+            candidate = resp_text.strip()
+            if candidate.startswith("```"):
+                candidate = re.sub(r"^```(?:json)?\s*|\s*```$", "", candidate, flags=re.I | re.S).strip()
+            if candidate.startswith("{"):
+                try:
+                    parsed = json.loads(candidate)
+                except ValueError:
+                    parsed = None
+                if isinstance(parsed, dict):
+                    reply = parsed
+    if not isinstance(reply, dict):
+        resp_len = len(result_obj["response"]) if isinstance(result_obj.get("response"), str) else 0
+        raise RequestError(
+            "invalid_antigravity_output",
+            detail=f"stage=result;reason=non_dict_structured_output;so={type(reply).__name__};resp_len={resp_len}",
+        )
+    return reply
+
+
+class AntigravitySession:
+    """单隔离进程多轮暖会话（复用同一临时 HOME、Seatbelt 沙箱与服务端 KV Cache，退出自动销毁）。"""
+
+    def __init__(self, schema, *, timeout=600, stopping=None, model=None, effort=None):
+        self.schema = schema
+        self.timeout = timeout
+        self.stopping = stopping
+        self.model = model
+        self.effort = effort
+        self._slot = None
+        self._tempdir = None
+        self._staging = None
+        self._log_path = None
+        self._proc = None
+        self._sel = None
+        self._stdout_buf = bytearray()
+        self._stderr_buf = bytearray()
+        self._events = deque()
+        self._stdout_open = True
+        self._session_id = None
+        self._expected_models = set()
+        self.resolved_model = None
+        self.resolved_effort = None
+        self.turns = 0
+
+    def __enter__(self):
+        if self.stopping is not None and self.stopping.is_set():
+            raise RequestError("local_only")
+        program = executable()
+        if program is None:
+            raise RequestError("antigravity_unavailable")
+        self.resolved_model, self.resolved_effort, model_flags, self._expected_models = _resolve_model_flags(
+            self.model, self.effort,
+        )
+        self._slot = _concurrency_slot(timeout=self.timeout, stopping=self.stopping)
+        self._slot.__enter__()
+        try:
+            self._tempdir = tempfile.TemporaryDirectory(prefix="afr-antigravity-sess-")
+            self._staging = Path(self._tempdir.name).resolve()
+            iso_home = _prepare_isolated_home(self._staging)
+            self._log_path = self._staging / "cli.log"
+            settings_path = self._staging / "settings.json"
+            settings_path.write_text(json.dumps(_SETTINGS), encoding="utf-8")
+            schema_path = self._staging / "schema.json"
+            schema_path.write_text(json.dumps(self.schema), encoding="utf-8")
+            command = [
+                str(program),
+                "--settings", str(settings_path),
+                "--sandbox",
+                "--disable-slash-commands",
+                *model_flags,
+                "--print=",
+                "--input-format", "stream-json",
+                "--output-format", "stream-json",
+                "--json-schema", str(schema_path),
+                "--print-timeout", f"{max(1, int(self.timeout))}s",
+                "--log-file", str(self._log_path),
+            ]
+            if sys.platform == "darwin":
+                policy_path = self._staging / "role.sb"
+                policy_path.write_text(_seatbelt(program, self._staging), encoding="utf-8")
+                command = [str(_SANDBOX), "-f", str(policy_path), *command]
+            try:
+                self._proc = subprocess.Popen(
+                    command,
+                    cwd=self._staging,
+                    env=_environment(self._staging, iso_home),
+                    stdin=subprocess.PIPE,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    start_new_session=True,
+                )
+            except OSError:
+                raise RequestError("antigravity_unavailable", detail="stage=spawn;reason=oserror") from None
+
+            os.set_blocking(self._proc.stdout.fileno(), False)
+            os.set_blocking(self._proc.stderr.fileno(), False)
+            os.set_blocking(self._proc.stdin.fileno(), False)
+            self._sel = selectors.DefaultSelector()
+            self._sel.register(self._proc.stdout, selectors.EVENT_READ, "stdout")
+            self._sel.register(self._proc.stderr, selectors.EVENT_READ, "stderr")
+
+            init = self._next_event(time.monotonic() + min(self.timeout, 120))
+            if init is None:
+                _fail_with_context(self._proc, stage="init", stderr_buf=self._stderr_buf, log_path=self._log_path, reason="eof_before_init")
+            if init["event"] == "result":
+                res_obj = init.get("result") or {}
+                _fail_with_context(self._proc, stage="init", error_text=str(res_obj.get("error", "")), stderr_buf=self._stderr_buf, log_path=self._log_path, reason="early_result")
+            cfg = init.get("init") if isinstance(init.get("init"), dict) else {}
+            session = init.get("conversation_id")
+            if (
+                init["event"] != "init"
+                or not isinstance(session, str) or not session.strip()
+                or cfg.get("cwd") != str(self._staging)
+                or cfg.get("model") not in self._expected_models
+                or cfg.get("permission_mode") != "strict"
+                or cfg.get("json_schema") != self.schema
+            ):
+                _fail_with_context(self._proc, stage="init", stderr_buf=self._stderr_buf, log_path=self._log_path, force_code="antigravity_failed", reason="bad_init")
+            self._session_id = session
+            return self
+        except BaseException:
+            self._cleanup()
+            raise
+
+    def _pump(self, deadline, write_state=None):
+        if self.stopping is not None and self.stopping.is_set():
+            raise RequestError("local_only")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise RequestError("antigravity_timeout", detail=f"stage=stream;timeout={int(self.timeout)}s")
+        if not self._sel or not self._sel.get_map():
+            return
+        for key, _ in self._sel.select(timeout=min(0.2, remaining)):
+            role = key.data
+            if role == "stdout":
+                try:
+                    chunk = os.read(self._proc.stdout.fileno(), 65_536)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    self._sel.unregister(self._proc.stdout)
+                    self._stdout_open = False
+                    if self._stdout_buf:
+                        self._events.append(bytes(self._stdout_buf))
+                        self._stdout_buf.clear()
+                    continue
+                self._stdout_buf.extend(chunk)
+                while True:
+                    nl = self._stdout_buf.find(b"\n")
+                    if nl < 0:
+                        break
+                    self._events.append(bytes(self._stdout_buf[:nl]))
+                    del self._stdout_buf[:nl + 1]
+            elif role == "stderr":
+                try:
+                    chunk = os.read(self._proc.stderr.fileno(), 16_384)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    self._sel.unregister(self._proc.stderr)
+                    continue
+                if len(self._stderr_buf) < _STDERR_LIMIT:
+                    self._stderr_buf.extend(chunk[:_STDERR_LIMIT - len(self._stderr_buf)])
+            elif role == "stdin" and write_state is not None:
+                view, offset = write_state
+                try:
+                    written = os.write(self._proc.stdin.fileno(), view[offset:])
+                except BlockingIOError:
+                    continue
+                except BrokenPipeError:
+                    self._sel.unregister(self._proc.stdin)
+                    write_state[1] = len(view)
+                    continue
+                write_state[1] += written
+                if write_state[1] >= len(view):
+                    self._sel.unregister(self._proc.stdin)
+
+    def _next_event(self, deadline):
+        while True:
+            while self._events:
+                line = self._events.popleft().strip()
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line.decode("utf-8", errors="replace"))
+                except ValueError:
+                    continue
+                if isinstance(parsed, dict) and parsed.get("event") in ("init", "step_update", "result"):
+                    return parsed
+            if not self._stdout_open:
+                return None
+            self._pump(deadline)
+
+    def send_turn(self, prompt_text, *, timeout=None):
+        """在已打开的暖会话上发送一轮用户消息并接收结构化结果（保留上下文与 KV Cache）。"""
+        turn_timeout = self.timeout if timeout is None else timeout
+        deadline = time.monotonic() + turn_timeout
+        packet = (json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n").encode("utf-8")
+        write_state = [memoryview(packet), 0]
+        self._sel.register(self._proc.stdin, selectors.EVENT_WRITE, "stdin")
+        while write_state[1] < len(packet):
+            self._pump(deadline, write_state)
+        while True:
+            event = self._next_event(deadline)
+            if event is None:
+                _fail_with_context(self._proc, stage="stream", stderr_buf=self._stderr_buf, log_path=self._log_path, reason="eof_before_result")
+            if event["event"] == "step_update":
+                step = event.get("step_update") if isinstance(event.get("step_update"), dict) else {}
+                step_type = step.get("step_type")
+                tool_info = step.get("tool_info")
+                subagent_info = step.get("subagent_info")
+                if (
+                    step.get("conversation_id") != self._session_id
+                    or step_type not in ("user_input", "agent_response", "checkpoint", "finish", "error_message")
+                    or tool_info
+                    or subagent_info
+                ):
+                    _fail_with_context(self._proc, stage="step_update", stderr_buf=self._stderr_buf, log_path=self._log_path, force_code="antigravity_failed", reason=f"step_rejected:type={step_type}")
+                continue
+            if event["event"] != "result":
+                _fail_with_context(self._proc, stage="stream", stderr_buf=self._stderr_buf, log_path=self._log_path, force_code="antigravity_failed", reason=f"unexpected_event:{event.get('event')}")
+            result_obj = event.get("result") if isinstance(event.get("result"), dict) else {}
+            if result_obj.get("conversation_id") != self._session_id:
+                _fail_with_context(self._proc, stage="result", stderr_buf=self._stderr_buf, log_path=self._log_path, force_code="antigravity_failed", reason="session_mismatch")
+            if result_obj.get("status") != "SUCCESS":
+                _fail_with_context(self._proc, stage="result", error_text=str(result_obj.get("error", "")), stderr_buf=self._stderr_buf, log_path=self._log_path, reason=f"status={result_obj.get('status')}")
+            reply = _extract_reply_dict(result_obj)
+            self.turns += 1
+            return StructuredResult(
+                reply,
+                _extract_usage(result_obj.get("usage")),
+                model=self.resolved_model,
+                harness="antigravity_cli",
+                effort=self.resolved_effort,
+            )
+
+    def _cleanup(self):
+        if self._sel is not None:
+            try:
+                self._sel.close()
+            except OSError:
+                pass
+            self._sel = None
+        if self._proc is not None:
+            for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
+            if self._proc.poll() is None:
+                try:
+                    self._proc.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    _terminate_process_group(self._proc)
+            self._proc = None
+        if self._tempdir is not None:
+            try:
+                self._tempdir.cleanup()
+            except OSError:
+                pass
+            self._tempdir = None
+        if self._slot is not None:
+            self._slot.__exit__(None, None, None)
+            self._slot = None
+
+    def __exit__(self, *exc):
+        self._cleanup()
 
 
 def configured_model():
@@ -807,3 +1173,4 @@ def run_structured(instructions, payload, schema, *, timeout=600, stopping=None,
 
 
 run_structured._afr_runtime_adapter = True
+run_structured._afr_real_antigravity = True

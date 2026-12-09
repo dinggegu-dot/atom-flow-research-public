@@ -20,12 +20,14 @@ from typing import Any, Dict, List, Optional, Tuple
 
 ROTATION_TITLE_CUES = (
     "mistery", "mi姐", "板块轮动", "高低切", "大盘", "反弹", "仓位", "筹码",
-    "策略周报", "市场节奏", "主升", "震仓", "逃顶", "抄底", "右侧", "趋势三浪",
+    "策略周报", "策略月报", "市场节奏", "主升", "震仓", "逃顶", "抄底", "右侧",
+    "趋势三浪", "盘后复盘", "收评", "策略观点", "风格切换", "配置策略", "投资策略",
 )
 ROTATION_BODY_CUES = (
     "高低切", "板块轮动", "主升浪", "大三浪", "五日线", "5日线", "20日线", "布林带",
     "筹码", "震仓", "吸筹", "建仓", "仓位", "止损", "逃顶", "回踩", "大盘", "右侧",
-    "左侧", "超跌反弹", "主线", "切低", "高位兑现", "获利盘",
+    "左侧", "超跌反弹", "主线", "切低", "高位兑现", "获利盘", "风格切换", "沪深300",
+    "上证指数", "创业板指", "成交额", "宽基", "轮动节奏",
 )
 THEORY_CANON_CUES = (
     "趋势交易论", "交易体系", "理论原典", "交易哲学", "第一部分", "第二部分", "完整方法论",
@@ -35,7 +37,22 @@ INDUSTRIAL_CUES = (
     "公司纪要", "电话会", "产业链调研", "业绩预告", "营收同比",
 )
 
-# 板块关键词表（与工作台 rotation_engine 对齐）
+# 过滤口语填充短句、否定式“无风险”及历史轶事类噪声
+_INVALIDATION_NEGATION_RE = re.compile(
+    r"(?:没有|没啥|没什么|不存在|不算|谈不上|无明显|基本无|并不存在|无太大|不太有)\s*(?:什么)?(?:大)?风险"
+    r"|风险(?:很小|不大|极低|可控|有限|基本出清)"
+)
+_SPOKEN_FILLER_RE = re.compile(
+    r"^(?:嗯+|啊+|哦+|呃+|就是说?|你看|你知道吗|知道吗|对吧|是不是|听懂了吗|明白吗|其实|那么|然后|所以说?)[\s，,。！？!?]*$"
+)
+_ACTIONABLE_COND_RE = re.compile(
+    r"(?:\d+(?:\.\d+)?\s*(?:点|%|％|日线|均线|亿|元)|5日|五日|10日|20日|60日|均线|支撑|压力|阻力|止损|减仓|清仓|离场|破位|跌破|站稳|站上|突破|金叉|死叉|缩量|放量|回踩|企稳|不追高|别追|半仓|轻仓|底仓|防守)"
+)
+_HISTORICAL_ANECDOTE_RE = re.compile(
+    r"(?:19\d{2}|200\d|201\d)\s*年|(?:当年|十年前|十几年前|以前|那时候|过去十几年|打个比方|举个例子|比如说|我朋友|买房的时候)"
+)
+
+# 板块关键词表（与工作台 rotation_engine 对齐，并动态融合 shared-taxonomy.json）
 SECTOR_KEYWORDS: List[Tuple[str, Tuple[str, ...]]] = [
     ("算力/光模块/AI硬件", ("算力", "光模块", "CPO", "AI硬件", "服务器", "PCB", "铜连接", "液冷", "数据中心", "硬科技")),
     ("电网/电力设备", ("电网", "电力设备", "特高压", "变压器", "算电协同", "电气设备")),
@@ -54,6 +71,8 @@ SECTOR_KEYWORDS: List[Tuple[str, Tuple[str, ...]]] = [
     ("AI应用/计算机/传媒", ("AI应用", "软件", "计算机", "传媒", "游戏", "影视", "大模型", "信创")),
     ("基建/建材/地下管网", ("管网", "地下管网", "水网", "水利", "基建", "建材", "地产", "房地产", "化债")),
     ("交运/物流/航运", ("物流", "交运", "航运", "港口", "快递")),
+    ("农林牧渔/养殖", ("农林牧渔", "生猪", "养猪", "猪周期", "种业", "转基因", "饲料", "动保")),
+    ("品牌出海/制造业出海", ("品牌出海", "企业出海", "工程机械", "白电", "黑电", "跨境")),
 ]
 
 ROLE_CUES: Dict[str, Tuple[str, ...]] = {
@@ -151,24 +170,54 @@ def _extract_position_bias(sentences: List[str]) -> str:
     return best[:120]
 
 
+def _active_sector_keywords() -> List[Tuple[str, Tuple[str, ...]]]:
+    """合并内置轮动板块表与共享动态词表中的新增板块。"""
+    merged: List[Tuple[str, Tuple[str, ...]]] = list(SECTOR_KEYWORDS)
+    try:
+        from . import entities
+        existing_names = {name for name, _ in merged}
+        existing_kws = {kw.casefold() for _, kws in merged for kw in kws}
+        for name, kws in entities.shared_sector_keywords():
+            if name in existing_names:
+                continue
+            fresh = tuple(k for k in kws if k.casefold() not in existing_kws)
+            if fresh:
+                merged.append((name, kws))
+                existing_names.add(name)
+    except Exception:
+        pass
+    return merged
+
+
 def _extract_sector_roles(sentences: List[str]) -> List[Dict[str, Any]]:
     found: List[Dict[str, Any]] = []
-    for canonical, keywords in SECTOR_KEYWORDS:
-        matched_sents = [s for s in sentences if any(kw.casefold() in s.casefold() for kw in keywords)]
+    # 过滤历史回溯/举例子类轶事句，防止历史买房等类比被误标为当前主升板块
+    active_sents = [s for s in sentences if not _HISTORICAL_ANECDOTE_RE.search(s)]
+    scan_sents = active_sents if active_sents else sentences
+    for canonical, keywords in _active_sector_keywords():
+        matched_sents = [s for s in scan_sents if any(kw.casefold() in s.casefold() for kw in keywords)]
         if not matched_sents:
             continue
-        role_scores: Dict[str, int] = {k: 0 for k in ROLE_CUES}
-        for s in matched_sents[:8]:
+        local_scores: Dict[str, int] = {k: 0 for k in ROLE_CUES}
+        full_scores: Dict[str, int] = {k: 0 for k in ROLE_CUES}
+        local_clauses: List[str] = []
+        for s in matched_sents[:10]:
+            clauses = [cl.strip() for cl in re.split(r"[，,；;]+", s) if cl.strip()]
+            hit_clauses = [cl for cl in clauses if any(kw.casefold() in cl.casefold() for kw in keywords)] or [s]
+            local_clauses.extend(hit_clauses)
             for role, cues in ROLE_CUES.items():
                 for c in cues:
+                    local_scores[role] += sum(1 for cl in hit_clauses if c in cl)
                     if c in s:
-                        role_scores[role] += 1
-        best_role, best_score = max(role_scores.items(), key=lambda x: x[1])
+                        full_scores[role] += 1
+        scores = local_scores if max(local_scores.values()) > 0 else full_scores
+        best_role, best_score = max(scores.items(), key=lambda x: x[1])
         role = best_role if best_score > 0 else "watch"
-        # 选择信息量最高的代表句
+        # 选择信息量最高的代表分句/句
+        rep_pool = [cl for cl in local_clauses if len(cl) >= 8] or matched_sents[:8]
         rep = sorted(
-            matched_sents[:8],
-            key=lambda s: (sum(1 for c in ROLE_CUES.get(role, ()) if c in s), -abs(len(s) - 55)),
+            rep_pool,
+            key=lambda s: (sum(1 for c in ROLE_CUES.get(role, ()) if c in s), -abs(len(s) - 48)),
             reverse=True,
         )[0]
         found.append(
@@ -183,15 +232,32 @@ def _extract_sector_roles(sentences: List[str]) -> List[Dict[str, Any]]:
     return found[:8]
 
 
-def _extract_conditions(sentences: List[str], cues: Tuple[str, ...], limit: int = 3) -> List[str]:
+def _extract_conditions(
+    sentences: List[str],
+    cues: Tuple[str, ...],
+    limit: int = 3,
+    *,
+    is_invalidation: bool = False,
+) -> List[str]:
     out: List[str] = []
     for s in sentences:
-        if any(c in s for c in cues):
-            cleaned = s[:110]
-            if cleaned not in out:
-                out.append(cleaned)
-                if len(out) >= limit:
-                    break
+        text = s.strip()
+        if not text or _SPOKEN_FILLER_RE.match(text):
+            continue
+        if is_invalidation and _INVALIDATION_NEGATION_RE.search(text):
+            # 排除“没有风险知道吗 / 风险可控”等口语否定句，但保留同时包含明确止损/跌破动作的复合句
+            if not any(hard in text for hard in ("跌破", "止损", "破位", "离场", "失效", "别追", "不要追")):
+                continue
+        if not any(c in text for c in cues):
+            continue
+        # 过短且缺乏具体操作/点位/均线词汇的口语碎片跳过
+        if len(text) < 12 and not _ACTIONABLE_COND_RE.search(text):
+            continue
+        cleaned = text[:110]
+        if cleaned not in out:
+            out.append(cleaned)
+            if len(out) >= limit:
+                break
     return out
 
 
@@ -212,9 +278,16 @@ def extract_rotation_signal(
     stance, stance_tone = _infer_market_stance(norm_text)
     position_bias = _extract_position_bias(sentences)
     sectors = _extract_sector_roles(sentences)
-    triggers = _extract_conditions(sentences, ("站稳", "站上", "突破", "金叉", "放量", "回踩不破", "右侧", "企稳"), limit=3)
-    invalidations = _extract_conditions(sentences, ("跌破", "止损", "失效", "破位", "不要追", "别追", "放弃", "风险", "离场"), limit=3)
-    takeaways = [s[:110] for s in sentences[:4]]
+    triggers = _extract_conditions(
+        sentences, ("站稳", "站上", "突破", "金叉", "放量", "回踩不破", "右侧", "企稳"), limit=3,
+    )
+    invalidations = _extract_conditions(
+        sentences,
+        ("跌破", "止损", "失效", "破位", "不要追", "别追", "放弃", "离场", "风险"),
+        limit=3,
+        is_invalidation=True,
+    )
+    takeaways = [s[:110] for s in sentences if len(s) >= 10][:4] or [s[:110] for s in sentences[:4]]
 
     if not asof_date:
         m = re.search(r"(20\d{2})[-/.年]?(\d{1,2})[-/.月]?(\d{1,2})", norm_title)
