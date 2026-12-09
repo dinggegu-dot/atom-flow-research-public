@@ -9,7 +9,7 @@ import sqlite3
 import sys
 from urllib.parse import quote
 
-from . import entities, knowledge, locations, questions, runtime, semantic, storage
+from . import entities, fast_index, knowledge, legacy_mcp, locations, questions, runtime, semantic, storage
 from .intake import inside
 from .library import RequestError
 from .presentation import evidence_for
@@ -27,6 +27,7 @@ TEXT = {"type": "string", "minLength": 1}
 REVISION = {"type": "integer", "minimum": 1, "maximum": (1 << 63) - 1}
 LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
 OFFSET = {"type": "integer", "minimum": 0}
+BOOL = {"type": "boolean"}
 ARTICLE_TEXT_BYTES = 12_000
 TOPIC_CITATION_LIMIT = 100
 DATA_ERRORS = (OSError, ValueError, TypeError, KeyError, sqlite3.Error)
@@ -49,7 +50,7 @@ def tool(name, description, properties, required, *, read_only=True):
 TOOLS = {
     spec["name"]: spec for spec in (
         tool("list_articles", "列出当前会话获准使用的固定文章版本及其已校读的论述。", {}, []),
-        tool("search_articles", "按关键词与中英文实体别名跨篇检索已获准研报的标题、签发观点、卡片摘要及固定原文段落。",
+        tool("search_articles", "按关键词与中英文实体别名跨篇检索已获准研报。all/source 包含获准的迁移固定原文。",
              {"query": TEXT, "limit": LIMIT, "scope": ARTICLE_SEARCH_SCOPE}, ["query"]),
         tool("read_article", "分页读取获准固定原文。start 为从 1 开始的段号，offset 为段内字符位置；继续时使用 next。",
              {"article_sha": SHA, "start": REVISION, "limit": LIMIT, "offset": OFFSET},
@@ -71,6 +72,19 @@ TOOLS = {
         tool("read_knowledge_topic", "分页读取知识总结主题的已授权时间线事件、出处、关系与固定原文定位。",
              {"topic_id": KNOWLEDGE_TOPIC_ID, "offset": OFFSET, "limit": LIMIT}, ["topic_id"]),
         tool("get_workflow_status", "查看 AFR 知识库当前已签发文章数、排队状态与知识策展实时进度（仅返回脱敏计数与阶段）。",
+             {}, []),
+        tool("build_research_pack", "毫秒级复合研究包：一次返回已获准来源相关的知识时间线、分歧与待核查点、签发观点、来源胜率、★我的已核验研判、提及实体/阶段及固定原文片段；可选联动本机金融中枢快照。",
+             {"query": TEXT, "category": CATEGORY, "limit_topics": LIMIT, "limit_articles": LIMIT, "limit_passages": LIMIT, "include_finance_context": BOOL},
+             ["query"]),
+        tool("list_logic_signals", "读取 AFR 知识入账生成的脱敏逻辑变化信号（仅含主题、脱敏关键词与来源引用，不含原文正文），供下游政策/新闻与产业链 Agent 消费。",
+             {"category": CATEGORY, "limit": LIMIT}, []),
+        tool("list_rotation_signals", "读取 AFR 从获准市场轮动/策略周报中提炼的结构化轮动信号（大盘阶段、仓位纪律、板块角色、触发与失效条件、半衰期状态，不含原文正文）。",
+             {"limit": LIMIT}, []),
+        tool("list_verifiable_claims", "读取 AFR 从获准研报中提炼的可核验时间窗预测主张（命题、来源机构、到期核查日、验证口径与原文锚点），供卖方记分卡与复盘核查。",
+             {"theme": TEXT, "limit": LIMIT}, []),
+        tool("list_tech_insights", "读取 AFR 从获准研报与市场观察中自动捕获的技术指标与盘面细节假设（均线/布林/MACD/筹码/冰点抗跌等），供技术指标研发实验室回测验证。",
+             {"category": CATEGORY, "limit": LIMIT}, []),
+        tool("list_human_reviews", "列出当前会话获准范围内停在需人工确认状态的文章及最近一轮具体校读问题，便于决定定向修复或人工确认签发。",
              {}, []),
         tool("update_question", "用户确认保存后，把本次讨论的 Markdown 追加到指定版本的研究问题笔记，保留此前内容。",
              {"id": TEXT, "expected_revision": REVISION, "body": TEXT},
@@ -98,6 +112,9 @@ def validate_arguments(schema, args):
         if field["type"] == "integer":
             if type(value) is not int or not field["minimum"] <= value <= field.get("maximum", value):
                 raise RequestError("invalid_request")
+        elif field["type"] == "boolean":
+            if type(value) is not bool:
+                raise RequestError("invalid_request")
         elif (not isinstance(value, str) or len(value) < field.get("minLength", 0)
               or ("pattern" in field and not re.fullmatch(field["pattern"], value))
               or ("enum" in field and value not in field["enum"])):
@@ -106,7 +123,8 @@ def validate_arguments(schema, args):
 
 class ResearchTools:
     def __init__(self, vault, approvals, allow_write=False, *, allow_discussion_read=False,
-                 destination="OpenAI Codex", allow_signed=False, allow_new=False):
+                 destination="OpenAI Codex", allow_signed=False, allow_new=False,
+                 allow_finance_context=False):
         self.vault = vault
         self.approvals = approvals
         self.allow_write = allow_write
@@ -114,6 +132,16 @@ class ResearchTools:
         self.destination = destination
         self.allow_signed = bool(allow_signed)
         self.allow_new = bool(allow_new)
+        self.allow_finance_context = bool(allow_finance_context)
+
+    def _finance_context_allowed(self):
+        """仅当命令行显式开启 --allow-finance-context 且 0600 策略显式授权时才开放金融反馈与行业快照。"""
+        if not self.allow_finance_context:
+            return False
+        if isinstance(self.approvals, semantic.WatchApprovals) or self.approvals is None:
+            return False
+        policy = semantic.read_approval_policy(self.approvals, destination=self.destination, mode=0o600)
+        return policy.get("allow_finance_context") is True
 
     def _authorized_versions(self):
         """解析当前 MCP 会话获准访问的版本集合；动态模式需命令行参数与 0600 策略文件双重显式放行。"""
@@ -135,7 +163,7 @@ class ResearchTools:
                     for (sha,) in db.execute("SELECT sha256 FROM workflow WHERE phase='ready'"):
                         if isinstance(sha, str) and re.fullmatch(SHA_PATTERN, sha):
                             versions.add(sha)
-                elif self.allow_new and policy.get("allow_new_articles") is True and "automatic_admission" in tables:
+                if self.allow_new and policy.get("allow_new_articles") is True and "automatic_admission" in tables:
                     from . import workflow as wf
                     state, historical = wf.read_baseline(inside(self.vault, ".afr/automatic-baseline.json"))
                     inbox_path, _, inbox_inode = state["inbox"]
@@ -156,6 +184,15 @@ class ResearchTools:
             + "&file="
             + quote(relative_path, safe="")
         )
+
+    def _legacy_articles(self):
+        # 历史快照的读取授权仅用于文章工具，不加入问题、知识总结或写入的签发许可。
+        if not self.allow_signed or isinstance(self.approvals, semantic.WatchApprovals):
+            return None
+        policy = semantic.read_approval_policy(self.approvals, destination=self.destination, mode=0o600)
+        if policy.get("allow_signed_articles") is not True:
+            return None
+        return legacy_mcp.load(self.vault)
 
     def available_tools(self):
         return [spec for name, spec in TOOLS.items()
@@ -232,7 +269,11 @@ class ResearchTools:
 
     def read_article(self, sha, start, limit, offset=0):
         folder, evidence = evidence_for(self.vault, sha)
-        parts = evidence["parts"]
+        source_path = f"{folder.relative_to(self.vault).as_posix()}/固定原文.md"
+        return self._read_parts(sha, source_path, evidence["parts"], start, limit, offset)
+
+    @staticmethod
+    def _read_parts(sha, source_path, parts, start, limit, offset):
         if not parts:
             raise RequestError("requires_ocr")
         if start > len(parts) or (offset and offset >= len(parts[start - 1]["text"])):
@@ -252,7 +293,7 @@ class ResearchTools:
                 "number": number,
                 "offset": offset,
                 "text": fragment,
-                "path": f"{folder.relative_to(self.vault).as_posix()}/固定原文.md#^e{number}",
+                "path": f"{source_path}#^e{number}",
                 "locator": part["locator"],
             })
             if len(fragment) < len(suffix):
@@ -469,6 +510,23 @@ class ResearchTools:
         result["next"] = {"offset": index} if index < len(approved) else None
         return result
 
+    def _match_sources(self, parts, source_path, groups):
+        matches = []
+        for number, text in enumerate(parts, 1):
+            folded = text.casefold()
+            if entities.matches_query(folded, groups):
+                pos = min(folded.index(alias) for group in groups for alias in group if alias in folded)
+                path = f"{source_path}#^e{number}"
+                matches.append({
+                    "evidence_number": number,
+                    "snippet": text[max(0, pos - 40):pos + 160].replace("\n", " "),
+                    "source_path": path,
+                    "obsidian_uri": self._obsidian_uri(path),
+                })
+                if len(matches) >= 3:
+                    break
+        return matches
+
     def search_articles(self, versions, query, limit=10, *, scope="all"):
         """按关键词与中英文实体别名跨篇检索已获准研报的标题、签发观点、卡片摘要与固定原文。"""
         groups = entities.query_groups(query)
@@ -494,7 +552,6 @@ class ResearchTools:
 
             matched_vps = []
             matched_cards = []
-            matched_parts = []
 
             if plan is not None and scope in ("all", "viewpoints"):
                 for vp in semantic.article_viewpoints(plan):
@@ -531,22 +588,9 @@ class ResearchTools:
                         if len(matched_cards) >= 3:
                             break
 
-            if scope in ("all", "source"):
-                for number, part in enumerate(evidence["parts"], 1):
-                    text = part["text"]
-                    folded = text.casefold()
-                    if entities.matches_query(folded, groups):
-                        pos = next((folded.find(alias) for grp in groups for alias in grp if alias in folded), 0)
-                        snippet = text[max(0, pos - 40):pos + 160].replace("\n", " ")
-                        source_rel = f"{rel_folder}/固定原文.md#^e{number}"
-                        matched_parts.append({
-                            "evidence_number": number,
-                            "snippet": snippet,
-                            "source_path": source_rel,
-                            "obsidian_uri": self._obsidian_uri(source_rel),
-                        })
-                        if len(matched_parts) >= 3:
-                            break
+            matched_parts = self._match_sources(
+                (part["text"] for part in evidence["parts"]), f"{rel_folder}/固定原文.md", groups,
+            ) if scope in ("all", "source") else []
 
             if not (title_hit or matched_vps or matched_cards or matched_parts):
                 continue
@@ -567,8 +611,20 @@ class ResearchTools:
                 entry["matched_sources"] = matched_parts
             ranked.append((-score, sha, entry))
 
+        legacy = (self._legacy_articles() or {}) if scope in ("all", "source") else {}
+        for article in legacy.values():
+            sources = self._match_sources(article.parts, article.path, groups)
+            title_hit = entities.matches_query(article.title.casefold(), groups)
+            if not (title_hit or sources):
+                continue
+            entry = {"sha256": article.sha, "title": article.title, "legacy": True,
+                     "folder": article.path.rpartition("/")[0], "source_path": article.path,
+                     "obsidian_uri": self._obsidian_uri(article.path)}
+            if sources:
+                entry["matched_sources"] = sources
+            ranked.append((-(4 * title_hit + len(sources)), article.sha, entry))
         ranked.sort(key=lambda item: (item[0], item[1]))
-        return {"hits": [item[2] for item in ranked[:limit]], "searched_articles": len(versions)}
+        return {"hits": [item[2] for item in ranked[:limit]], "searched_articles": len(versions) + len(legacy)}
 
     def get_workflow_status(self, versions):
         """返回脱敏的 AFR 处理进度与知识策展状态计数（不泄漏未授权文件名或内容）。"""
@@ -590,13 +646,18 @@ class ResearchTools:
                 pass
         authorized_topics = len(self.list_knowledge_topics(versions, limit=100)["topics"])
         curator_detail = dashboard._knowledge_progress_detail(self.vault)
-        return {
+        result = {
             "authorized_articles": len(versions),
             "authorized_knowledge_topics": authorized_topics,
             "workflow_phases": workflow_counts,
             "knowledge_batches": batch_counts,
             "active_curator": curator_detail or "空闲",
         }
+        legacy = self._legacy_articles()
+        if legacy is not None:
+            result["legacy_articles"] = len(legacy)
+            result["authorized_articles"] += len(legacy)
+        return result
 
     def call(self, name, args):
         if name not in TOOLS:
@@ -604,12 +665,72 @@ class ResearchTools:
         validate_arguments(TOOLS[name]["inputSchema"], args)
         versions = self._authorized_versions()
         if name == "list_articles":
-            return self.list_articles(versions)
+            result = self.list_articles(versions)
+            legacy = self._legacy_articles() or {}
+            result["articles"].extend(
+                {"sha256": article.sha, "title": article.title, "state": "legacy", "topics": []}
+                for article in legacy.values()
+            )
+            return result
         if name == "search_articles":
             return self.search_articles(versions, args["query"], args.get("limit", 10),
                                         scope=args.get("scope", "all"))
         if name == "get_workflow_status":
             return self.get_workflow_status(versions)
+        if name == "build_research_pack":
+            fin_allowed = self._finance_context_allowed()
+            return fast_index.build_research_pack(
+                self.vault,
+                versions,
+                args["query"],
+                legacy_articles=self._legacy_articles(),
+                category=args.get("category"),
+                limit_topics=min(args.get("limit_topics", 6), 30),
+                limit_articles=min(args.get("limit_articles", 8), 30),
+                limit_passages=min(args.get("limit_passages", 10), 40),
+                include_finance_feedback=fin_allowed,
+                include_finance_context=bool(args.get("include_finance_context", False)) and fin_allowed,
+            )
+        if name == "list_human_reviews":
+            from . import workflow as wf
+            all_hr = wf.list_human_reviews(self.vault)
+            # 严格按当前会话获准版本过滤，禁止以 allow_signed 旁路透出未授权待复核条目
+            filtered = [
+                {
+                    **item,
+                    "obsidian_uri": self._obsidian_uri(item["source_path"]) if item.get("source_path") else "",
+                }
+                for item in all_hr.get("items", ())
+                if item["sha256"] in versions
+            ]
+            return {"items": filtered, "count": len(filtered)}
+        if name == "list_logic_signals":
+            return fast_index.list_logic_signals(
+                self.vault,
+                versions,
+                category=args.get("category"),
+                limit=args.get("limit", 30),
+            )
+        if name == "list_rotation_signals":
+            return fast_index.list_rotation_signals(
+                self.vault,
+                versions,
+                limit=args.get("limit", 30),
+            )
+        if name == "list_verifiable_claims":
+            return fast_index.list_verifiable_claims(
+                self.vault,
+                versions,
+                theme=args.get("theme"),
+                limit=args.get("limit", 40),
+            )
+        if name == "list_tech_insights":
+            return fast_index.list_tech_insights(
+                self.vault,
+                versions,
+                category=args.get("category"),
+                limit=args.get("limit", 40),
+            )
         if name == "list_knowledge_topics":
             return self.list_knowledge_topics(versions, category=args.get("category"), limit=args.get("limit", 50))
         if name == "search_knowledge":
@@ -624,7 +745,15 @@ class ResearchTools:
         if name in ("read_article", "read_topic"):
             sha = args["article_sha"]
             if sha not in versions:
-                raise RequestError("local_only")
+                article = (self._legacy_articles() or {}).get(sha) if name == "read_article" else None
+                if article is None:
+                    raise RequestError("local_only")
+                parts = [{"text": text, "locator": {"kind": "markdown", "anchor": f"^e{number}"}}
+                         for number, text in enumerate(article.parts, 1)]
+                result = self._read_parts(sha, article.path, parts, args["start"], args["limit"],
+                                          args.get("offset", 0))
+                result["legacy"] = True
+                return result
             if name == "read_article":
                 return self.read_article(sha, args["start"], args["limit"], args.get("offset", 0))
             return self.read_topic(sha, args["topic_id"], args.get("offset", 0),
@@ -760,6 +889,8 @@ def main():
                         help="当 0600 许可文件显式开启 allow_signed_articles=true 时，自动开放库内全部已签发文章供检索")
     parser.add_argument("--new-articles", action="store_true",
                         help="当 0600 许可文件显式开启 allow_new_articles=true 时，自动跟随基线之后新投放的文章")
+    parser.add_argument("--allow-finance-context", action="store_true",
+                        help="当 0600 许可文件显式开启 allow_finance_context=true 时，允许研究包合并本机金融反馈与行业快照")
     parser.add_argument("--runtime", choices=runtime.RUNTIMES, default=None,
                         help="指定 MCP 对应的模型运行时（codex 或 antigravity），用于核对对应出站许可")
     parser.add_argument("--destination", choices=sorted(runtime.ALLOWED_DESTINATIONS), default=None,
@@ -772,7 +903,8 @@ def main():
                                     allow_discussion_read=args.allow_discussion_read,
                                     destination=destination,
                                     allow_signed=args.allow_signed,
-                                    allow_new=args.new_articles))
+                                    allow_new=args.new_articles,
+                                    allow_finance_context=args.allow_finance_context))
     for line in sys.stdin.buffer:
         try:
             request = json.loads(line.decode("utf-8"))

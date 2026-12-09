@@ -46,6 +46,8 @@ def main():
     watch.add_argument("--interval", type=float, default=3)
     watch.add_argument("--once", action="store_true")
     watch.add_argument("--new-articles", action="store_true", help="按首次启用后的新投放自动授权")
+    watch.add_argument("--auto-rebind-device", action="store_true",
+                       help="macOS 重启导致 APFS 设备号顺延时，若规范路径与目录 inode 未变则自动安全重绑基线")
     watch.add_argument("--rename-generic", action="store_true", help="按原件修改日期为投放目录的未命名研报补名")
     watch.add_argument("--knowledge-mode", choices=("curator", "batch"), default="curator",
                        help="知识总结调度模式：curator（默认，工具驱动增量策展+差量校读）或 batch（旧批量模式）")
@@ -78,12 +80,23 @@ def main():
     dashboard = actions.add_parser("dashboard", help="更新 Obsidian 阅读首页")
     views = actions.add_parser("refresh-views", help="从本机知识记录重绘知识白板和时间线")
     views.add_argument("--topic", action="append", help="仅重绘指定知识主题和相关导航，可重复")
-    retry = actions.add_parser("retry", help="重排待处理版本")
-    retry.add_argument("--sha256", required=True)
+    outputs_cmd = actions.add_parser("refresh-outputs", help="增量刷新 FTS5 索引与产业/轮动/可核验主张四路出箱")
+    retry = actions.add_parser("retry", help="重排待处理版本（支持后台监听运行时热重排、批量重排与定向手术修复）")
+    retry.add_argument("--sha256", default=None, help="单个待重排文章的原件 SHA-256")
+    retry.add_argument("--scope", default=None, help="单个待重排知识批次的 scope 标识")
+    retry.add_argument("--all-failed", action="store_true", help="批量重排全部失败的文章与知识批次（默认保留需人工判断项）")
+    retry.add_argument("--include-human", action="store_true", help="配合 --all-failed 一并重排需人工复核项")
+    retry.add_argument("--targeted-repair", action="store_true", help="自动附带最近一轮校读 issues 提示进行定向修复")
+    retry.add_argument("--no-knowledge", action="store_true", help="配合 --all-failed 仅重排文章，不重排知识批次")
+    human_reviews = actions.add_parser("human-reviews", help="查看所有停在需人工确认状态的文章及具体校读问题")
+    approve_human = actions.add_parser("approve-human", help="显式人工确认带风险徽章签发指定文章")
+    approve_human.add_argument("--sha256", required=True, help="待人工确认签发文章的原件 SHA-256")
+    approve_human.add_argument("--confirm", action="store_true", help="显式确认接受校读提示并签发")
+    approve_human.add_argument("--note", default="", help="人工确认说明（写入审计回执与风险横幅）")
     adopt = actions.add_parser("adopt-candidate", help="采纳已校读的跨篇候选研究问题")
     adopt.add_argument("--batch", required=True)
     adopt.add_argument("--position", required=True, type=int)
-    for cmd in (read, search, scan, evidence, publish, process, watch, curate, baseline, rebind, status, dashboard, views, retry, adopt):
+    for cmd in (read, search, scan, evidence, publish, process, watch, curate, baseline, rebind, status, dashboard, views, outputs_cmd, retry, human_reviews, approve_human, adopt):
         cmd.add_argument("--vault", type=Path, required=True)
     try:
         args = parser.parse_args()
@@ -165,14 +178,21 @@ def main():
                                           rename_generic=args.rename_generic, jobs=jobs,
                                           runtime_config=cycle_runtime,
                                           knowledge_mode=args.knowledge_mode,
-                                          article_workers=article_workers)
+                                          article_workers=article_workers,
+                                          auto_rebind_device=args.auto_rebind_device)
                     if view_error:
                         data["knowledge_view_error"] = view_error
                     active = frozenset(row["sha256"] for row in jobs.articles.values()) if jobs else frozenset()
                     snapshot = (dict(data), active)
                     if snapshot != dashboard_state:
                         try:
-                            dashboard.refresh_canvas(vault, active=active, warning=data.get("warning"))
+                            dashboard.refresh_canvas(
+                                vault,
+                                active=active,
+                                warning=data.get("warning"),
+                                circuit=data.get("circuit"),
+                                unsupported=data.get("unsupported") or (),
+                            )
                         except (OSError, ValueError, sqlite3.Error) as exc:
                             error = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
                             data["dashboard_error"] = error
@@ -192,6 +212,10 @@ def main():
             protected = refresh_views(vault, force=True, selected=args.topic)
             data = {"state": "no_knowledge" if protected is None else "protected" if protected else "refreshed",
                     "protected_paths": protected or []}
+        elif args.action == "refresh-outputs":
+            from . import fast_index, legacy_mcp
+            legacy = legacy_mcp.load(vault)
+            data = fast_index.refresh_all_outputs(vault, legacy_articles=legacy)
         elif args.action == "dashboard":
             from .dashboard import refresh_canvas
             data = refresh_canvas(vault)
@@ -200,7 +224,21 @@ def main():
             data = progress(vault)
         elif args.action == "retry":
             from .workflow import retry as requeue
-            data = requeue(vault, args.sha256)
+            data = requeue(
+                vault,
+                args.sha256,
+                all_failed=args.all_failed,
+                include_knowledge=not args.no_knowledge,
+                include_human=args.include_human,
+                scope=args.scope,
+                targeted_repair=args.targeted_repair,
+            )
+        elif args.action == "human-reviews":
+            from .workflow import list_human_reviews
+            data = list_human_reviews(vault)
+        elif args.action == "approve-human":
+            from .workflow import approve_human as confirm_human
+            data = confirm_human(vault, args.sha256, confirm=args.confirm, note=args.note)
         elif args.action == "adopt-candidate":
             from .reconcile import adopt_candidate
             data = adopt_candidate(vault, args.batch, args.position)

@@ -21,6 +21,7 @@ ARCHIVE_BOARD_LAYOUT = "archive_columns_v1"
 PASTEL_ARCHIVE_BOARD_LAYOUT = "archive_columns_v2"
 CHAPTER_READING_LAYOUT = "chapters_v1"
 CHAPTER_READING_MARKER = "<!-- AFR:READING:chapters_v1 -->"
+PREVIEW_FILENAME = "快速预览.md"
 MAX_READING_CHAPTERS = 7
 ORIGINAL_ARGUMENT = "该组保留完整固定原文。"
 OLD_CARD_PLACEHOLDER = "打开本话题阅读对应的完整固定原文。"
@@ -448,6 +449,85 @@ def reading_markdown(evidence, groups, *, canvas_path=None, include_source_text=
     return "\n\n".join(body) + "\n"
 
 
+def write_fast_preview(vault, identifier):
+    """零模型毫秒级快速预览：证据冻结后立即生成带明确草稿徽章的速览页，签发正式白板时原子清理。"""
+    from . import entities, rotation_genre
+
+    try:
+        folder, evidence = evidence_for(vault, identifier)
+    except (RequestError, OSError):
+        return None
+    if (folder / "文章白板.canvas").exists() or (folder / "完整阅读.md").exists():
+        return None
+    parts = evidence.get("parts") or []
+    if not parts:
+        return None
+    rel_folder = folder.relative_to(Path(vault).resolve()).as_posix()
+    title = evidence.get("title") or folder.name
+    body_sample = "\n".join(str(p.get("text") or "") for p in parts[:25])
+    genre_info = rotation_genre.detect_document_genre(title, body_sample)
+    genre_labels = {
+        "market_rotation": "市场节奏与板块轮动",
+        "theory_canon": "交易方法论原典",
+        "industrial_report": "产业与公司研究",
+    }
+    genre_label = genre_labels.get(genre_info.get("genre"), "研究材料")
+    matched_sector = entities.match_chain_node(f"{title} {body_sample[:3000]}")
+    companies = entities.extract_company_claims(body_sample[:8000], limit=6)
+    headings = [
+        (idx, re.sub(r"^#{1,6}\s+", "", str(p.get("text") or "")).strip())
+        for idx, p in enumerate(parts, 1)
+        if p.get("kind") in {"heading", "title"} and str(p.get("text") or "").strip()
+    ][:12]
+    leads = [
+        (idx, " ".join(str(p.get("text") or "").split())[:220])
+        for idx, p in enumerate(parts, 1)
+        if p.get("kind") != "heading" and len(str(p.get("text") or "").strip()) >= 18
+    ][:5]
+
+    lines = [
+        f"# {plain(title)}（快速预览）",
+        "",
+        "> [!WARNING] 快速预览（未校读草稿 · 不会进入正式知识账本）",
+        "> 本文正在后台进行独立校读与结构化萃取；签发完成后将自动升级为正式《文章白板》与《完整阅读》并移除本预览页。",
+        "",
+        f"- **体裁识别**：{plain(genre_label)} · 共 {len(parts)} 段固定原文",
+        f"- **原文入口**：[[{rel_folder}/固定原文.md|查看固定原文]] · [[{rel_folder}/原件{evidence.get('suffix', '')}|打开原件]]",
+    ]
+    if matched_sector:
+        lines.append(f"- **初步匹配产业链**：{plain(matched_sector)}")
+    if companies:
+        comp_str = "、".join(
+            f"{plain(c['company'])}（{c['ts_code']}）" if c.get("ts_code") else plain(c["company"])
+            for c in companies
+        )
+        lines.append(f"- **识别 A 股关联实体**：{comp_str}")
+    if headings:
+        lines.extend(["", "## 文档结构速览", ""])
+        for idx, h in headings:
+            lines.append(f"- [[{rel_folder}/固定原文.md#^e{idx}|{plain(h[:90])}]]")
+    if leads:
+        lines.extend(["", "## 核心段落摘录", ""])
+        for idx, snippet in leads:
+            lines.append(f"- {plain(snippet)} · [[{rel_folder}/固定原文.md#^e{idx}|第 {idx} 段]]")
+
+    target = folder / PREVIEW_FILENAME
+    content = ("\n".join(lines) + "\n").encode("utf-8")
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
+            tmp.write(content)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            staged = Path(tmp.name)
+        os.replace(staged, target)
+    except OSError:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+        return None
+    return target.relative_to(Path(vault).resolve()).as_posix()
+
+
 def _publish_reviewed(vault, identifier):
     from .semantic import missing_card_bodies, receipt, signed_plan
 
@@ -459,12 +539,33 @@ def _publish_reviewed(vault, identifier):
     display_evidence = {**evidence, "folder": folder.relative_to(vault).as_posix()}
     text = reading_markdown(display_evidence, groups, include_source_text=plan.get("includes_source_text", False),
                             layout=plan.get("reading_layout"))
+    if plan.get("human_approved"):
+        issues = plan.get("human_review_issues") or []
+        note = str(plan.get("human_approval_note") or "").strip()
+        banner = [
+            f"> [!WARNING] 人工确认签发（保留 {len(issues)} 条校读提示，请结合固定原文审慎使用）",
+        ]
+        if note:
+            banner.append(f"> **确认说明**：{plain(note)}")
+        for item in issues[:6]:
+            if isinstance(item, dict):
+                banner.append(
+                    f"> - 第 {item.get('source', '?')} 段（{plain(str(item.get('kind', 'other')))}）："
+                    f"{plain(str(item.get('detail', ''))[:140])}"
+                )
+        text = "\n".join(banner) + "\n\n" + text
     # 只新建；部分发布可用同一计划安全重试。人工改动通过冲突回执保留。
     with inside(vault,".afr/publish.lock").open("a") as lock:
         fcntl.flock(lock,fcntl.LOCK_EX)
         reading=inside(vault,display_evidence["folder"]+"/完整阅读.md")
         canvas=inside(vault,display_evidence["folder"]+"/文章白板.canvas")
         content=board(display_evidence, groups, layout=plan.get("board_layout"))
+        if plan.get("human_approved") and content.get("nodes"):
+            issues = plan.get("human_review_issues") or []
+            content["nodes"][0]["text"] = (
+                f"⚠️ **人工确认签发**（保留 {len(issues)} 条待核校读提示）\n\n"
+                + content["nodes"][0]["text"]
+            )
         from .article_argument_boards import linked_text, project
         from .questions import _write_projection
 
@@ -501,5 +602,10 @@ def _publish_reviewed(vault, identifier):
             _write_projection(canvas, canvas_bytes, json.dumps(content, ensure_ascii=False, indent=2).encode())
         exclusive_json(receipt(vault, identifier, "publication"),
                        {"sha256": identifier, "plan_sha256": plan["plan_sha256"], "state": "published"})
-    return {"sha256": identifier, "state": "published", "review": "passed",
+        # 正式签发后原子清理快速预览草稿
+        try:
+            (folder / PREVIEW_FILENAME).unlink(missing_ok=True)
+        except OSError:
+            pass
+    return {"sha256": identifier, "state": "published", "review": "human_approved" if plan.get("human_approved") else "passed",
             "board": canvas.relative_to(vault).as_posix(), "topics": len(groups)}

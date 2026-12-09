@@ -1,6 +1,7 @@
 """用已选定的隔离运行时（Codex 或 Antigravity）研读固定证据，一次深度萃取并经独立校读后签发。"""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 import fcntl
 import hashlib
 import json
@@ -8,6 +9,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+import tempfile
 from threading import Event
 import time
 
@@ -41,6 +43,8 @@ OPTIONAL_VIEWPOINT_FIELDS = {
     "event_date": {"type": "string"},
     "stage": {"type": "string", "enum": list(VIEWPOINT_STAGE_ENUM)},
 }
+# 产业链增强可选字段：保持 EXTRACTION_VIEWPOINT_FIELDS 兼容，不强制旧契约输出。
+EXTRA_OPTIONAL_VIEWPOINT_KEYS = frozenset({"chain_node", "company_claims"})
 EXTRACTION_VIEWPOINT_FIELDS = {**VIEWPOINT_FIELDS, **OPTIONAL_VIEWPOINT_FIELDS}
 GROUP_FIELDS = {**{key: {"type": value} for key, value in FIELDS.items()},
                 "viewpoints": {"type": "array", "items": {
@@ -141,7 +145,7 @@ def validate_viewpoints(group):
     if not isinstance(viewpoints, list):
         raise RequestError("invalid_viewpoints")
     required_keys = set(VIEWPOINT_FIELDS)
-    allowed_keys = required_keys | set(OPTIONAL_VIEWPOINT_FIELDS)
+    allowed_keys = required_keys | set(OPTIONAL_VIEWPOINT_FIELDS) | set(EXTRA_OPTIONAL_VIEWPOINT_KEYS)
     for record in viewpoints:
         if (not isinstance(record, dict)
                 or not required_keys.issubset(record.keys())
@@ -164,6 +168,15 @@ def validate_viewpoints(group):
         if "stage" in record:
             if not isinstance(record["stage"], str) or record["stage"] not in VIEWPOINT_STAGES:
                 raise RequestError("invalid_viewpoints")
+        if "chain_node" in record:
+            if not isinstance(record["chain_node"], str) or len(record["chain_node"]) > 80:
+                raise RequestError("invalid_viewpoints")
+        if "company_claims" in record:
+            claims = record["company_claims"]
+            if (not isinstance(claims, list) or len(claims) > 12
+                    or any(not isinstance(item, dict) or not isinstance(item.get("company"), str)
+                           or not item["company"].strip() for item in claims)):
+                raise RequestError("invalid_viewpoints")
         for citation in record["evidence"]:
             if (not isinstance(citation, dict) or set(citation) != {"number", "quote"}
                     or type(citation["number"]) is not int
@@ -177,8 +190,90 @@ def normalize_viewpoint_quote(text):
     return " ".join(text.split())
 
 
+def _normalize_date_str(raw):
+    """将模型偶尔输出的中文日期格式确定性归一为符合契约的 YYYY / YYYY-MM / YYYY-MM-DD。"""
+    if not isinstance(raw, str):
+        return raw
+    s = raw.strip()
+    if not s or _EVENT_DATE_PATTERN.fullmatch(s):
+        return s
+    m3 = re.fullmatch(r"(\d{4})[年./-](\d{1,2})[月./-](\d{1,2})日?", s)
+    if m3:
+        try:
+            return date(int(m3.group(1)), int(m3.group(2)), int(m3.group(3))).isoformat()
+        except ValueError:
+            return s
+    m2 = re.fullmatch(r"(\d{4})[年./-](\d{1,2})月?", s)
+    if m2:
+        y, mo = int(m2.group(1)), int(m2.group(2))
+        if 1 <= mo <= 12:
+            return f"{y:04d}-{mo:02d}"
+    m1 = re.fullmatch(r"(\d{4})年", s)
+    if m1:
+        return m1.group(1)
+    return s
+
+
+def _preclean_groups(groups, items):
+    """在结构校验与 LLM 校读前执行毫秒级确定性预清洗（日期格式归一、引文标点/NFKC 纠偏）。"""
+    if not isinstance(groups, list):
+        return groups
+    cleaned = []
+    for group in groups:
+        if not isinstance(group, dict) or "viewpoints" not in group or not isinstance(group["viewpoints"], list):
+            cleaned.append(group)
+            continue
+        vps = []
+        for rec in group["viewpoints"]:
+            if not isinstance(rec, dict):
+                vps.append(rec)
+                continue
+            item = dict(rec)
+            if "event_date" in item and isinstance(item["event_date"], str):
+                item["event_date"] = _normalize_date_str(item["event_date"])
+            vps.append(item)
+        cleaned.append({**group, "viewpoints": vps})
+    try:
+        return snap_viewpoint_quotes(cleaned, items)
+    except (KeyError, TypeError):
+        return cleaned
+
+
+_SPOKEN_CUES = (
+    "知道吗", "对吧", "听懂了吗", "我跟你说", "我跟大家说", "大家看", "咱们", "今天聊",
+    "讲一下", "你明白吗", "是不是", "其实呢", "那么呢", "直播间", "评论区",
+)
+
+
+def _detect_article_genre(items):
+    """轻量确定性体裁感知：区分口语直播/转写纪要、市场轮动策略与常规研报。"""
+    sample = "\n".join(str(it.get("text") or "") for it in items[:24])[:6000]
+    if not sample:
+        return "research_report", ""
+    spoken_hits = sum(sample.count(cue) for cue in _SPOKEN_CUES)
+    if spoken_hits >= 5:
+        return (
+            "livestream_transcript",
+            "本文为口语直播/语音转写纪要：请聚焦实质性判断、核心数据、点位、条件与归属；"
+            "口语重复、语气词、非实质举例修辞无需苛求逐字书面化，也不要因非实质口语差异反复退回返工。",
+        )
+    try:
+        from . import rotation_genre
+        g = rotation_genre.detect_document_genre("", sample)
+        if g.get("genre") == "market_rotation" and g.get("scores", {}).get("market_rotation", 0) >= 8:
+            return (
+                "market_rotation",
+                "本文为市场节奏与板块轮动策略材料：请准确保留大盘定性、关键点位/均线、仓位纪律、"
+                "板块轮动角色（主升/潜伏/回踩/高位兑现/规避）及明确的触发与失效条件。",
+            )
+    except Exception:
+        pass
+    return "research_report", ""
+
+
 def _snap_quote_in_paragraph(quote, original_text):
-    """保留词间空格的前提下，仅在同段唯一命中时纠正外层引号、省略号或全半角标点微差。"""
+    """保留词间空格的前提下，仅在同段唯一命中时纠正外层引号、省略号、康熙部首或全半角标点微差。"""
+    import unicodedata
     orig = normalize_viewpoint_quote(original_text)
     cleaned = normalize_viewpoint_quote(quote)
     if not cleaned or cleaned in orig:
@@ -187,13 +282,21 @@ def _snap_quote_in_paragraph(quote, original_text):
     stripped = stripped.lstrip(".…").strip()
     if len(stripped) >= 4 and stripped in orig:
         return stripped
-    # 仅做等长全半角标点归一，保留所有空格以维护词间边界契约。
+    # 等长全半角标点与 NFKC 单字符归一（保留所有空格以维护词间边界契约）。
     orig_norm = orig.translate(_QUOTE_PUNCT_MAP)
     target_norm = stripped.translate(_QUOTE_PUNCT_MAP)
     if len(target_norm) >= 6:
         first = orig_norm.find(target_norm)
         if first != -1 and orig_norm.find(target_norm, first + 1) == -1:
             return orig[first:first + len(target_norm)]
+    # 若原段含康熙部首（每字 NFKC 长度仍为 1），做等长 NFKC 唯一匹配
+    if len(orig) == len(unicodedata.normalize("NFKC", orig)):
+        orig_nfkc = unicodedata.normalize("NFKC", orig).translate(_QUOTE_PUNCT_MAP)
+        target_nfkc = unicodedata.normalize("NFKC", stripped).translate(_QUOTE_PUNCT_MAP)
+        if len(target_nfkc) >= 6:
+            first = orig_nfkc.find(target_nfkc)
+            if first != -1 and orig_nfkc.find(target_nfkc, first + 1) == -1:
+                return orig[first:first + len(target_nfkc)]
     return quote
 
 
@@ -408,11 +511,11 @@ def policy_destinations(policy):
     return frozenset(dests)
 
 
-def read_approval_policy(approvals, *, destination="OpenAI Codex"):
+def read_approval_policy(approvals, *, destination="OpenAI Codex", mode=None):
     if approvals is None:
         return {}
     try:
-        policy = private_json(approvals, 1024 * 1024)
+        policy = private_json(approvals, 1024 * 1024, mode=mode)
     except (OSError, ValueError):
         return {}
     permitted = policy_destinations(policy)
@@ -712,12 +815,14 @@ def _extract_outline(vault, identifier, approvals, parts, *, runtime_config):
 
 
 def stages(vault, identifier, approvals, items, draft=None, *, preserve_original=False, standard,
-           prior_branches=(), runtime_config=None, partition_index=1, total_partitions=1):
-    """结构校验通过后再写入正式回执；坏响应另行归档，支持后续重试。"""
+           prior_branches=(), runtime_config=None, partition_index=1, total_partitions=1,
+           targeted_hints=()):
+    """结构校验通过后再写入正式回执；坏响应另行归档，支持后续重试、体裁感知与卡片级手术复核。"""
     config = runtime.ensure(runtime_config)
     first, last = items[0]["n"], items[-1]["n"]
     evidence_sha = fingerprint(items)
     standard_sha = fingerprint(standard)
+    article_genre, genre_guidance = _detect_article_genre(items)
     contract_fields = [REVIEW_VERSION, INSTRUCTIONS, SCHEMA, REVIEW_INSTRUCTIONS, REVIEW_SCHEMA,
                        REPAIR_INSTRUCTIONS, FOLLOWUP_REVIEW_INSTRUCTIONS, evidence_sha, standard_sha]
     if draft is not None:
@@ -730,12 +835,49 @@ def stages(vault, identifier, approvals, items, draft=None, *, preserve_original
     route_signature = config.signature(runtime.ARTICLE_ROLES)
     if route_signature is not None:
         contract_fields.append(route_signature)
+    if targeted_hints:
+        contract_fields.append(["targeted_hints", list(targeted_hints)])
     contract = fingerprint(contract_fields)
     extracted_domain = None
 
+    def _call_with_failover(role_name, full_instructions, payload, schema, *, stopping):
+        primary = config.resolve_for_role(role_name)
+        base_route = config.for_role(role_name)
+        candidates = [primary]
+        fb = base_route.fallback_route
+        if fb is not None and fb != primary:
+            candidates.append(fb)
+        last_exc = None
+        for idx, route in enumerate(candidates):
+            authorized = (allowed(identifier, approvals, destination=route.destination) if draft is None
+                          else draft_allowed(identifier, draft["sha256"], approvals,
+                                             destination=route.destination))
+            if not authorized:
+                if idx == 0:
+                    raise RequestError("local_only")
+                continue
+            runner = codex.run_structured if route.runtime == runtime.CODEX else runtime.runner_for(route)
+            try:
+                return codex.measured(
+                    runner,
+                    full_instructions,
+                    payload,
+                    schema,
+                    stopping=stopping,
+                    model=route.model,
+                    effort=route.effort,
+                ), route
+            except RequestError as exc:
+                last_exc = exc
+                if str(exc) in ("antigravity_rate_limited", "antigravity_unavailable") and idx + 1 < len(candidates):
+                    continue
+                raise
+        raise last_exc or RequestError("antigravity_failed")
+
     def checkpoint(role, payload, instructions, schema, *, input_key=None, groups_only=False, validator=None):
         nonlocal extracted_domain
-        route = config.for_role("article_reviewer" if role in REVIEW_ROLES else "article_reader")
+        role_name = "article_reviewer" if role in REVIEW_ROLES else "article_reader"
+        route = config.for_role(role_name)
         path = receipt(vault, identifier, f"{first}-{last}-{contract}-{role}")
         key = fingerprint(payload if input_key is None else input_key)
         _write_progress(vault, identifier, role=role, partition=partition_index, total_partitions=total_partitions)
@@ -743,28 +885,21 @@ def stages(vault, identifier, approvals, items, draft=None, *, preserve_original
             saved = read_json(path)
         else:
             saved = (prior_reader_receipt(path, key, first, last, role, expected_harness=route.harness)
-                     if role in {"reader", "source_topics"} else None)
+                     if role in {"reader", "source_topics"} and not targeted_hints else None)
             if saved is None:
-                # 每次真实出站前重新检查对应目的地的版本授权，含返工与复核。
-                authorized = (allowed(identifier, approvals, destination=route.destination) if draft is None
-                              else draft_allowed(identifier, draft["sha256"], approvals,
-                                                 destination=route.destination))
-                if not authorized:
-                    raise RequestError("local_only")
                 stopping = approvals.stopping if isinstance(approvals, WatchApprovals) else None
-                runner = codex.run_structured if route.runtime == runtime.CODEX else runtime.runner_for(route)
-                result, timing = codex.measured(
-                    runner,
-                    f"{instructions}\n\n{standard}",
-                    payload,
-                    schema,
-                    stopping=stopping,
-                    model=route.model,
-                    effort=route.effort,
+                call_payload = dict(payload)
+                if genre_guidance and "article_genre_guidance" not in call_payload:
+                    call_payload["article_genre_guidance"] = genre_guidance
+                if targeted_hints and role in {"reader", "source_topics"}:
+                    call_payload["prior_human_review_hints"] = list(targeted_hints)[:12]
+                (result, timing), active_route = _call_with_failover(
+                    role_name, f"{instructions}\n\n{standard}", call_payload, schema, stopping=stopping,
                 )
-                harness = timing.get("harness", route.harness)
+                harness = timing.get("harness", active_route.harness)
                 output = result.get("groups") if groups_only else result
                 if groups_only and isinstance(output, list):
+                    output = _preclean_groups(output, items)
                     try:
                         validate(output, first, last)
                         output = snap_viewpoint_quotes(output, items)
@@ -837,13 +972,17 @@ def stages(vault, identifier, approvals, items, draft=None, *, preserve_original
             affected = {candidate[idx]["start"] for idx in changed_indices}
             instructions += "\n\n" + FOLLOWUP_REVIEW_INSTRUCTIONS
             instructions += f"\n本轮须优先核查的组起点为 {sorted(affected)}。"
-            # 超过 3 张卡且仅局部改动时，只向复核模型发送修改卡及 ±1 相邻边界卡，锁定已通过的卡片防复核漂移。
-            if len(candidate) > 3 and changed_indices:
+            # 仅局部改动时锁定已通过卡片：>3 卡沿用修改卡及 ±1 邻居范围，3 卡无边界变动时仅复核改动卡。
+            has_boundary = any(issue.get("kind") == "boundary" for issue in issues)
+            if changed_indices and (len(candidate) > 3 or (len(candidate) == 3 and not has_boundary and len(changed_indices) == 1)):
                 scoped_indices = set()
-                for idx in changed_indices:
-                    for neighbor in (idx - 1, idx, idx + 1):
-                        if 0 <= neighbor < len(candidate):
-                            scoped_indices.add(neighbor)
+                if len(candidate) == 3 and not has_boundary and len(changed_indices) == 1:
+                    scoped_indices.update(changed_indices)
+                else:
+                    for idx in changed_indices:
+                        for neighbor in (idx - 1, idx, idx + 1):
+                            if 0 <= neighbor < len(candidate):
+                                scoped_indices.add(neighbor)
                 if 0 < len(scoped_indices) < len(candidate):
                     scoped_groups = [candidate[idx] for idx in sorted(scoped_indices)]
                     locked_starts = {candidate[idx]["start"] for idx in range(len(candidate)) if idx not in scoped_indices}
@@ -1032,6 +1171,23 @@ def signed_plan(vault, identifier, evidence):
         raise RequestError("invalid_review_receipt")
     groups = plan.get("groups")
     validate(groups, 1, len(evidence["parts"]))
+    if signed.get("human_approved") is True:
+        approval_path = receipt(vault, identifier, "human_approval")
+        if not approval_path.is_file():
+            raise RequestError("invalid_review_receipt")
+        approval = read_json(approval_path)
+        if (approval.get("version") != 1 or approval.get("confirmed") is not True
+                or approval.get("sha256") != identifier
+                or approval.get("evidence_sha256") != signed.get("evidence_sha256")
+                or approval.get("plan_sha256") != signed.get("plan_sha256")):
+            raise RequestError("invalid_review_receipt")
+        return {
+            **plan,
+            "plan_sha256": signed["plan_sha256"],
+            "human_approved": True,
+            "human_review_issues": approval.get("issues") or [],
+            "human_approval_note": approval.get("note") or "",
+        }
     first = 1
     for reviewed in reviews:
         if not isinstance(reviewed, dict):
@@ -1169,7 +1325,184 @@ def archive_pending_review(vault, identifier, path, saved):
     path.unlink()
 
 
-def process(vault, identifier, approvals=None, *, draft_sha=None, preserve_original=False, runtime_config=None):
+def _targeted_hints_path(vault, identifier):
+    return receipt(vault, identifier, "targeted-hints")
+
+
+def save_targeted_hints(vault, identifier, hints):
+    """原子写入定向人工修复提示（0600 权限），供下一次文章修复周期注入模型上下文。"""
+    cleaned = [str(h).strip()[:280] for h in (hints or ()) if str(h).strip()][:12]
+    path = _targeted_hints_path(vault, identifier)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = json.dumps(
+        {"version": 1, "hints": cleaned, "updated_at": round(time.time(), 1)},
+        ensure_ascii=False,
+        indent=2,
+    ).encode("utf-8")
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            os.fchmod(tmp.fileno(), 0o600)
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            staged = Path(tmp.name)
+        os.replace(staged, path)
+    except OSError:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+        raise
+    return cleaned
+
+
+def load_targeted_hints(vault, identifier):
+    path = _targeted_hints_path(vault, identifier)
+    if not path.is_file():
+        return ()
+    try:
+        saved = read_json(path)
+        hints = saved.get("hints")
+        if isinstance(hints, list):
+            return tuple(str(h).strip() for h in hints if isinstance(h, str) and h.strip())[:12]
+    except (RequestError, OSError):
+        pass
+    return ()
+
+
+def clear_targeted_hints(vault, identifier):
+    try:
+        _targeted_hints_path(vault, identifier).unlink(missing_ok=True)
+    except (OSError, RequestError):
+        pass
+
+
+def inspect_human_review(vault, identifier):
+    """检查待人工确认文章的最新校读意见与可用草稿，零模型调用。"""
+    folder, evidence = evidence_for(vault, identifier)
+    parts = evidence.get("parts") or []
+    analysis_dir = inside(vault, f".afr/analysis/{identifier}")
+    latest_review = None
+    latest_draft = None
+    if analysis_dir.is_dir():
+        json_files = sorted(
+            (p for p in analysis_dir.glob("*.json") if p.is_file() and ".rejected-" not in p.name),
+            key=lambda p: p.stat().st_mtime,
+            reverse=True,
+        )
+        for p in json_files:
+            try:
+                saved = read_json(p)
+            except RequestError:
+                continue
+            role = saved.get("role")
+            if latest_review is None and role in REVIEW_ROLES:
+                out = saved.get("output")
+                if isinstance(out, dict) and isinstance(out.get("issues"), list):
+                    latest_review = {
+                        "role": role,
+                        "passed": bool(out.get("passed")),
+                        "issues": out["issues"],
+                        "file": p.name,
+                    }
+            if latest_draft is None and role in {
+                "repair_second", "repair", "source_final_repair_third", "source_final_repair_second",
+                "source_final_repair", "source_local_boundary_repair", "source_resegment_second",
+                "source_resegment", "source_first_boundary_repair", "source_topics", "reader",
+            }:
+                out = saved.get("output")
+                groups = out.get("groups") if isinstance(out, dict) else out
+                if isinstance(groups, list) and groups:
+                    try:
+                        validate(groups, 1, len(parts))
+                        latest_draft = {"role": role, "groups": groups, "domain": saved.get("domain")}
+                    except RequestError:
+                        pass
+            if latest_review is not None and latest_draft is not None:
+                break
+    rel_folder = folder.relative_to(Path(vault).resolve()).as_posix()
+    return {
+        "sha256": identifier,
+        "title": evidence.get("title") or folder.name,
+        "folder": rel_folder,
+        "source_path": f"{rel_folder}/固定原文.md",
+        "preview_path": f"{rel_folder}/快速预览.md" if (folder / "快速预览.md").is_file() else "",
+        "review_role": latest_review["role"] if latest_review else "",
+        "issues": latest_review["issues"] if latest_review else [],
+        "has_draft": latest_draft is not None,
+        "draft_role": latest_draft["role"] if latest_draft else "",
+        "draft_groups": latest_draft["groups"] if latest_draft else [],
+        "suggested_domain": latest_draft.get("domain") if latest_draft else None,
+    }
+
+
+def approve_human_publication(vault, identifier, *, confirm=False, note=""):
+    """显式人工确认带风险徽章签发：必须 confirm=True 且持有 process.lock，保留全部原始校读提示到独立审计回执。"""
+    if confirm is not True:
+        raise RequestError("confirmation_required")
+    lock_path = inside(vault, f".afr/analysis/{identifier}/process.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RequestError("in_progress") from None
+        info = inspect_human_review(vault, identifier)
+        folder, evidence = evidence_for(vault, identifier)
+        parts = evidence.get("parts") or []
+        if not parts:
+            raise RequestError("requires_ocr")
+        groups = info["draft_groups"]
+        if not groups:
+            # 若无完整覆盖草稿，绝不凭空编造
+            raise RequestError("draft_not_found")
+        groups = snap_viewpoint_quotes(groups, evidence_items(parts, 1, len(parts)))
+        if any(g.get("argument") == ORIGINAL_ARGUMENT for g in groups):
+            groups = [{**g, "argument": ORIGINAL_ARGUMENT} for g in groups]
+        standard = load_article_board_standard()
+        plan = {
+            "sha256": identifier, "groups": groups, "includes_source_text": True,
+            "board_layout": PASTEL_ARCHIVE_BOARD_LAYOUT, "reading_layout": CHAPTER_READING_LAYOUT,
+            "viewpoint_quote_mode": VIEWPOINT_QUOTE_MODE,
+        }
+        ev_sha = fingerprint(evidence)
+        pl_sha = fingerprint(plan)
+        approval_record = {
+            "version": 1,
+            "confirmed": True,
+            "approved_at": round(time.time(), 1),
+            "sha256": identifier,
+            "evidence_sha256": ev_sha,
+            "plan_sha256": pl_sha,
+            "review_role": info["review_role"],
+            "draft_role": info["draft_role"],
+            "issues": info["issues"],
+            "note": str(note or "").strip()[:300],
+        }
+        review_record = {
+            "version": REVIEW_VERSION,
+            "evidence_sha256": ev_sha,
+            "plan": plan,
+            "plan_sha256": pl_sha,
+            "reviews": [],
+            "draft_sha256": None,
+            "article_standard_sha256": fingerprint(standard),
+            "human_approved": True,
+        }
+        if info.get("suggested_domain") in filing.DOMAIN_TERMS:
+            review_record["suggested_domain"] = info["suggested_domain"]
+        approval_path = receipt(vault, identifier, "human_approval")
+        review_path = receipt(vault, identifier, "review")
+        approval_path.parent.mkdir(parents=True, exist_ok=True)
+        if not approval_path.exists():
+            exclusive_json(approval_path, approval_record)
+        if not review_path.exists():
+            exclusive_json(review_path, review_record)
+        clear_targeted_hints(vault, identifier)
+        return _publish_reviewed(vault, identifier)
+
+
+def process(vault, identifier, approvals=None, *, draft_sha=None, preserve_original=False, runtime_config=None,
+            targeted_hints=()):
     if draft_sha is not None and preserve_original:
         raise RequestError("invalid_request")
     config = runtime.ensure(runtime_config)
@@ -1237,6 +1570,7 @@ def process(vault, identifier, approvals=None, *, draft_sha=None, preserve_origi
                                 preserve_original=preserve_original, standard=standard,
                                 prior_branches=canonical_branches, runtime_config=config,
                                 partition_index=part_idx, total_partitions=total_parts,
+                                targeted_hints=targeted_hints,
                             )
 
                         with ThreadPoolExecutor(max_workers=min(3, total_parts)) as pool:
@@ -1251,7 +1585,8 @@ def process(vault, identifier, approvals=None, *, draft_sha=None, preserve_origi
                                                        evidence_items(parts, start + 1, stop),
                                                        preserve_original=preserve_original, standard=standard,
                                                        prior_branches=tuple(prior_branches), runtime_config=config,
-                                                       partition_index=part_idx, total_partitions=total_parts)
+                                                       partition_index=part_idx, total_partitions=total_parts,
+                                                       targeted_hints=targeted_hints)
                             groups.extend(portion)
                             reviews.append(reviewed)
                             for group in portion:

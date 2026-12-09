@@ -5,14 +5,19 @@ import ctypes
 from datetime import date, datetime
 import errno
 import hashlib
+from html.parser import HTMLParser
+import io
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import sqlite3
 import stat
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
+import zipfile
 import zlib
 from zoneinfo import ZoneInfo
 
@@ -20,7 +25,7 @@ from .library import RequestError
 from .filing import classify_article, is_generic_title
 from . import locations, storage
 
-SUPPORTED = {".docx", ".pdf", ".md", ".txt"}
+SUPPORTED = {".docx", ".pdf", ".md", ".txt", ".html", ".htm", ".pptx"}
 MAX_BYTES = 100 * 1024 * 1024
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 _DATED_STEM = re.compile(r"(\d{8}|\d{4}-\d{2}-\d{2}|\d{4}年\d{2}月\d{2}日)"
@@ -47,10 +52,12 @@ def source_bytes(path, *, dir_fd=None):
         return data
 
 
-def private_json(path, limit):
+def private_json(path, limit, *, mode=None):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         metadata = os.fstat(stream.fileno())
-        if not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid() or metadata.st_mode & 0o077:
+        if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
+                or metadata.st_mode & 0o077
+                or (mode is not None and stat.S_IMODE(metadata.st_mode) != mode)):
             raise ValueError("private_file_required")
         raw = stream.read(limit + 1)
         if len(raw) > limit:
@@ -138,6 +145,386 @@ def _order_pdf_blocks(items, page_width):
     return ordered
 
 
+class _HtmlUnitParser(HTMLParser):
+    """纯标准库 HTML 文本与表格提取器：剔除脚本样式，保留标题、段落与 Markdown 表格。"""
+
+    _SKIP_TAGS = frozenset({"script", "style", "noscript", "svg", "template", "iframe", "object"})
+    _HEADING_TAGS = {"h1": 1, "h2": 2, "h3": 3, "h4": 4, "h5": 5, "h6": 6}
+    _BLOCK_TAGS = frozenset({"p", "li", "blockquote", "pre", "dt", "dd", "div", "section", "article", "header", "aside", "figcaption"})
+
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.skip_depth = 0
+        self.in_title = False
+        self.title_buf = []
+        self.heading_level = 0
+        self.heading_buf = []
+        self.in_table = False
+        self.table_rows = []
+        self.current_row = None
+        self.current_cell = None
+        self.block_buf = []
+        self.parts = []
+        self._seq = 0
+
+    def _clean(self, buf):
+        return re.sub(r"[ \t\r\f\v]+", " ", "".join(buf)).strip()
+
+    def _flush_block(self):
+        if not self.block_buf:
+            return
+        lines = [re.sub(r"[ \t]+", " ", ln).strip() for ln in "".join(self.block_buf).splitlines()]
+        text = "\n".join(ln for ln in lines if ln).strip()
+        self.block_buf.clear()
+        if text:
+            self._seq += 1
+            self.parts.append(dict(kind="paragraph", text=text, locator={"html_block": self._seq}))
+
+    def handle_starttag(self, tag, attrs):
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self.skip_depth += 1
+            return
+        if self.skip_depth:
+            return
+        if t == "title":
+            self.in_title = True
+            return
+        if t in self._HEADING_TAGS and not self.in_table:
+            self._flush_block()
+            self.heading_level = self._HEADING_TAGS[t]
+            self.heading_buf.clear()
+            return
+        if t == "table":
+            self._flush_block()
+            self.in_table = True
+            self.table_rows = []
+            return
+        if self.in_table:
+            if t == "tr":
+                self.current_row = []
+            elif t in ("td", "th"):
+                if self.current_row is None:
+                    self.current_row = []
+                self.current_cell = []
+            elif t == "br" and self.current_cell is not None:
+                self.current_cell.append(" ")
+            return
+        if t == "br":
+            self.block_buf.append("\n")
+        elif t in self._BLOCK_TAGS:
+            self._flush_block()
+
+    def handle_endtag(self, tag):
+        t = tag.lower()
+        if t in self._SKIP_TAGS:
+            self.skip_depth = max(0, self.skip_depth - 1)
+            return
+        if self.skip_depth:
+            return
+        if t == "title":
+            self.in_title = False
+            return
+        if t in self._HEADING_TAGS and self.heading_level and not self.in_table:
+            txt = self._clean(self.heading_buf)
+            lvl = self.heading_level
+            self.heading_level = 0
+            self.heading_buf.clear()
+            if txt:
+                self._seq += 1
+                self.parts.append(dict(kind="heading", text=f"{'#' * lvl} {txt}", locator={"html_block": self._seq}))
+            return
+        if self.in_table:
+            if t in ("td", "th") and self.current_cell is not None:
+                if self.current_row is not None:
+                    self.current_row.append(self._clean(self.current_cell))
+                self.current_cell = None
+            elif t == "tr" and self.current_row is not None:
+                if any(c for c in self.current_row):
+                    self.table_rows.append(self.current_row)
+                self.current_row = None
+            elif t == "table":
+                self.in_table = False
+                md = _format_markdown_table(self.table_rows)
+                self.table_rows = []
+                if md:
+                    self._seq += 1
+                    self.parts.append(dict(kind="table", text=md, locator={"html_block": self._seq}))
+            return
+        if t in self._BLOCK_TAGS:
+            self._flush_block()
+
+    def handle_data(self, data):
+        if self.skip_depth or not data:
+            return
+        if self.in_title:
+            self.title_buf.append(data)
+        elif self.heading_level:
+            self.heading_buf.append(data)
+        elif self.in_table and self.current_cell is not None:
+            self.current_cell.append(data)
+        elif not self.in_table:
+            self.block_buf.append(data)
+
+    def finalize(self):
+        self._flush_block()
+        title = self._clean(self.title_buf)
+        if title:
+            has_top_h1 = any(p["kind"] == "heading" and p["text"].startswith("# ") for p in self.parts[:3])
+            if not has_top_h1:
+                self.parts.insert(0, dict(kind="heading", text=f"# {title}", locator={"html_block": 0}))
+        return self.parts
+
+
+def _extract_html_parts(data):
+    for enc in ("utf-8-sig", "gb18030"):
+        try:
+            html_text = data.decode(enc)
+            break
+        except UnicodeDecodeError:
+            html_text = None
+    if html_text is None:
+        html_text = data.decode("utf-8", errors="replace")
+    parser = _HtmlUnitParser()
+    parser.feed(html_text)
+    parser.close()
+    return parser.finalize()
+
+
+_PPTX_NS = {
+    "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+    "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+    "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+}
+_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_PPTX_MAX_XML_BYTES = 25 * 1024 * 1024
+_PPTX_MAX_ENTRY_BYTES = 4 * 1024 * 1024
+_PPTX_MAX_SLIDES = 500
+
+
+def _pptx_safe_target(base_dir, target):
+    """规范化 PPTX 关系目标路径并严格限制在 ppt/ 包内，防路径穿越。"""
+    raw = str(target or "").replace("\\", "/").strip()
+    if not raw or raw.startswith(("http://", "https://", "file:", "//")):
+        return None
+    joined = raw.lstrip("/") if raw.startswith("/") else f"{base_dir.rstrip('/')}/{raw}"
+    norm = posixpath.normpath(joined)
+    if norm.startswith("/") or norm.startswith("..") or not norm.startswith("ppt/"):
+        return None
+    return norm
+
+
+def _pptx_read_xml_bounded(archive, name, budget):
+    """有界读取 PPTX 内单个 XML 条目，防御 ZIP 压缩炸弹与伪造解压长度。"""
+    try:
+        info = archive.getinfo(name)
+    except KeyError:
+        raise RequestError("unsupported_file") from None
+    cap = min(_PPTX_MAX_ENTRY_BYTES, budget[0])
+    if info.file_size > _PPTX_MAX_ENTRY_BYTES or info.file_size > budget[0] or cap <= 0:
+        raise RequestError("unsupported_file")
+    with archive.open(info, "r") as stream:
+        raw = stream.read(cap + 1)
+    if len(raw) > cap:
+        raise RequestError("unsupported_file")
+    budget[0] -= len(raw)
+    return raw
+
+
+def _pptx_slide_order(archive, names, budget):
+    """依据 presentation.xml 及其关系文件恢复真实幻灯片顺序，缺失时按 slide 编号兜底。"""
+    ordered = []
+    if "ppt/presentation.xml" in names and "ppt/_rels/presentation.xml.rels" in names:
+        try:
+            rels_root = ET.fromstring(_pptx_read_xml_bounded(archive, "ppt/_rels/presentation.xml.rels", budget))
+            rel_map = {}
+            for rel in rels_root.findall(f"{{{_REL_NS}}}Relationship"):
+                rid = rel.attrib.get("Id", "")
+                target = rel.attrib.get("Target", "")
+                if rid and target:
+                    norm = _pptx_safe_target("ppt", target)
+                    if norm:
+                        rel_map[rid] = norm
+            pres_root = ET.fromstring(_pptx_read_xml_bounded(archive, "ppt/presentation.xml", budget))
+            rid_attr = f"{{{_PPTX_NS['r']}}}id"
+            for sld in pres_root.findall(".//p:sldIdLst/p:sldId", _PPTX_NS):
+                target = rel_map.get(sld.attrib.get(rid_attr, ""))
+                if target in names and target not in ordered:
+                    ordered.append(target)
+        except (ET.ParseError, KeyError, ValueError):
+            ordered = []
+    if not ordered:
+        slides = [n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)]
+        slides.sort(key=lambda n: int(re.search(r"slide(\d+)\.xml$", n).group(1)))
+        ordered = slides
+    if len(ordered) > _PPTX_MAX_SLIDES:
+        raise RequestError("unsupported_file")
+    return ordered
+
+
+def _pptx_notes_target(archive, slide_name, names, budget):
+    base = Path(slide_name).name
+    rels_name = f"ppt/slides/_rels/{base}.rels"
+    if rels_name not in names:
+        return None
+    try:
+        root = ET.fromstring(_pptx_read_xml_bounded(archive, rels_name, budget))
+    except (ET.ParseError, KeyError):
+        return None
+    for rel in root.findall(f"{{{_REL_NS}}}Relationship"):
+        if "notesSlide" in (rel.attrib.get("Type") or ""):
+            resolved = _pptx_safe_target("ppt/slides", rel.attrib.get("Target") or "")
+            if resolved and resolved in names:
+                return resolved
+    return None
+
+
+def _pptx_paragraph_text(p_elem):
+    chunks = []
+    for elem in p_elem.iter():
+        tag = elem.tag
+        if tag.endswith("}t") and elem.text:
+            chunks.append(elem.text)
+        elif tag.endswith("}br"):
+            chunks.append("\n")
+        elif tag.endswith("}tab"):
+            chunks.append(" ")
+    text = "".join(chunks)
+    lines = [re.sub(r"[ \t\r\f\v]+", " ", ln).strip() for ln in text.splitlines()]
+    return "\n".join(ln for ln in lines if ln).strip()
+
+
+def _extract_pptx_parts(data):
+    """纯标准库解析 PPTX：按展示顺序提取每页标题、文本框段落、Markdown 表格及演讲者备注。"""
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(data))
+    except (zipfile.BadZipFile, ValueError):
+        raise RequestError("unsupported_file") from None
+    parts, gaps = [], []
+    with zf as archive:
+        names = set(archive.namelist())
+        budget = [_PPTX_MAX_XML_BYTES]
+        slides = _pptx_slide_order(archive, names, budget)
+        if not slides:
+            raise RequestError("unsupported_file")
+        for slide_idx, slide_name in enumerate(slides, 1):
+            try:
+                root = ET.fromstring(_pptx_read_xml_bounded(archive, slide_name, budget))
+            except (ET.ParseError, KeyError):
+                gaps.append(f"第 {slide_idx} 页 XML 解析失败")
+                continue
+            slide_parts = []
+            block_seq = 0
+            # 1. 遍历页面内普通形状（标题与文本）和图形框架（表格）
+            for node in root.findall(".//p:spTree/*", _PPTX_NS):
+                local = node.tag.rsplit("}", 1)[-1]
+                if local == "sp":
+                    ph = node.find(".//p:nvSpPr/p:nvPr/p:ph", _PPTX_NS)
+                    ph_type = (ph.attrib.get("type") or "").lower() if ph is not None else ""
+                    if ph_type in {"sldnum", "dt", "ftr", "hdr"}:
+                        continue
+                    paras = [
+                        txt for txt in (_pptx_paragraph_text(p) for p in node.findall(".//p:txBody/a:p", _PPTX_NS))
+                        if txt
+                    ]
+                    if not paras:
+                        continue
+                    joined = "\n".join(paras)
+                    block_seq += 1
+                    if ph_type in {"title", "ctrtitle"}:
+                        slide_parts.append(dict(
+                            kind="heading",
+                            text=f"## 第 {slide_idx} 页：{joined.splitlines()[0]}",
+                            locator={"slide": slide_idx, "block": block_seq},
+                        ))
+                        if len(paras) > 1:
+                            block_seq += 1
+                            slide_parts.append(dict(
+                                kind="paragraph",
+                                text="\n".join(paras[1:]),
+                                locator={"slide": slide_idx, "block": block_seq},
+                            ))
+                    else:
+                        slide_parts.append(dict(
+                            kind="paragraph",
+                            text=joined,
+                            locator={"slide": slide_idx, "block": block_seq},
+                        ))
+                elif local == "graphicFrame":
+                    for tbl in node.findall(".//a:tbl", _PPTX_NS):
+                        rows = []
+                        for tr in tbl.findall("./a:tr", _PPTX_NS):
+                            cells = []
+                            for tc in tr.findall("./a:tc", _PPTX_NS):
+                                cell_lines = [
+                                    txt for txt in (_pptx_paragraph_text(p) for p in tc.findall(".//a:p", _PPTX_NS))
+                                    if txt
+                                ]
+                                cells.append(" ".join(cell_lines))
+                            if any(cells):
+                                rows.append(cells)
+                        md = _format_markdown_table(rows)
+                        if md:
+                            block_seq += 1
+                            slide_parts.append(dict(
+                                kind="table",
+                                text=md,
+                                locator={"slide": slide_idx, "block": block_seq},
+                            ))
+                elif local == "grpSp":
+                    # 组合图形中的文字（常见于流程图与产业结构图解）
+                    grp_lines = []
+                    for p in node.findall(".//a:p", _PPTX_NS):
+                        txt = _pptx_paragraph_text(p)
+                        if txt and txt not in grp_lines:
+                            grp_lines.append(txt)
+                    if grp_lines:
+                        block_seq += 1
+                        slide_parts.append(dict(
+                            kind="paragraph",
+                            text="\n".join(grp_lines),
+                            locator={"slide": slide_idx, "block": block_seq},
+                        ))
+
+            # 2. 提取演讲者备注
+            notes_target = _pptx_notes_target(archive, slide_name, names, budget)
+            if notes_target:
+                try:
+                    nroot = ET.fromstring(_pptx_read_xml_bounded(archive, notes_target, budget))
+                    note_lines = []
+                    for sp in nroot.findall(".//p:spTree/p:sp", _PPTX_NS):
+                        ph = sp.find(".//p:nvSpPr/p:nvPr/p:ph", _PPTX_NS)
+                        ph_type = (ph.attrib.get("type") or "").lower() if ph is not None else ""
+                        if ph_type in {"sldnum", "sldimg", "dt", "ftr", "hdr"}:
+                            continue
+                        for p in sp.findall(".//p:txBody/a:p", _PPTX_NS):
+                            txt = _pptx_paragraph_text(p)
+                            if txt and not re.fullmatch(r"\d+", txt):
+                                note_lines.append(txt)
+                    if note_lines:
+                        block_seq += 1
+                        slide_parts.append(dict(
+                            kind="paragraph",
+                            text="【演讲备注】" + "\n".join(note_lines),
+                            locator={"slide": slide_idx, "block": block_seq, "notes": True},
+                        ))
+                except (ET.ParseError, KeyError):
+                    pass
+
+            if slide_parts:
+                if slide_parts[0]["kind"] != "heading":
+                    slide_parts.insert(0, dict(
+                        kind="heading",
+                        text=f"## 第 {slide_idx} 页",
+                        locator={"slide": slide_idx, "block": 0},
+                    ))
+                parts.extend(slide_parts)
+            else:
+                gaps.append(f"第 {slide_idx} 页无可读文字（可能为纯图页）")
+    gaps.append("已提取 PPTX 幻灯片文字、表格与演讲备注，纯图版面仍可回看原件")
+    return parts, gaps
+
+
 def units(path, data, sha, db):
     rep = frozen(db, sha)
     if not rep and path.suffix.lower() == ".docx":
@@ -196,6 +583,10 @@ def units(path, data, sha, db):
                 if not ordered:
                     gaps.append(f"第 {n} 页需要 OCR")
             gaps.append("仅提取 PDF 文字，图表与版面仍需核对")
+    elif path.suffix.lower() in {".html", ".htm"}:
+        parts = _extract_html_parts(data)
+    elif path.suffix.lower() == ".pptx":
+        parts, gaps = _extract_pptx_parts(data)
     else:
         text = data.decode("utf-8-sig")
         offset = 0

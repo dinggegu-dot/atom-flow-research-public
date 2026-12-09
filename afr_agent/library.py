@@ -11,7 +11,10 @@ from . import locations
 
 
 class RequestError(ValueError):
-    pass
+    def __init__(self, code, *, detail=None):
+        super().__init__(code)
+        self.code = code
+        self.detail = detail
 
 
 def notes(vault: Path):

@@ -1,0 +1,101 @@
+"""从归档清单与固定原文读取历史迁移资料。"""
+
+from contextlib import ExitStack
+from dataclasses import dataclass
+import os
+from pathlib import PurePosixPath
+import re
+
+from . import locations
+from .intake import digest, private_json, source_bytes
+from .library import RequestError
+from .reading_canvas import PARAGRAPHS
+
+
+MANIFEST = ".afr/legacy-import-manifest.json"
+SOURCE_NAME = "固定原文.md"
+IDENTITY_KEYS = ("source_id", "snapshot", "version")
+UUID = re.compile(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}")
+ANCHOR = re.compile(r"^\^e(\d+)[ \t]*$", re.MULTILINE)
+DIRECTORY = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+
+@dataclass(frozen=True)
+class Article:
+    sha: str
+    title: str
+    path: str
+    parts: tuple[str, ...]
+
+
+def _fixed_note(vault, path):
+    # 逐层从已打开的目录读，避免祖先目录被换成软链后越出库边界。
+    with ExitStack() as stack:
+        fd = os.open(vault, DIRECTORY)
+        stack.callback(os.close, fd)
+        for name in path.parts[:-1]:
+            fd = os.open(name, DIRECTORY, dir_fd=fd)
+            stack.callback(os.close, fd)
+        return source_bytes(path.name, dir_fd=fd)
+
+
+def _source_path(relative):
+    if not isinstance(relative, str):
+        return None
+    path = PurePosixPath(relative)
+    if (path.as_posix() != relative or path.name != SOURCE_NAME
+            or not path.parts or path.parts[0] != locations.ARCHIVE_ROOT
+            or any(part in (".", "..") for part in path.parts)):
+        return None
+    return path if locations._folder(path.parent.as_posix()) is not None else None
+
+
+def load(vault):
+    """只读访问清单中的固定版本，标识绑定证据字节并可跨归档移动。"""
+    manifest = vault / MANIFEST
+    if manifest.parent.is_symlink():
+        return {}
+    try:
+        rows = private_json(manifest, 8 * 1024 * 1024)
+        mapping = locations.load(vault)
+    except (OSError, ValueError, RequestError):
+        return {}
+    if not isinstance(rows, list):
+        return {}
+
+    records = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("title"), str) or not row["title"].strip():
+            continue
+        identifiers = tuple(row.get(key) for key in IDENTITY_KEYS)
+        if not all(isinstance(key, str) and UUID.fullmatch(key) for key in identifiers):
+            continue
+        # 重复的固定版本身份无法唯一指向来源，忽略这些条目以避免靠清单顺序取舍。
+        records[identifiers] = None if identifiers in records else row
+
+    articles = {}
+    for identifiers, row in records.items():
+        if row is None:
+            continue
+        original = _source_path(row.get("source"))
+        if original is None:
+            continue
+        try:
+            path = _source_path(locations.resolve(original.as_posix(), mapping))
+            if path is None:
+                continue
+            raw = _fixed_note(vault, path)
+            text = raw.decode("utf-8").replace("\r\n", "\n")
+        except (OSError, ValueError, RequestError):
+            continue
+        blocks = list(PARAGRAPHS.finditer(text))
+        anchors = ANCHOR.findall(text)
+        if (not blocks or len(anchors) != len(blocks)
+                or any((block[1] or block[2]) != str(index) or block[4] != str(index)
+                       for index, block in enumerate(blocks, 1))
+                or any(anchor != str(index) for index, anchor in enumerate(anchors, 1))):
+            continue
+        sha = digest(("afr-legacy\0" + "\0".join(identifiers) + "\0").encode("ascii") + raw)
+        parts = tuple(block[3].strip("\n") for block in blocks)
+        articles[sha] = Article(sha, row["title"], path.as_posix(), parts)
+    return articles

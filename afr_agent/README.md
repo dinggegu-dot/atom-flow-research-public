@@ -197,6 +197,8 @@ PYTHONPATH = "/path/to/afr"
 
 接入后，除原有固定文章与历史研究问题工具（`list_articles`、`read_article`、`read_topic`、`search_questions`、`read_question`）外，还提供只读跨篇检索与状态工具：`search_articles`（跨篇检索标题、签发观点、卡片摘要与固定原文段落，带中英文实体别名与 `obsidian://` 链接）、`list_knowledge_topics`、`search_knowledge`、`read_knowledge_topic` 和 `get_workflow_status`（脱敏运行计数与并行策展进度），且 `read_topic` 首页同步返回已签发的摘要 `summary` 与结构化观点 `viewpoints`。除逐条 `sha256` 许可外，还支持双重门锁动态授权：命令行传 `--allow-signed` 且 `0600` 策略文件显式配置 `"allow_signed_articles": true` 时自动覆盖全库全部已签发文章（`phase=ready`）并实时跟随新入库文章；或传 `--new-articles` 且策略文件开启 `"allow_new_articles": true` 仅跟随基线之后新投放的文章。所有工具严格按当前会话对应目的地的审批范围过滤来源；若某知识主题包含未获本会话授权的历史来源，综合文案会自动脱敏并标记 `partial_scope: true`。旧问题版本可以按 `revision` 再读。`read_topic`、`read_knowledge_topic` 和 `read_discussion` 有 `next` 时带上其参数继续读取；超长引文给出固定出处和 `read_article` 参数。单篇获许可的资料损坏时，`list_articles` 在 `unavailable` 标出受影响版本。
 
+双重门锁开启时，`search_articles` 的 `all` 和 `source` 范围也读取已迁移的固定原文。结果标记 `legacy: true`，原文链接直接打开对应笔记或段落。用返回的 `sha256` 作为 `read_article` 的 `article_sha` 分页回读。此标识绑定迁移版本和固定原文字节，原文变化后需重新搜索。历史检索不会启动模型，也不会增加知识写入或实质研读授权。`get_workflow_status` 的 `legacy_articles` 单独统计可读历史条目。历史条目和签发版本的总数按库内记录计，可能与投放目录的去重数量不同。
+
 默认以只读服务启动。显式启用 `--allow-discussion-read` 可回读获准来源关联的讨论。确需让这个本机服务保存或修订讨论时，才启用 `--allow-write`。这是服务级授权，AFR 目前没有逐次确认回执。每次写入核对当前版本，保留已有版本和人工笔记。停用时停止监听及 MCP 会话，原件、笔记和已有白板可继续由 Obsidian 读取。
 
 ### 投放目录设备号改变时

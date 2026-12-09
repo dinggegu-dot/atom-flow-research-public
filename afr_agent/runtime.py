@@ -34,6 +34,9 @@ class Route:
     runtime: str = CODEX
     model: str | None = None
     effort: str | None = None
+    fallback_runtime: str | None = None
+    fallback_model: str | None = None
+    fallback_effort: str | None = None
 
     @property
     def destination(self):
@@ -58,17 +61,32 @@ class Route:
         return antigravity.configured_effort(self.resolved_model)
 
     @property
+    def fallback_route(self):
+        if self.fallback_runtime is None and self.fallback_model is None and self.fallback_effort is None:
+            return None
+        return Route(
+            runtime=self.fallback_runtime or self.runtime,
+            model=self.fallback_model,
+            effort=self.fallback_effort,
+        )
+
+    @property
     def is_default_codex(self):
-        return self.runtime == CODEX and self.model is None and self.effort is None
+        return (self.runtime == CODEX and self.model is None and self.effort is None
+                and self.fallback_route is None)
 
     def to_dict(self):
-        return {
+        data = {
             "runtime": self.runtime,
             "destination": self.destination,
             "harness": self.harness,
             "model": self.resolved_model,
             "effort": self.resolved_effort,
         }
+        fb = self.fallback_route
+        if fb is not None:
+            data["fallback"] = fb.to_dict()
+        return data
 
 
 @dataclass(frozen=True)
@@ -85,7 +103,24 @@ class RuntimeConfig:
         return self.default
 
     def required_destinations(self, roles=ROLES):
-        return frozenset(self.for_role(role).destination for role in roles)
+        dests = set()
+        for role in roles:
+            route = self.for_role(role)
+            dests.add(route.destination)
+            fb = route.fallback_route
+            if fb is not None:
+                dests.add(fb.destination)
+        return frozenset(dests)
+
+    def resolve_for_role(self, role, *, min_five_hour_pct=10):
+        """按本机实时额度状态解析角色路由：主池 5h 额度低于阈值且配置了备用池时平滑切换至备用池。"""
+        route = self.for_role(role)
+        fb = route.fallback_route
+        if fb is None or route.runtime != ANTIGRAVITY:
+            return route
+        if antigravity.should_failover_model(route.resolved_model, min_five_hour_pct=min_five_hour_pct):
+            return fb
+        return route
 
     def is_default_codex(self, roles=ROLES):
         return all(self.for_role(role).is_default_codex for role in roles)
@@ -132,10 +167,10 @@ def _validate_route(route, *, error_code="invalid_model_config"):
     return route
 
 
-def _parse_route_dict(raw, *, fallback_runtime=CODEX, error_code="invalid_model_config"):
+def _parse_route_dict(raw, *, fallback_runtime=CODEX, error_code="invalid_model_config", allow_fallback=True):
     if not isinstance(raw, dict):
         raise RequestError(error_code)
-    allowed_keys = {"runtime", "model", "effort"}
+    allowed_keys = {"runtime", "model", "effort", "fallback"} if allow_fallback else {"runtime", "model", "effort"}
     if not raw or set(raw) - allowed_keys:
         raise RequestError(error_code)
     runtime_name = raw.get("runtime", fallback_runtime)
@@ -152,7 +187,17 @@ def _parse_route_dict(raw, *, fallback_runtime=CODEX, error_code="invalid_model_
         if not isinstance(effort, str) or not effort.strip():
             raise RequestError(error_code)
         effort = effort.strip().lower()
-    return _validate_route(Route(runtime=runtime_name, model=model, effort=effort), error_code=error_code)
+    fb_runtime = fb_model = fb_effort = None
+    if allow_fallback and "fallback" in raw and raw["fallback"] is not None:
+        fb = _parse_route_dict(raw["fallback"], fallback_runtime=runtime_name, error_code=error_code, allow_fallback=False)
+        fb_runtime, fb_model, fb_effort = fb.runtime, fb.model, fb.effort
+    return _validate_route(
+        Route(
+            runtime=runtime_name, model=model, effort=effort,
+            fallback_runtime=fb_runtime, fallback_model=fb_model, fallback_effort=fb_effort,
+        ),
+        error_code=error_code,
+    )
 
 
 def _check_config_isolation(path, *, vault=None, inbox=None):
