@@ -292,7 +292,26 @@ def _read_finance_context(groups: list[frozenset[str]], *, finance_dir: Path | N
         try:
             with contextlib.closing(storage.connect(mkt_path, readonly=True)) as conn:
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                if "sw_daily" in tables:
+                if "sector_flow_snapshot" in tables:
+                    latest_row = conn.execute("SELECT MAX(trade_date) FROM sector_flow_snapshot").fetchone()
+                    latest_dt = latest_row[0] if latest_row and latest_row[0] else ""
+                    if latest_dt:
+                        for code, nm, pct_chg, net_amt, net_rate in conn.execute(
+                            "SELECT ts_code, name, pct_change, net_amount, net_rate FROM sector_flow_snapshot WHERE trade_date=?",
+                            (latest_dt,),
+                        ):
+                            if _score_groups(str(nm or "").casefold(), groups)[0] > 0:
+                                sw2_hit.append({
+                                    "ts_code": code,
+                                    "name": nm,
+                                    "trade_date": latest_dt,
+                                    "pct_change": pct_chg,
+                                    "net_amount": net_amt,
+                                    "net_rate": net_rate,
+                                })
+                                if len(sw2_hit) >= 6:
+                                    break
+                elif "sw_daily" in tables:
                     latest_row = conn.execute("SELECT MAX(trade_date) FROM sw_daily").fetchone()
                     latest_dt = latest_row[0] if latest_row and latest_row[0] else ""
                     if latest_dt:
