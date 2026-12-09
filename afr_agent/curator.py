@@ -1015,6 +1015,8 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
 
                 def _run_propose_loop(active_route, warm_enabled):
                     nonlocal raw_updates
+                    # 进入暖会话前先校验目标目的地版本授权，防止未授权目的地拉起子进程。
+                    authorized_versions(active_route.destination)
                     session_ctx = (
                         antigravity.AntigravitySession(
                             CURATOR_TURN_SCHEMA,
@@ -1143,6 +1145,7 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
                     if runner is None and fb is not None and fb != propose_route and str(exc) in ("antigravity_rate_limited", "antigravity_unavailable"):
                         tool_history.clear()
                         turn_timings.clear()
+                        raw_updates = []
                         _run_propose_loop(fb, fb.runtime == runtime.ANTIGRAVITY and os.environ.get("AFR_DISABLE_WARM_SESSION", "").strip().lower() not in {"1", "true", "yes"})
                     else:
                         raise

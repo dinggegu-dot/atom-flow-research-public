@@ -467,6 +467,7 @@ class AntigravitySession:
         self._stderr_buf = bytearray()
         self._events = deque()
         self._stdout_open = True
+        self._stdin_broken = False
         self._session_id = None
         self._expected_models = set()
         self.resolved_model = None
@@ -600,6 +601,7 @@ class AntigravitySession:
                     continue
                 except BrokenPipeError:
                     self._sel.unregister(self._proc.stdin)
+                    self._stdin_broken = True
                     write_state[1] = len(view)
                     continue
                 write_state[1] += written
@@ -624,13 +626,22 @@ class AntigravitySession:
 
     def send_turn(self, prompt_text, *, timeout=None):
         """在已打开的暖会话上发送一轮用户消息并接收结构化结果（保留上下文与 KV Cache）。"""
+        if self._stdin_broken or self._proc is None or self._proc.stdin is None or self._proc.stdin.closed:
+            _fail_with_context(self._proc, stage="stream", stderr_buf=self._stderr_buf, log_path=self._log_path, reason="stdin_broken")
         turn_timeout = self.timeout if timeout is None else timeout
         deadline = time.monotonic() + turn_timeout
         packet = (json.dumps({"event": "user", "message": {"content": prompt_text}}, ensure_ascii=False) + "\n").encode("utf-8")
         write_state = [memoryview(packet), 0]
         self._sel.register(self._proc.stdin, selectors.EVENT_WRITE, "stdin")
-        while write_state[1] < len(packet):
-            self._pump(deadline, write_state)
+        try:
+            while write_state[1] < len(packet):
+                self._pump(deadline, write_state)
+        finally:
+            if self._sel is not None:
+                try:
+                    self._sel.unregister(self._proc.stdin)
+                except (KeyError, ValueError, OSError):
+                    pass
         while True:
             event = self._next_event(deadline)
             if event is None:
@@ -673,17 +684,23 @@ class AntigravitySession:
                 pass
             self._sel = None
         if self._proc is not None:
-            for stream in (self._proc.stdin, self._proc.stdout, self._proc.stderr):
-                if stream is not None and not stream.closed:
-                    try:
-                        stream.close()
-                    except OSError:
-                        pass
+            # 先关闭 stdin 发送干净 EOF，等待子进程优雅退出，再关闭 stdout/stderr 避免 SIGPIPE
+            if self._proc.stdin is not None and not self._proc.stdin.closed:
+                try:
+                    self._proc.stdin.close()
+                except OSError:
+                    pass
             if self._proc.poll() is None:
                 try:
                     self._proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     _terminate_process_group(self._proc)
+            for stream in (self._proc.stdout, self._proc.stderr):
+                if stream is not None and not stream.closed:
+                    try:
+                        stream.close()
+                    except OSError:
+                        pass
             self._proc = None
         if self._tempdir is not None:
             try:

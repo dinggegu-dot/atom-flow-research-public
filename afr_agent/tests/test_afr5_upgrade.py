@@ -407,7 +407,7 @@ class Afr5UpgradeTests(unittest.TestCase):
                              (fast_index._tokenize_for_fts("行星滚柱丝杠 小批量定点"), sha))
                 conn.commit()
 
-            # 模拟 61580 回写到 .afr/finance-feedback.sqlite（TOPS 来源胜率 + ★我的研判 + 历史证伪警示）
+            # 模拟下游金融研究中枢回写到 .afr/finance-feedback.sqlite（TOPS 来源胜率 + ★我的研判 + 历史证伪警示）
             with sqlite3.connect(str(vault / fast_index.FEEDBACK_DB_PATH)) as fb:
                 fb.executescript("""
                     CREATE TABLE source_feedback (
@@ -434,7 +434,7 @@ class Afr5UpgradeTests(unittest.TestCase):
                 )
                 fb.commit()
 
-            # 模拟 61580 黑板数据
+            # 模拟下游金融研究中枢黑板数据
             with sqlite3.connect(str(fin_dir / "v05-chains-blackboard.sqlite3")) as bb:
                 bb.executescript("""
                     CREATE TABLE sector_chains (sector_id TEXT PRIMARY KEY, name TEXT, summary TEXT, primary_contradiction TEXT, afr_query TEXT);
@@ -448,10 +448,10 @@ class Afr5UpgradeTests(unittest.TestCase):
 
             # 同步 6 路出箱（含 events-outbox.sqlite）
             stamp = fast_index.refresh_all_outputs(vault, frozenset({sha}))
-            self.assertEqual(stamp["schema"], "afr50-outputs-v3")
+            self.assertEqual(stamp["schema"], "afr50-outputs-v4")
             self.assertTrue((vault / fast_index.EVENTS_OUTBOX_PATH).is_file())
 
-            # build_research_pack 必须返回来源胜率徽章、分区 ★我的研判、证伪警示与 61580 行业上下文
+            # build_research_pack 必须返回来源胜率徽章、分区 ★我的研判、证伪警示与下游行业上下文
             pack = fast_index.build_research_pack(
                 vault, frozenset({sha}), "行星滚柱丝杠",
                 include_finance_context=True, finance_dir=fin_dir,
@@ -554,6 +554,147 @@ class Afr5UpgradeTests(unittest.TestCase):
             self.assertEqual(res["topics"], 1)
             self.assertEqual(len(turns_sent), 2)
             self.assertIn("<TOOL_RESULTS_JSON>", turns_sent[1])
+
+    def test_audit_p0_multi_ref_signal_mcp_gates_and_pptx_zip_safety(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            vault = root / "vault"
+            (vault / ".afr").mkdir(parents=True)
+            sha_ok = "a" * 64
+            sha_secret = "b" * 64
+
+            # 1) 7 条事件的主题：最早第 1 条为未授权 sha_secret，后 6 条为 sha_ok -> 必须被 list_logic_signals 与 events-outbox 拦截
+            events = [
+                {
+                    "id": "e-" + "0" * 24, "sha256": sha_secret, "topic_id": 1, "evidence_number": 1,
+                    "date": "2026-12-01", "relation": "新增", "kind": "事实", "origin": "私密源",
+                    "headline": "私密初始结论", "claim": "私密初始结论", "quote": "q0",
+                    "source_path": "资料档案/私密/固定原文.md#^e1",
+                }
+            ]
+            for i in range(1, 7):
+                events.append({
+                    "id": "e-" + str(i) * 24, "sha256": sha_ok, "topic_id": 1, "evidence_number": i,
+                    "date": f"2026-12-0{i + 1}", "relation": "补充", "kind": "事实", "origin": "公开源",
+                    "headline": f"公开进展{i}", "claim": f"公开进展{i}", "quote": f"q{i}",
+                    "source_path": f"资料档案/公开/固定原文.md#^e{i}",
+                })
+            state = {
+                "contract": "knowledge-summary-v1", "projections": {}, "batches": {},
+                "topics": {
+                    "k-multi7": {
+                        "object": "特种变压器", "dimension": "出海进度", "category": "energy-grid",
+                        "events": events,
+                    }
+                },
+            }
+            ledger_dir = vault / knowledge.STATE
+            ledger_dir.mkdir(parents=True, exist_ok=True)
+            (ledger_dir / "ledger.json").write_text(json.dumps(state, ensure_ascii=False), encoding="utf-8")
+            fast_index.sync_signals_from_ledger(vault)
+            fast_index.sync_finance_events(vault)
+
+            # 仅授权 sha_ok 时，绝不能透出含 sha_secret 历史事件的主题信号
+            self.assertEqual(fast_index.list_logic_signals(vault, frozenset({sha_ok}))["count"], 0)
+            self.assertEqual(fast_index.list_logic_signals(vault, frozenset({sha_ok, sha_secret}))["count"], 1)
+            with sqlite3.connect(str(vault / fast_index.EVENTS_OUTBOX_PATH)) as econ:
+                req_json = econ.execute(
+                    "SELECT required_shas_json FROM finance_events WHERE event_kind='chain_evidence'"
+                ).fetchone()[0]
+            self.assertEqual(set(json.loads(req_json)), {sha_ok, sha_secret})
+
+            # 2) list_human_reviews 只读零建库 + MCP 绝不凭 allow_signed 旁路泄密 + approve_human 状态守卫
+            empty_vault = root / "empty_vault"
+            empty_vault.mkdir()
+            self.assertEqual(workflow.list_human_reviews(empty_vault)["count"], 0)
+            self.assertFalse((empty_vault / ".afr/workflow.sqlite").exists())
+
+            with workflow.database(vault) as db, db:
+                db.execute(
+                    "INSERT INTO workflow(sha256, folder, admitted, phase, error, attempts) VALUES (?,?,100,'admitted','review_requires_human',1)",
+                    (sha_secret, "资料档案/私密"),
+                )
+                db.execute(
+                    "INSERT INTO workflow(sha256, folder, admitted, phase, error, attempts) VALUES (?,?,101,'admitted','local_only',0)",
+                    (sha_ok, "资料档案/公开"),
+                )
+            # 非 review_requires_human 状态的文档严禁通过 approve_human 绕过校读
+            with self.assertRaises(RequestError) as cm_state:
+                workflow.approve_human(vault, sha_ok, confirm=True, note="尝试越权")
+            self.assertEqual(str(cm_state.exception), "not_human_review")
+
+            policy = root / "mcp-policy.json"
+            policy.write_text(json.dumps({
+                "destination": "OpenAI Codex",
+                "allow_signed_articles": True,
+                "sha256": [sha_ok],
+            }), encoding="utf-8")
+            policy.chmod(0o600)
+            tools = mcp.ResearchTools(vault, policy, allow_signed=True)
+            hr_res = tools.call("list_human_reviews", {})
+            self.assertEqual(hr_res["count"], 0)
+
+            # 3) MCP build_research_pack 默认不泄露私密 finance-feedback 或 finance_context
+            with sqlite3.connect(str(vault / fast_index.FEEDBACK_DB_PATH)) as fb:
+                fb.executescript("""
+                    CREATE TABLE verified_syntheses (
+                        view_id TEXT PRIMARY KEY, asof_date TEXT, title TEXT, speaker TEXT, market_stance TEXT,
+                        position_bias TEXT, sectors_json TEXT, key_takeaways_json TEXT, parent_view_id TEXT, updated_at TEXT
+                    );
+                    CREATE TABLE scored_claims_log (
+                        claim_id TEXT PRIMARY KEY, source_org TEXT, theme TEXT, debate_topic TEXT, thesis TEXT,
+                        verify_status TEXT, realized_excess_pct REAL, verify_note TEXT, due_date TEXT, verified_at TEXT,
+                        source_sha256 TEXT
+                    );
+                """)
+                fb.execute(
+                    "INSERT INTO verified_syntheses VALUES ('s-priv', '2026-12-08', '特高压私密定稿', '我的研判', '谨慎', '轻仓', '[]', '[]', '', '2026-12-08')"
+                )
+                fb.execute(
+                    "INSERT INTO scored_claims_log VALUES ('c-sec', '私密券商', '特高压', '特高压', '特高压预期证伪', 'verified_miss', -10.0, '误判', '2026-12-01', '2026-12-02', ?)",
+                    (sha_secret,),
+                )
+                fb.commit()
+            pack_mcp = tools.call("build_research_pack", {"query": "特高压", "include_finance_context": True})
+            self.assertEqual(pack_mcp["my_verified_synthesis"], [])
+            self.assertEqual(pack_mcp["falsified_pitfalls"], [])
+            self.assertNotIn("finance_context", pack_mcp)
+
+            # 即使开启 include_finance_feedback=True，来源为未授权 sha_secret 的证伪警示也不得透出
+            pack_direct = fast_index.build_research_pack(
+                vault, frozenset({sha_ok}), "特高压", include_finance_feedback=True,
+            )
+            self.assertEqual(len(pack_direct["my_verified_synthesis"]), 1)
+            self.assertEqual(pack_direct["falsified_pitfalls"], [])
+
+            # 4) PPTX ZIP 炸弹与路径穿越防护
+            bomb_buf = io.BytesIO()
+            with zipfile.ZipFile(bomb_buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                zf.writestr("ppt/slides/slide1.xml", "<a/>" + (" " * (intake._PPTX_MAX_ENTRY_BYTES + 1024)))
+            with self.assertRaises(RequestError) as cm_bomb:
+                intake._extract_pptx_parts(bomb_buf.getvalue())
+            self.assertEqual(str(cm_bomb.exception), "unsupported_file")
+            self.assertIsNone(intake._pptx_safe_target("ppt/slides", "../../etc/passwd"))
+
+            # 5) 日期正则防误匹配 + 纯历史年份过滤 + 确定性 claim_id
+            self.assertEqual(
+                fast_index._infer_claim_due_date("2026年6月15亿元订单，2025年3月15日已签约，预计2027Q2交付", "2026-12-08"),
+                "2027-06-30",
+            )
+            self.assertEqual(semantic._normalize_date_str("2026年2月31日"), "2026年2月31日")
+            self.assertEqual(semantic._normalize_date_str("2026年2月28日"), "2026-02-28")
+
+            # 6) entities 显式路径不污染默认快照且股票简称不膨胀 cjk_aliases
+            tax_a = root / "tax_a.json"
+            tax_b = root / "tax_b.json"
+            tax_a.write_text(json.dumps({"stock_name_to_code": {"甲公司测试": "600001.SH"}}, ensure_ascii=False), encoding="utf-8")
+            tax_b.write_text(json.dumps({"stock_name_to_code": {"乙公司测试": "600002.SZ"}}, ensure_ascii=False), encoding="utf-8")
+            with patch.dict(os.environ, {"AFR_SHARED_TAXONOMY_PATH": str(tax_a)}):
+                self.assertEqual(entities.lookup_stock_code("甲公司测试"), "600001.SH")
+                self.assertEqual(entities.lookup_stock_code("乙公司测试", path=tax_b), "600002.SZ")
+                # 默认路径缓存未被 tax_b 污染
+                self.assertEqual(entities.lookup_stock_code("甲公司测试"), "600001.SH")
+                self.assertEqual(entities.lookup_stock_code("乙公司测试"), "")
 
 
 if __name__ == "__main__":

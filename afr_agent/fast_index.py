@@ -29,7 +29,7 @@ TECH_OUTBOX_PATH = ".afr/tech-insights.sqlite"
 EVENTS_OUTBOX_PATH = ".afr/events-outbox.sqlite"
 FEEDBACK_DB_PATH = ".afr/finance-feedback.sqlite"
 OUTPUTS_STAMP_PATH = ".afr/outputs-refresh.json"
-INDEX_SCHEMA_VERSION = "afr-fast-index-v2"
+INDEX_SCHEMA_VERSION = "afr-fast-index-v3"
 
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_TOKEN = re.compile(r"[a-z0-9][a-z0-9._+-]{0,31}")
@@ -144,7 +144,7 @@ def _infer_pfboec_stage(stage: str = "", text: str = "") -> str:
 
 
 def _read_finance_feedback(vault: Path) -> dict:
-    """只读读取下游 61580 回写的脱敏验证回执（TOPS 来源胜率、★我的已核验研判、证伪警示）。"""
+    """只读读取下游金融研究中枢回写的脱敏验证回执（TOPS 来源胜率、★我的已核验研判、证伪警示）。"""
     fb_path = inside(vault, FEEDBACK_DB_PATH)
     empty = {"sources": {}, "syntheses": [], "falsified": []}
     if not fb_path.is_file():
@@ -202,11 +202,13 @@ def _read_finance_feedback(vault: Path) -> dict:
                         "updated_at": str(row[9] or ""),
                     })
             if "scored_claims_log" in tables:
+                sc_cols = {r[1] for r in conn.execute("PRAGMA table_info(scored_claims_log)")}
+                sha_sel = "source_sha256" if "source_sha256" in sc_cols else "''"
                 for row in conn.execute(
-                    "SELECT claim_id, source_org, theme, debate_topic, thesis, verify_status, "
-                    "realized_excess_pct, verify_note, due_date, verified_at "
+                    f"SELECT claim_id, source_org, theme, debate_topic, thesis, verify_status, "
+                    f"realized_excess_pct, verify_note, due_date, verified_at, {sha_sel} "
                     "FROM scored_claims_log WHERE verify_status IN ('verified_miss', 'invalidated') "
-                    "ORDER BY verified_at DESC LIMIT 40"
+                    "ORDER BY verified_at DESC LIMIT 60"
                 ):
                     falsified.append({
                         "claim_id": str(row[0] or ""),
@@ -219,6 +221,7 @@ def _read_finance_feedback(vault: Path) -> dict:
                         "verify_note": str(row[7] or ""),
                         "due_date": str(row[8] or ""),
                         "verified_at": str(row[9] or ""),
+                        "source_sha256": str(row[10] or ""),
                     })
     except (OSError, ValueError, sqlite3.Error):
         return empty
@@ -235,7 +238,12 @@ def _match_source_record(speaker: str, title: str, feedback_sources: dict[str, d
     return None
 
 
-def _read_finance_context(groups: list[frozenset[str]], *, finance_dir: Path | None = None) -> dict:
+def _read_finance_context(
+    groups: list[frozenset[str]],
+    *,
+    finance_dir: Path | None = None,
+    allowed_signed: set[str] | frozenset[str] | None = None,
+) -> dict:
     """只读读取本机金融研究中枢快照（动态产业链、SW2 行业动量与活跃路标），未挂载时优雅降级。"""
     target_dir = finance_dir
     if target_dir is None:
@@ -339,9 +347,14 @@ def _read_finance_context(groups: list[frozenset[str]], *, finance_dir: Path | N
             with contextlib.closing(storage.connect(ws_path, readonly=True)) as conn:
                 tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
                 if "afr_claims" in tables:
-                    for cid, ttl, org, th, thesis, due, vst in conn.execute(
-                        "SELECT id, title, source_org, theme, thesis, due_date, verify_status FROM afr_claims ORDER BY seq DESC LIMIT 80"
+                    ac_cols = {r[1] for r in conn.execute("PRAGMA table_info(afr_claims)")}
+                    sha_sel = "source_sha256" if "source_sha256" in ac_cols else "''"
+                    for cid, ttl, org, th, thesis, due, vst, src_sha in conn.execute(
+                        f"SELECT id, title, source_org, theme, thesis, due_date, verify_status, {sha_sel} "
+                        "FROM afr_claims ORDER BY seq DESC LIMIT 80"
                     ):
+                        if src_sha and allowed_signed is not None and src_sha not in allowed_signed:
+                            continue
                         if _score_groups(f"{ttl} {th} {thesis}".casefold(), groups)[0] > 0:
                             signposts_hit.append({
                                 "id": cid,
@@ -377,9 +390,17 @@ def _infer_stage_level(stage: str = "", text: str = "") -> str:
 def _stat_sig(path: Path) -> str:
     try:
         st = path.stat()
-        return f"{st.st_mtime_ns}:{st.st_size}"
+        base = f"{st.st_mtime_ns}:{st.st_size}"
     except OSError:
         return "missing"
+    if path.suffix.lower() in (".sqlite", ".sqlite3", ".db"):
+        wal = Path(f"{path}-wal")
+        try:
+            wst = wal.stat()
+            return f"{base}|wal:{wst.st_mtime_ns}:{wst.st_size}"
+        except OSError:
+            pass
+    return base
 
 
 def _compute_fingerprint(vault: Path, versions: frozenset[str], legacy_articles: dict | None) -> str:
@@ -390,6 +411,7 @@ def _compute_fingerprint(vault: Path, versions: frozenset[str], legacy_articles:
         "ledger": _stat_sig(inside(vault, f"{knowledge.STATE}/ledger.json")),
         "legacy_manifest": _stat_sig(inside(vault, ".afr/legacy-import-manifest.json")),
         "locations": _stat_sig(inside(vault, ".afr/article-locations.json")),
+        "taxonomy": _stat_sig(entities.shared_taxonomy_path()),
         "signed_count": len(versions),
         "signed_hash": hashlib.sha256(",".join(sorted(versions)).encode("ascii")).hexdigest()[:16],
         "legacy_count": len(legacy_shas),
@@ -487,6 +509,8 @@ def _rebuild_articles_and_topics(
     vault: Path,
     versions: frozenset[str],
     legacy_articles: dict | None,
+    *,
+    force_reindex: bool = False,
 ) -> None:
     """增量同步已获准文章、历史固定原文与知识账本到 SQLite FTS5 派生缓存。"""
     existing_rows = {
@@ -518,8 +542,8 @@ def _rebuild_articles_and_topics(
             plan = None
 
         cached = existing_rows.get(sha)
-        # 如果已索引且标题/路径/状态无变化，且如果是 reviewed 则检查是否已有 viewpoints
-        if cached == (title, source_path, 0):
+        # 如果已索引且标题/路径/状态无变化，且非 schema/词表升级全量回填，跳过重插
+        if not force_reindex and cached == (title, source_path, 0):
             has_vp = conn.execute("SELECT 1 FROM viewpoints WHERE sha256=? LIMIT 1", (sha,)).fetchone()
             if state != "reviewed" or has_vp is not None:
                 continue
@@ -747,15 +771,29 @@ def ensure_index(
             pass
 
     # 需要增量构建或更新；若目录只读则回退内存库，保证绝不阻塞查询
+    conn = None
     try:
         db_path.parent.mkdir(parents=True, exist_ok=True)
         conn = storage.connect(db_path, readonly=False)
         _init_index_schema(conn)
+        tax_sig = _stat_sig(entities.shared_taxonomy_path())
+        force_reindex = (
+            _read_meta(conn, "schema_version") != INDEX_SCHEMA_VERSION
+            or _read_meta(conn, "taxonomy_sig") != tax_sig
+        )
         with conn:
-            _rebuild_articles_and_topics(conn, vault, versions, legacy_articles)
+            _rebuild_articles_and_topics(conn, vault, versions, legacy_articles, force_reindex=force_reindex)
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('fingerprint', ?)",
                 (fp,),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('schema_version', ?)",
+                (INDEX_SCHEMA_VERSION,),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('taxonomy_sig', ?)",
+                (tax_sig,),
             )
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('updated_at', ?)",
@@ -763,9 +801,14 @@ def ensure_index(
             )
         return conn, False
     except (OSError, sqlite3.Error):
+        if conn is not None:
+            try:
+                conn.close()
+            except sqlite3.Error:
+                pass
         mem = sqlite3.connect(":memory:")
         _init_index_schema(mem)
-        _rebuild_articles_and_topics(mem, vault, versions, legacy_articles)
+        _rebuild_articles_and_topics(mem, vault, versions, legacy_articles, force_reindex=True)
         return mem, False
 
 
@@ -796,10 +839,11 @@ def build_research_pack(
     limit_topics: int = 6,
     limit_articles: int = 8,
     limit_passages: int = 10,
+    include_finance_feedback: bool | None = None,
     include_finance_context: bool = False,
     finance_dir: Path | None = None,
 ) -> dict:
-    """一次调用完成跨知识库 + 签发观点 + 全文 + 历史来源胜率 + ★我的研判 + 可选金融中枢快照的毫秒级综合研究包组装。"""
+    """一次调用完成跨知识库 + 签发观点 + 全文 + 可选金融验证反馈与行情快照的毫秒级综合研究包组装。"""
     t0 = time.perf_counter()
     groups = entities.query_groups(query)
     if not groups:
@@ -814,7 +858,12 @@ def build_research_pack(
     allowed_signed = set(versions)
     allowed_all = allowed_signed | set(legacy_map.keys())
     expanded_terms = sorted({alias for group in groups for alias in group})[:24]
-    feedback = _read_finance_feedback(vault)
+    feedback_enabled = (
+        bool(include_finance_context or finance_dir is not None)
+        if include_finance_feedback is None
+        else bool(include_finance_feedback)
+    )
+    feedback = _read_finance_feedback(vault) if feedback_enabled else {"sources": {}, "syntheses": [], "falsified": []}
     feedback_sources = feedback["sources"]
 
     fts_tokens = _query_fts_terms(groups)
@@ -1204,6 +1253,9 @@ def build_research_pack(
                 break
     falsified_pitfalls = []
     for pit in feedback["falsified"]:
+        src_sha = str(pit.get("source_sha256") or "")
+        if src_sha and src_sha not in allowed_signed:
+            continue
         hay = f"{pit.get('theme', '')} {pit.get('debate_topic', '')} {pit.get('thesis', '')} {pit.get('verify_note', '')}".casefold()
         if _score_groups(hay, groups)[0] > 0:
             falsified_pitfalls.append(pit)
@@ -1239,7 +1291,9 @@ def build_research_pack(
         ),
     }
     if include_finance_context or finance_dir is not None:
-        pack["finance_context"] = _read_finance_context(groups, finance_dir=finance_dir)
+        pack["finance_context"] = _read_finance_context(
+            groups, finance_dir=finance_dir, allowed_signed=allowed_signed,
+        )
     return pack
 
 
@@ -1263,12 +1317,16 @@ def _init_outbox_schema(conn: sqlite3.Connection) -> None:
             headline_short TEXT NOT NULL,
             sanitized_keywords_json TEXT NOT NULL,
             evidence_refs_json TEXT NOT NULL,
+            required_shas_json TEXT NOT NULL DEFAULT '[]',
             created_at TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_outbox_created ON signals_outbox(created_at DESC);
         CREATE INDEX IF NOT EXISTS idx_outbox_category ON signals_outbox(category);
         """
     )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(signals_outbox)")}
+    if "required_shas_json" not in cols:
+        conn.execute("ALTER TABLE signals_outbox ADD COLUMN required_shas_json TEXT NOT NULL DEFAULT '[]'")
 
 
 def _extract_sanitized_keywords(topic: dict, events: list[dict]) -> list[str]:
@@ -1391,6 +1449,15 @@ def emit_topic_signals(vault: Path, state: dict, topic_ids: list[str] | set[str]
                 latest = events[-1]
                 ev_type = _classify_logic_event_type(latest, events)
 
+                required_sha_set: set[str] = set()
+                for ev in events:
+                    s_val = ev.get("sha256")
+                    if isinstance(s_val, str) and s_val.strip():
+                        required_sha_set.add(s_val.strip())
+                    for extra in ev.get("evidence_links") or ():
+                        if isinstance(extra, dict) and isinstance(extra.get("sha256"), str) and extra["sha256"].strip():
+                            required_sha_set.add(extra["sha256"].strip())
+                required_shas = sorted(required_sha_set)
                 evidence_refs = [
                     {
                         "sha256": ev["sha256"],
@@ -1398,8 +1465,10 @@ def emit_topic_signals(vault: Path, state: dict, topic_ids: list[str] | set[str]
                         "evidence_number": ev.get("evidence_number", 1),
                     }
                     for ev in events[-6:]
-                    if isinstance(ev.get("sha256"), str)
+                    if isinstance(ev.get("sha256"), str) and ev.get("sha256").strip()
                 ]
+                if not required_shas:
+                    continue
                 keywords = _extract_sanitized_keywords(topic, events)
                 category = knowledge._category(topic)
                 obj_name = str(topic.get("object", ""))[:60]
@@ -1415,8 +1484,9 @@ def emit_topic_signals(vault: Path, state: dict, topic_ids: list[str] | set[str]
                 conn.execute(
                     """INSERT OR REPLACE INTO signals_outbox
                        (signal_id, topic_id, event_type, category, object_name, dimension,
-                        source_date, headline_short, sanitized_keywords_json, evidence_refs_json, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        source_date, headline_short, sanitized_keywords_json, evidence_refs_json,
+                        required_shas_json, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
                         signal_id,
                         tid,
@@ -1428,6 +1498,7 @@ def emit_topic_signals(vault: Path, state: dict, topic_ids: list[str] | set[str]
                         headline_short,
                         json.dumps(keywords, ensure_ascii=False),
                         json.dumps(evidence_refs, ensure_ascii=False),
+                        json.dumps(required_shas, ensure_ascii=False),
                         now_iso,
                     ),
                 )
@@ -1471,28 +1542,33 @@ def list_logic_signals(
     allowed = set(versions)
     signals: list[dict] = []
     with contextlib.closing(storage.connect(outbox_path, readonly=True)) as conn:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(signals_outbox)")}
+        has_req = "required_shas_json" in cols
+        req_sel = "required_shas_json" if has_req else "'[]'"
         query = (
             "SELECT signal_id, topic_id, event_type, category, object_name, dimension, "
-            "source_date, headline_short, sanitized_keywords_json, evidence_refs_json, created_at "
+            f"source_date, headline_short, sanitized_keywords_json, evidence_refs_json, {req_sel}, created_at "
             "FROM signals_outbox"
         )
         params: list = []
         if category is not None:
             query += " WHERE category=?"
             params.append(category)
-        query += " ORDER BY source_date DESC, created_at DESC LIMIT ?"
-        params.append(limit * 3)
+        query += " ORDER BY source_date DESC, created_at DESC"
         for row in conn.execute(query, params):
             (
                 sig_id, tid, ev_type, cat, obj_name, dim,
-                src_date, headline_short, kw_raw, refs_raw, created_at,
+                src_date, headline_short, kw_raw, refs_raw, req_raw, created_at,
             ) = row
             refs = json.loads(refs_raw)
-            approved_refs = [r for r in refs if r.get("sha256") in allowed]
-            if not approved_refs:
+            req_shas = [s for s in json.loads(req_raw or "[]") if isinstance(s, str) and s.strip()]
+            if not req_shas:
+                req_shas = [str(r.get("sha256") or "") for r in refs if r.get("sha256")]
+            # 严格失败闭合：必须存在至少一条来源且全部历史事件引用均获当前会话授权，防 6 条截断旁路泄漏
+            if not req_shas or not all(s in allowed for s in req_shas):
                 continue
-            # 只有全部引用均获本会话授权时才透出完整主题信号，防止旁路泄漏未授权主题名
-            if len(approved_refs) != len(refs):
+            approved_refs = [r for r in refs if r.get("sha256") in allowed]
+            if not approved_refs or len(approved_refs) != len(refs):
                 continue
             signals.append(
                 {
@@ -1523,8 +1599,16 @@ def list_logic_signals(
 # ---------------------------------------------------------------------------
 
 _TIME_HORIZON_RE = re.compile(
-    r"(202[5-9])\s*年?\s*(?:Q([1-4])|第([一二三四1-4])季度|([上下])半年|年底|年末|底)?"
-    r"|未来\s*(\d{1,2})\s*(个?月|周|年|季度)|([明后今]年)(?:Q([1-4])|([上下])半年|年底)?|短期内|年内|本季度|下季度"
+    r"(20[2-3]\d)\s*年?\s*(?:Q([1-4])|第([一二三四1-4])季度|([上下])半年|年底|年末|底)?"
+    r"|(?<![\d年])(?:1[0-2]|0?[1-9])月(?:[12]\d|3[01]|0?[1-9])[日号]"
+    r"|未来\s*(\d{1,2})\s*(个?月|周|年|季度)|([明后今]年)(?:Q([1-4])|([上下])半年|年底)?"
+    r"|短期内|年内|本季度|下季度|下周|本周|下个月|下月|本月",
+    re.IGNORECASE,
+)
+_RELATIVE_FUTURE_RE = re.compile(
+    r"未来\s*\d{1,2}\s*(?:个?月|周|年|季度)|[明后]年|短期内|年内|本季度|下季度|下周|本周|下个月|下月|本月"
+    r"|(?<![\d年])(?:1[0-2]|0?[1-9])月(?:[12]\d|3[01]|0?[1-9])[日号]",
+    re.IGNORECASE,
 )
 _MEASURABLE_CUES = (
     "%", "％", "亿", "万", "倍", "增长", "同比", "环比", "下滑", "承压", "量产", "交付", "定点",
@@ -1613,12 +1697,16 @@ def _init_claims_outbox_schema(conn: sqlite3.Connection) -> None:
 
 def _infer_date_from_title(title: str, fallback: str = "") -> str:
     s = rotation_genre.normalize_text(title)
-    m4 = re.search(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})", s)
-    if m4:
-        try:
-            return date(int(m4.group(1)), int(m4.group(2)), int(m4.group(3))).isoformat()
-        except ValueError:
-            pass
+    for pat in (
+        r"(?<!\d)(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)",
+        r"(?<!\d)(20\d{2})年(\d{1,2})月(\d{1,2})[日号]?",
+    ):
+        m4 = re.search(pat, s)
+        if m4:
+            try:
+                return date(int(m4.group(1)), int(m4.group(2)), int(m4.group(3))).isoformat()
+            except ValueError:
+                pass
     m8 = re.search(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)", s)
     if m8:
         try:
@@ -1654,29 +1742,36 @@ def _infer_claim_due_date(text: str, pub_date: str, *, event_date: str = "") -> 
         base = date.today()
     norm = rotation_genre.normalize_text(text)
 
-    # 1. 优先识别文本中显式的具体验证/到期日期（YYYY-MM-DD / YYYY年M月D日）
+    # 1. 优先识别文本中显式的具体验证/到期日期（严格区分数值分隔符与中文年月日，防止把“2026年6月15亿元”误当15日）
     explicit_dates: list[date] = []
-    for m_full in re.finditer(r"(202[5-9])[-/.年](\d{1,2})[-/.月](\d{1,2})日?", norm):
-        try:
-            cand = date(int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3)))
-            if cand >= base:
-                explicit_dates.append(cand)
-        except ValueError:
-            pass
+    for pat in (
+        r"(?<!\d)(20[2-3]\d)[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)",
+        r"(?<!\d)(20[2-3]\d)年(\d{1,2})月(\d{1,2})[日号]",
+    ):
+        for m_full in re.finditer(pat, norm):
+            try:
+                cand = date(int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3)))
+                if cand >= base:
+                    explicit_dates.append(cand)
+            except ValueError:
+                pass
     if explicit_dates:
         return min(explicit_dates).isoformat()
 
-    # 2. 识别文本中的月日（M月D日前/左右）并按发布基准年推算未来日期
-    for m_md in re.finditer(r"(?<!\d)(1[0-2]|0?[1-9])月([12]\d|3[01]|0?[1-9])[日号](?:前|以前|之前|左右|附近|底)?", norm):
+    # 2. 识别文本中的月日（M月D日前/左右，排除前接年份如“2025年3月15日”），按发布基准年推算未来日期
+    md_dates: list[date] = []
+    for m_md in re.finditer(r"(?<![\d年])(1[0-2]|0?[1-9])月([12]\d|3[01]|0?[1-9])[日号](?:前|以前|之前|左右|附近|底)?", norm):
         try:
             yr = base.year
             cand = date(yr, int(m_md.group(1)), int(m_md.group(2)))
             if cand < base - timedelta(days=7):
                 cand = date(yr + 1, int(m_md.group(1)), int(m_md.group(2)))
             if cand >= base:
-                return cand.isoformat()
+                md_dates.append(cand)
         except ValueError:
             pass
+    if md_dates:
+        return min(md_dates).isoformat()
 
     # 3. 若观点抽取出的 event_date 严格晚于文章发布日，视为精确路标验证日而非发布日
     ev_s = str(event_date or "").strip()
@@ -1688,24 +1783,33 @@ def _infer_claim_due_date(text: str, pub_date: str, *, event_date: str = "") -> 
         except ValueError:
             pass
 
-    m_q = re.search(r"(202[5-9])\s*年?\s*(?:Q([1-4])|第([一二三四1-4])季度)", norm, re.IGNORECASE)
-    if m_q:
+    q_map = {"1": "03-31", "2": "06-30", "3": "09-30", "4": "12-31", "一": "03-31", "二": "06-30", "三": "09-30", "四": "12-31"}
+    q_cands: list[str] = []
+    for m_q in re.finditer(r"(20[2-3]\d)\s*年?\s*(?:Q([1-4])|第([一二三四1-4])季度)", norm, re.IGNORECASE):
         yr = int(m_q.group(1))
-        q_raw = m_q.group(2) or m_q.group(3)
-        q_map = {"1": "03-31", "2": "06-30", "3": "09-30", "4": "12-31", "一": "03-31", "二": "06-30", "三": "09-30", "四": "12-31"}
+        q_raw = (m_q.group(2) or m_q.group(3) or "").upper()
         cand_s = f"{yr}-{q_map.get(q_raw, '12-31')}"
         if cand_s >= base.isoformat():
-            return cand_s
-    m_h = re.search(r"(202[5-9])\s*年?\s*([上下])半年", norm)
-    if m_h:
+            q_cands.append(cand_s)
+    if q_cands:
+        return min(q_cands)
+
+    h_cands: list[str] = []
+    for m_h in re.finditer(r"(20[2-3]\d)\s*年?\s*([上下])半年", norm):
         cand_s = f"{int(m_h.group(1))}-{'06-30' if m_h.group(2) == '上' else '12-31'}"
         if cand_s >= base.isoformat():
-            return cand_s
-    m_y = re.search(r"(202[5-9])\s*年", norm)
-    if m_y:
+            h_cands.append(cand_s)
+    if h_cands:
+        return min(h_cands)
+
+    y_cands: list[str] = []
+    for m_y in re.finditer(r"(20[2-3]\d)\s*年", norm):
         yr = int(m_y.group(1))
         if yr >= base.year:
-            return f"{yr}-12-31"
+            y_cands.append(f"{yr}-12-31")
+    if y_cands:
+        return min(y_cands)
+
     m_rel = re.search(r"未来\s*(\d{1,2})\s*(个?月|周|季度|年)", norm)
     if m_rel:
         n = min(int(m_rel.group(1)), 24)
@@ -1756,6 +1860,7 @@ def sync_rotation_signals(vault: Path, conn_index: sqlite3.Connection | None = N
 
     out_path = inside(vault, ROTATION_OUTBOX_PATH)
     out_path.parent.mkdir(parents=True, exist_ok=True)
+    admitted_dates = _workflow_admitted_dates(vault)
     emitted = 0
     try:
         rows = conn_index.execute(
@@ -1778,7 +1883,10 @@ def sync_rotation_signals(vault: Path, conn_index: sqlite3.Connection | None = N
                     g = rotation_genre.detect_document_genre(title or "", body)
                     if g["genre"] != "market_rotation":
                         continue
-                    asof = _infer_date_from_title(title or "", fallback=date.today().isoformat())
+                    asof = _infer_date_from_title(
+                        title or "",
+                        fallback=admitted_dates.get(sha) or date.today().isoformat(),
+                    )
                     sig = rotation_genre.extract_rotation_signal(
                         title or "",
                         body,
@@ -1877,7 +1985,7 @@ def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = 
             for r in conn_index.execute("SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0")
         }
         vp_rows = conn_index.execute(
-            """SELECT id, sha256, card_id, judgment, speaker, kind, stage, event_date,
+            """SELECT id, sha256, card_id, viewpoint_id, judgment, speaker, kind, stage, event_date,
                       grounds_json, conditions_json, entities_json, evidence_json, chain_node
                FROM viewpoints"""
         ).fetchall()
@@ -1888,7 +1996,7 @@ def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = 
                 out_conn.execute("DELETE FROM verifiable_claims")
                 for row in vp_rows:
                     (
-                        vid, sha, card_id, judgment, speaker, kind, stage, ev_date,
+                        vid, sha, card_id, vp_id, judgment, speaker, kind, stage, ev_date,
                         grounds_raw, conds_raw, ents_raw, evs_raw, chain_node,
                     ) = row
                     if sha not in art_map:
@@ -1914,6 +2022,19 @@ def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = 
 
                     fallback_day = admitted_dates.get(sha, "")
                     pub_date = _resolve_article_published_date(title or "", str(ev_date or ""), fallback_day)
+                    # 若观点仅提及早于文章发布年的历史年份且无未来/相对时间窗与 L2-L5 产业进度，则过滤纯回顾陈述
+                    try:
+                        pub_year = date.fromisoformat(pub_date).year
+                    except ValueError:
+                        pub_year = date.today().year
+                    explicit_years = [int(y) for y in re.findall(r"(?<!\d)(20\d{2})(?=\s*年|Q[1-4]|q[1-4]|[-/.]\d{1,2})", combined)]
+                    if (
+                        explicit_years
+                        and all(y < pub_year for y in explicit_years)
+                        and not _RELATIVE_FUTURE_RE.search(combined)
+                        and stage_lvl not in ("L2", "L3", "L4", "L5")
+                    ):
+                        continue
                     due_date = _infer_claim_due_date(combined, pub_date, event_date=str(ev_date or ""))
                     theme = _infer_claim_theme(f"{title} {j_norm} {' '.join(ents)} {chain_node or ''}")
                     stance = _infer_claim_stance(kind or "", j_norm)
@@ -1922,7 +2043,10 @@ def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = 
                     debate = (chain_node or "").strip() or (ents[0] if ents else title[:32])
                     metric = (conds[0][:140] if conds else f"核验「{j_norm[:55]}」在 {due_date} 前的公告/行情/产业数据兑现情况")
                     ev_num = int(evs[0].get("number", 1)) if (evs and isinstance(evs[0], dict)) else 1
-                    cid = f"afr-{sha[:10]}-{card_id}-{vid}"
+                    stable_sig = hashlib.sha256(
+                        f"{sha}:{card_id}:{vp_id or j_norm[:80]}".encode("utf-8")
+                    ).hexdigest()[:10]
+                    cid = f"afr-{sha[:10]}-{card_id}-{stable_sig}"
 
                     out_conn.execute(
                         """INSERT OR REPLACE INTO verifiable_claims
@@ -2025,14 +2149,14 @@ def sync_tech_insights(vault: Path, conn_index: sqlite3.Connection | None = None
             for r in conn_index.execute("SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0")
         }
         vp_rows = conn_index.execute(
-            """SELECT id, sha256, card_id, judgment, speaker, event_date, conditions_json, evidence_json
+            """SELECT id, sha256, card_id, viewpoint_id, judgment, speaker, event_date, conditions_json, evidence_json
                FROM viewpoints"""
         ).fetchall()
         with contextlib.closing(storage.connect(out_path, readonly=False)) as out_conn:
             _init_tech_outbox_schema(out_conn)
             with out_conn:
                 out_conn.execute("DELETE FROM tech_insights")
-                for vid, sha, card_id, judgment, speaker, ev_date, conds_raw, evs_raw in vp_rows:
+                for vid, sha, card_id, vp_id, judgment, speaker, ev_date, conds_raw, evs_raw in vp_rows:
                     if sha not in art_map:
                         continue
                     title, src_path = art_map[sha]
@@ -2096,7 +2220,10 @@ def sync_tech_insights(vault: Path, conn_index: sqlite3.Connection | None = None
                     fallback_day = admitted_dates.get(sha, "")
                     pub_date = _resolve_article_published_date(title or "", str(ev_date or ""), fallback_day)
                     ev_num = int(evs[0].get("number", 1)) if (evs and isinstance(evs[0], dict)) else 1
-                    iid = f"tech-{sha[:10]}-{card_id}-{vid}"
+                    stable_sig = hashlib.sha256(
+                        f"{sha}:{card_id}:{vp_id or j_norm[:80]}".encode("utf-8")
+                    ).hexdigest()[:10]
+                    iid = f"tech-{sha[:10]}-{card_id}-{stable_sig}"
                     q_hint = f"命中技术维度：{'、'.join(matched_terms[:4])}" + (f"；前提：{conds[0][:80]}" if conds else "")
                     out_conn.execute(
                         """INSERT OR REPLACE INTO tech_insights
@@ -2152,8 +2279,7 @@ def list_tech_insights(
         if category:
             query += " WHERE category=?"
             params.append(category)
-        query += " ORDER BY published_date DESC LIMIT ?"
-        params.append(limit * 3)
+        query += " ORDER BY published_date DESC"
         for row in conn.execute(query, params):
             iid, src_sha, art_title, spk, cat, cat_lbl, hyp, qh, pid, pub, sp, ev_num, cr = row
             if src_sha not in allowed:
@@ -2186,6 +2312,7 @@ def _init_events_outbox_schema(conn: sqlite3.Connection) -> None:
             event_id TEXT PRIMARY KEY,
             event_kind TEXT NOT NULL,
             source_sha256 TEXT NOT NULL DEFAULT '',
+            required_shas_json TEXT NOT NULL DEFAULT '[]',
             sector_hint TEXT NOT NULL DEFAULT '',
             title TEXT NOT NULL,
             payload_json TEXT NOT NULL,
@@ -2195,10 +2322,13 @@ def _init_events_outbox_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS idx_fev_kind ON finance_events(event_kind, event_date DESC);
         """
     )
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(finance_events)")}
+    if "required_shas_json" not in cols:
+        conn.execute("ALTER TABLE finance_events ADD COLUMN required_shas_json TEXT NOT NULL DEFAULT '[]'")
 
 
 def sync_finance_events(vault: Path) -> int:
-    """AFR 5.0 事件驱动增量总线：汇总最新逻辑信号、轮动只读预览、实验室干跑预设与人工复核提示写入 .afr/events-outbox.sqlite。"""
+    """AFR 5.0 事件驱动增量总线：汇总最新逻辑信号、轮动只读预览与实验室干跑预设写入 .afr/events-outbox.sqlite（强制携带全量 required_shas）。"""
     vault = Path(vault).resolve()
     out_path = inside(vault, EVENTS_OUTBOX_PATH)
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2214,20 +2344,35 @@ def sync_finance_events(vault: Path) -> int:
             if sig_db.is_file():
                 try:
                     with contextlib.closing(storage.connect(sig_db, readonly=True)) as sconn:
-                        for sig_id, tid, ev_t, cat, obj, dim, sd, head, kw_r, refs_r in sconn.execute(
+                        scols = {r[1] for r in sconn.execute("PRAGMA table_info(signals_outbox)")}
+                        req_sel = "required_shas_json" if "required_shas_json" in scols else "'[]'"
+                        for sig_id, tid, ev_t, cat, obj, dim, sd, head, kw_r, refs_r, req_r in sconn.execute(
                             "SELECT signal_id, topic_id, event_type, category, object_name, dimension, "
-                            "source_date, headline_short, sanitized_keywords_json, evidence_refs_json "
+                            f"source_date, headline_short, sanitized_keywords_json, evidence_refs_json, {req_sel} "
                             "FROM signals_outbox ORDER BY source_date DESC, created_at DESC LIMIT 80"
                         ):
                             refs = json.loads(refs_r or "[]")
-                            first_sha = str(refs[0].get("sha256") or "") if refs else ""
+                            req_shas = sorted({
+                                str(s).strip() for s in json.loads(req_r or "[]")
+                                if isinstance(s, str) and s.strip()
+                            } | {
+                                str(r.get("sha256") or "").strip() for r in refs
+                                if isinstance(r, dict) and str(r.get("sha256") or "").strip()
+                            })
+                            if not req_shas:
+                                continue
+                            first_sha = req_shas[0]
                             sector_hint = entities.match_chain_node(f"{obj} {dim} {' '.join(json.loads(kw_r or '[]'))}")
                             conn.execute(
-                                "INSERT OR REPLACE INTO finance_events VALUES (?,?,?,?,?,?,?,?)",
+                                """INSERT OR REPLACE INTO finance_events
+                                   (event_id, event_kind, source_sha256, required_shas_json, sector_hint,
+                                    title, payload_json, event_date, created_at)
+                                   VALUES (?,?,?,?,?,?,?,?,?)""",
                                 (
                                     f"ev-sig-{sig_id}",
                                     "chain_evidence",
                                     first_sha,
+                                    json.dumps(req_shas, ensure_ascii=False),
                                     sector_hint,
                                     head,
                                     json.dumps({
@@ -2250,18 +2395,29 @@ def sync_finance_events(vault: Path) -> int:
                 try:
                     with contextlib.closing(storage.connect(rot_db, readonly=True)) as rconn:
                         cols = {r[1] for r in rconn.execute("PRAGMA table_info(rotation_signals)")}
-                        src_col = "source_sha256" if "source_sha256" in cols else "content_sha256"
+                        src_col = (
+                            "COALESCE(NULLIF(source_sha256, ''), content_sha256)"
+                            if "source_sha256" in cols
+                            else "content_sha256"
+                        )
                         for row in rconn.execute(
                             f"SELECT signal_id, {src_col}, asof_date, speaker, title, market_stance, stance_tone, "
                             "position_bias, sectors_json, triggers_json, invalidations_json, source_path "
                             "FROM rotation_signals ORDER BY asof_date DESC LIMIT 20"
                         ):
+                            src_sha = str(row[1] or "").strip()
+                            if not src_sha:
+                                continue
                             conn.execute(
-                                "INSERT OR REPLACE INTO finance_events VALUES (?,?,?,?,?,?,?,?)",
+                                """INSERT OR REPLACE INTO finance_events
+                                   (event_id, event_kind, source_sha256, required_shas_json, sector_hint,
+                                    title, payload_json, event_date, created_at)
+                                   VALUES (?,?,?,?,?,?,?,?,?)""",
                                 (
                                     f"ev-rot-{row[0]}",
                                     "rotation_preview",
-                                    str(row[1] or ""),
+                                    src_sha,
+                                    json.dumps([src_sha], ensure_ascii=False),
                                     "市场轮动",
                                     str(row[4] or ""),
                                     json.dumps({
@@ -2290,12 +2446,19 @@ def sync_finance_events(vault: Path) -> int:
                             "hypothesis, quant_hint, preset_id, published_date, source_path "
                             "FROM tech_insights ORDER BY published_date DESC LIMIT 30"
                         ):
+                            src_sha = str(row[1] or "").strip()
+                            if not src_sha:
+                                continue
                             conn.execute(
-                                "INSERT OR REPLACE INTO finance_events VALUES (?,?,?,?,?,?,?,?)",
+                                """INSERT OR REPLACE INTO finance_events
+                                   (event_id, event_kind, source_sha256, required_shas_json, sector_hint,
+                                    title, payload_json, event_date, created_at)
+                                   VALUES (?,?,?,?,?,?,?,?,?)""",
                                 (
                                     f"ev-lab-{row[0]}",
                                     "lab_dryrun_card",
-                                    str(row[1] or ""),
+                                    src_sha,
+                                    json.dumps([src_sha], ensure_ascii=False),
                                     str(row[5] or ""),
                                     str(row[6] or "")[:90],
                                     json.dumps({
@@ -2345,7 +2508,7 @@ def refresh_all_outputs(
     events_cnt = sync_finance_events(vault)
 
     stamp = {
-        "schema": "afr50-outputs-v3",
+        "schema": "afr50-outputs-v4",
         "refreshed_at": datetime.now(timezone.utc).isoformat(),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         "index_cache_hit": cache_hit,
@@ -2394,9 +2557,9 @@ def list_rotation_signals(
             + "asof_date, speaker, title, market_stance, stance_tone, position_bias, "
             + "sectors_json, triggers_json, invalidations_json, source_path, "
             + ("half_life_days, expires_at, " if has_exp else "14, '', ")
-            + "created_at FROM rotation_signals ORDER BY asof_date DESC, created_at DESC LIMIT ?"
+            + "created_at FROM rotation_signals ORDER BY asof_date DESC, created_at DESC"
         )
-        for row in conn.execute(sel, (limit * 3,)):
+        for row in conn.execute(sel):
             (
                 sig_id, csha, src_sha, asof, speaker, title, stance, tone, pos_bias,
                 sec_raw, trig_raw, inv_raw, sp, hl_days, exp_at, created_at,
@@ -2459,8 +2622,7 @@ def list_verifiable_claims(
         if theme:
             query += " WHERE theme LIKE ?"
             params.append(f"%{theme}%")
-        query += " ORDER BY published_date DESC, due_date ASC LIMIT ?"
-        params.append(limit * 3)
+        query += " ORDER BY published_date DESC, due_date ASC"
         for row in conn.execute(query, params):
             (
                 cid, src_sha, art_title, org, author, th, debate, stance, thesis,

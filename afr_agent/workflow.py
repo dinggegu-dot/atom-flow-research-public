@@ -1065,7 +1065,7 @@ def _maybe_refresh_fast_outputs(vault, db, errors):
                 and inside(vault, fast_index.EVENTS_OUTBOX_PATH).is_file()):
             try:
                 prev = json.loads(stamp_path.read_text(encoding="utf-8"))
-                if (prev.get("schema") == "afr50-outputs-v3"
+                if (prev.get("schema") == "afr50-outputs-v4"
                         and prev.get("signed_articles") == len(ready_shas)
                         and prev.get("ledger_sig") == ledger_sig):
                     return None
@@ -1325,17 +1325,22 @@ def drain_control_queue(vault, db, *, running_articles=frozenset(), running_know
             note = str(payload.get("note") or "")
             if (payload.get("confirm") is True and isinstance(identifier, str)
                     and bool(_HEX64.fullmatch(identifier)) and identifier not in running_articles):
-                try:
-                    res = semantic.approve_human_publication(vault, identifier, confirm=True, note=note)
-                    with db:
-                        db.execute(
-                            "UPDATE workflow SET phase='ready',error=NULL,next_at=0,deferred=?,question_count=0 WHERE sha256=?",
-                            (json.dumps(list(range(1, int(res.get("topics") or 1) + 1))), identifier),
-                        )
-                        _event(db, identifier, "article_signed", detail="human_approved")
-                    processed += 1
-                except (RequestError, OSError, sqlite3.Error):
-                    pass
+                wf_row = db.execute(
+                    "SELECT phase, error FROM workflow WHERE sha256=?",
+                    (identifier,),
+                ).fetchone()
+                if wf_row and wf_row["phase"] != "ready" and wf_row["error"] == "review_requires_human":
+                    try:
+                        res = semantic.approve_human_publication(vault, identifier, confirm=True, note=note)
+                        with db:
+                            db.execute(
+                                "UPDATE workflow SET phase='ready',error=NULL,next_at=0,deferred=?,question_count=0 WHERE sha256=?",
+                                (json.dumps(list(range(1, int(res.get("topics") or 1) + 1))), identifier),
+                            )
+                            _event(db, identifier, "article_signed", detail="human_approved")
+                        processed += 1
+                    except (RequestError, OSError, sqlite3.Error):
+                        pass
         elif isinstance(payload, dict) and payload.get("action") == "retry":
             identifier = payload.get("sha256")
             scope = payload.get("scope")
@@ -1386,14 +1391,25 @@ def _prepare_targeted_repair_hints(vault, identifier):
 
 
 def list_human_reviews(vault):
-    """列出全部停在 review_requires_human 的文章及其最近一轮逐条校读问题，零模型开销。"""
+    """只读列出全部停在 review_requires_human 的文章及其最近一轮逐条校读问题，零模型开销、零数据库写入。"""
     vault = Path(vault).resolve()
+    db_path = inside(vault, ".afr/workflow.sqlite")
+    if not db_path.is_file():
+        return {"items": [], "count": 0}
     items = []
-    with contextlib.closing(database(vault)) as db:
-        rows = db.execute(
-            "SELECT sha256, folder, admitted, attempts, error FROM workflow "
-            "WHERE phase!='ready' AND error='review_requires_human' ORDER BY admitted DESC, rowid DESC"
-        ).fetchall()
+    rows = []
+    try:
+        with contextlib.closing(storage.connect(db_path, readonly=True)) as db:
+            db.row_factory = sqlite3.Row
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "workflow" not in tables:
+                return {"items": [], "count": 0}
+            rows = db.execute(
+                "SELECT sha256, folder, admitted, attempts, error FROM workflow "
+                "WHERE phase!='ready' AND error='review_requires_human' ORDER BY admitted DESC, rowid DESC"
+            ).fetchall()
+    except (OSError, sqlite3.Error):
+        return {"items": [], "count": 0}
     mapping = locations.load(vault)
     for row in rows:
         sha = row["sha256"]
@@ -1429,6 +1445,12 @@ def list_human_reviews(vault):
     return {"items": items, "count": len(items)}
 
 
+def _require_human_review_state(vault, db, identifier):
+    row = db.execute("SELECT phase, error FROM workflow WHERE sha256=?", (identifier,)).fetchone()
+    if row is None or row["phase"] == "ready" or row["error"] != "review_requires_human":
+        raise RequestError("not_human_review")
+
+
 def approve_human(vault, identifier, *, confirm=False, note=""):
     """显式确认将 review_requires_human 文章以带风险徽章方式签发（在线监听时自动走控制队列）。"""
     if confirm is not True:
@@ -1437,6 +1459,7 @@ def approve_human(vault, identifier, *, confirm=False, note=""):
         raise RequestError("invalid_request")
     try:
         with watcher_lock(vault), contextlib.closing(database(vault)) as db:
+            _require_human_review_state(vault, db, identifier)
             res = semantic.approve_human_publication(vault, identifier, confirm=True, note=note)
             with db:
                 db.execute(
@@ -1451,6 +1474,12 @@ def approve_human(vault, identifier, *, confirm=False, note=""):
     except RequestError as exc:
         if str(exc) != "watcher_running":
             raise
+        db_path = inside(vault, ".afr/workflow.sqlite")
+        if not db_path.is_file():
+            raise RequestError("not_human_review") from None
+        with contextlib.closing(storage.connect(db_path, readonly=True)) as ro:
+            ro.row_factory = sqlite3.Row
+            _require_human_review_state(vault, ro, identifier)
         request_id = _enqueue_control_request(vault, {
             "version": 1,
             "action": "approve_human",

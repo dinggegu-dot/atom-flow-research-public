@@ -123,7 +123,8 @@ def validate_arguments(schema, args):
 
 class ResearchTools:
     def __init__(self, vault, approvals, allow_write=False, *, allow_discussion_read=False,
-                 destination="OpenAI Codex", allow_signed=False, allow_new=False):
+                 destination="OpenAI Codex", allow_signed=False, allow_new=False,
+                 allow_finance_context=False):
         self.vault = vault
         self.approvals = approvals
         self.allow_write = allow_write
@@ -131,6 +132,16 @@ class ResearchTools:
         self.destination = destination
         self.allow_signed = bool(allow_signed)
         self.allow_new = bool(allow_new)
+        self.allow_finance_context = bool(allow_finance_context)
+
+    def _finance_context_allowed(self):
+        """仅当命令行显式开启 --allow-finance-context 且 0600 策略显式授权时才开放金融反馈与行业快照。"""
+        if not self.allow_finance_context:
+            return False
+        if isinstance(self.approvals, semantic.WatchApprovals) or self.approvals is None:
+            return False
+        policy = semantic.read_approval_policy(self.approvals, destination=self.destination, mode=0o600)
+        return policy.get("allow_finance_context") is True
 
     def _authorized_versions(self):
         """解析当前 MCP 会话获准访问的版本集合；动态模式需命令行参数与 0600 策略文件双重显式放行。"""
@@ -152,7 +163,7 @@ class ResearchTools:
                     for (sha,) in db.execute("SELECT sha256 FROM workflow WHERE phase='ready'"):
                         if isinstance(sha, str) and re.fullmatch(SHA_PATTERN, sha):
                             versions.add(sha)
-                elif self.allow_new and policy.get("allow_new_articles") is True and "automatic_admission" in tables:
+                if self.allow_new and policy.get("allow_new_articles") is True and "automatic_admission" in tables:
                     from . import workflow as wf
                     state, historical = wf.read_baseline(inside(self.vault, ".afr/automatic-baseline.json"))
                     inbox_path, _, inbox_inode = state["inbox"]
@@ -667,6 +678,7 @@ class ResearchTools:
         if name == "get_workflow_status":
             return self.get_workflow_status(versions)
         if name == "build_research_pack":
+            fin_allowed = self._finance_context_allowed()
             return fast_index.build_research_pack(
                 self.vault,
                 versions,
@@ -676,21 +688,20 @@ class ResearchTools:
                 limit_topics=min(args.get("limit_topics", 6), 30),
                 limit_articles=min(args.get("limit_articles", 8), 30),
                 limit_passages=min(args.get("limit_passages", 10), 40),
-                include_finance_context=bool(args.get("include_finance_context", False)),
+                include_finance_feedback=fin_allowed,
+                include_finance_context=bool(args.get("include_finance_context", False)) and fin_allowed,
             )
         if name == "list_human_reviews":
             from . import workflow as wf
             all_hr = wf.list_human_reviews(self.vault)
-            # 仅透出获准访问或已授权自动新投放范围的待复核条目，防止泄漏私密文件名
-            policy = semantic.read_approval_policy(self.approvals, destination=self.destination) if self.approvals is not None and not isinstance(self.approvals, semantic.WatchApprovals) else {}
-            allow_open = bool(self.allow_signed and policy.get("allow_signed_articles") is True)
+            # 严格按当前会话获准版本过滤，禁止以 allow_signed 旁路透出未授权待复核条目
             filtered = [
                 {
                     **item,
                     "obsidian_uri": self._obsidian_uri(item["source_path"]) if item.get("source_path") else "",
                 }
                 for item in all_hr.get("items", ())
-                if allow_open or item["sha256"] in versions
+                if item["sha256"] in versions
             ]
             return {"items": filtered, "count": len(filtered)}
         if name == "list_logic_signals":
@@ -878,6 +889,8 @@ def main():
                         help="当 0600 许可文件显式开启 allow_signed_articles=true 时，自动开放库内全部已签发文章供检索")
     parser.add_argument("--new-articles", action="store_true",
                         help="当 0600 许可文件显式开启 allow_new_articles=true 时，自动跟随基线之后新投放的文章")
+    parser.add_argument("--allow-finance-context", action="store_true",
+                        help="当 0600 许可文件显式开启 allow_finance_context=true 时，允许研究包合并本机金融反馈与行业快照")
     parser.add_argument("--runtime", choices=runtime.RUNTIMES, default=None,
                         help="指定 MCP 对应的模型运行时（codex 或 antigravity），用于核对对应出站许可")
     parser.add_argument("--destination", choices=sorted(runtime.ALLOWED_DESTINATIONS), default=None,
@@ -890,7 +903,8 @@ def main():
                                     allow_discussion_read=args.allow_discussion_read,
                                     destination=destination,
                                     allow_signed=args.allow_signed,
-                                    allow_new=args.new_articles))
+                                    allow_new=args.new_articles,
+                                    allow_finance_context=args.allow_finance_context))
     for line in sys.stdin.buffer:
         try:
             request = json.loads(line.decode("utf-8"))

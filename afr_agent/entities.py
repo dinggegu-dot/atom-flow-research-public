@@ -1,6 +1,7 @@
 """研究领域常见中英文实体、动态共享词表与简称归一，用于跨篇召回、A股映射与知识检索增强。"""
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -65,18 +66,22 @@ _BASE_CJK_ALIASES = tuple(
 _TOKEN_TO_GROUP = {k: set(v) for k, v in _BASE_TOKEN_TO_GROUP.items()}
 _CJK_ALIASES = _BASE_CJK_ALIASES
 
+
+@dataclass(frozen=True)
+class _TaxonomySnapshot:
+    sig: tuple
+    path: Path
+    data: dict | None
+    token_to_group: dict[str, frozenset[str]]
+    cjk_aliases: tuple[tuple[str, frozenset[str]], ...]
+    stock_name_to_code: dict[str, str]
+    code_to_stock_name: dict[str, str]
+    stock_names_sorted: tuple[str, ...]
+    sector_keywords: tuple[tuple[str, tuple[str, ...]], ...]
+
+
 _TAXONOMY_LOCK = threading.Lock()
-_TAXONOMY_CACHE: dict[str, object] = {
-    "sig": None,
-    "path": None,
-    "data": None,
-    "token_to_group": _BASE_TOKEN_TO_GROUP,
-    "cjk_aliases": _BASE_CJK_ALIASES,
-    "stock_name_to_code": {},
-    "code_to_stock_name": {},
-    "stock_names_sorted": (),
-    "sector_keywords": (),
-}
+_TAXONOMY_SNAPSHOTS: dict[str, _TaxonomySnapshot] = {}
 
 _TS_CODE_RE = re.compile(r"\b([036]\d{5}\.(?:SH|SZ|BJ))\b", re.IGNORECASE)
 
@@ -157,35 +162,34 @@ def _build_dynamic_tables(data: dict | None):
                 if len(nm) >= 2 and _TS_CODE_RE.fullmatch(cd):
                     stock_map[nm] = cd
                     code_map[cd] = nm
-                    nm_fold = nm.casefold()
-                    cd_fold = cd.casefold()
-                    token_to_group.setdefault(nm_fold, set()).update((nm_fold, cd_fold))
-                    token_to_group.setdefault(cd_fold, set()).update((nm_fold, cd_fold))
 
+    frozen_t2g = {k: frozenset(v) for k, v in token_to_group.items()}
     cjk_aliases = tuple(
-        (term, frozenset(group))
-        for term, group in token_to_group.items()
+        (term, group)
+        for term, group in frozen_t2g.items()
         if any("\u4e00" <= ch <= "\u9fff" for ch in term) and len(term) >= 2
     )
-    # 过滤单字或常见泛称，仅保留长度 >= 3 的中文简称（或 2 字带明显公司词特征）避免误匹配
+    # 过滤单字或常见泛称，仅保留长度 >= 3 的中文简称，避免短简称误匹配正文
     stock_names_sorted = tuple(
         sorted((nm for nm in stock_map if len(nm) >= 3), key=len, reverse=True)
     )
-    return token_to_group, cjk_aliases, stock_map, code_map, stock_names_sorted, tuple(sector_keywords)
+    return frozen_t2g, cjk_aliases, stock_map, code_map, stock_names_sorted, tuple(sector_keywords)
 
 
-def load_shared_taxonomy(path: Path | str | None = None, *, force: bool = False) -> dict | None:
-    """按文件 mtime+size 轻量热加载 shared-taxonomy.json；缺失或损坏时静默回退内置词表。"""
-    target = shared_taxonomy_path(path)
+def _load_snapshot(path: Path | str | None = None, *, force: bool = False) -> _TaxonomySnapshot:
+    """按解析后路径独立缓存不可变快照（线程安全，显式 path= 不会污染默认缓存）。"""
+    target = shared_taxonomy_path(path).resolve(strict=False)
+    cache_key = str(target)
     try:
         st = target.stat()
-        sig = (str(target), st.st_mtime_ns, st.st_size)
+        sig = (cache_key, st.st_mtime_ns, st.st_size)
     except OSError:
-        sig = (str(target), None, None)
+        sig = (cache_key, None, None)
 
     with _TAXONOMY_LOCK:
-        if not force and _TAXONOMY_CACHE["sig"] == sig:
-            return _TAXONOMY_CACHE["data"]  # type: ignore[return-value]
+        cached = _TAXONOMY_SNAPSHOTS.get(cache_key)
+        if not force and cached is not None and cached.sig == sig:
+            return cached
         data = None
         if sig[1] is not None and (sig[2] or 0) <= 8 * 1024 * 1024:
             try:
@@ -195,44 +199,49 @@ def load_shared_taxonomy(path: Path | str | None = None, *, force: bool = False)
             except (OSError, ValueError):
                 data = None
         t2g, cjk, smap, cmap, snames, skws = _build_dynamic_tables(data)
-        _TAXONOMY_CACHE.update({
-            "sig": sig,
-            "path": target,
-            "data": data,
-            "token_to_group": t2g,
-            "cjk_aliases": cjk,
-            "stock_name_to_code": smap,
-            "code_to_stock_name": cmap,
-            "stock_names_sorted": snames,
-            "sector_keywords": skws,
-        })
-        return data
+        snap = _TaxonomySnapshot(
+            sig=sig,
+            path=target,
+            data=data,
+            token_to_group=t2g,
+            cjk_aliases=cjk,
+            stock_name_to_code=smap,
+            code_to_stock_name=cmap,
+            stock_names_sorted=snames,
+            sector_keywords=skws,
+        )
+        # 控制多路径缓存体积，避免测试或临时路径无限增长
+        if len(_TAXONOMY_SNAPSHOTS) >= 16 and cache_key not in _TAXONOMY_SNAPSHOTS:
+            _TAXONOMY_SNAPSHOTS.clear()
+        _TAXONOMY_SNAPSHOTS[cache_key] = snap
+        return snap
+
+
+def load_shared_taxonomy(path: Path | str | None = None, *, force: bool = False) -> dict | None:
+    """按文件 mtime+size 轻量热加载 shared-taxonomy.json；缺失或损坏时静默回退内置词表。"""
+    return _load_snapshot(path, force=force).data
 
 
 def _current_tables():
-    load_shared_taxonomy()
-    return (
-        _TAXONOMY_CACHE["token_to_group"],
-        _TAXONOMY_CACHE["cjk_aliases"],
-    )
+    snap = _load_snapshot()
+    return snap.token_to_group, snap.cjk_aliases
 
 
 def shared_sector_keywords(path: Path | str | None = None) -> tuple[tuple[str, tuple[str, ...]], ...]:
     """返回共享词表中的动态板块/原型关键词列表（供轮动与主张主题分类复用）。"""
-    load_shared_taxonomy(path)
-    return _TAXONOMY_CACHE["sector_keywords"]  # type: ignore[return-value]
+    return _load_snapshot(path).sector_keywords
 
 
 def lookup_stock_code(name_or_code: str, *, path: Path | str | None = None) -> str:
     """将 A 股简称或代码映射为标准 ts_code（如 002050.SZ）；未命中返回空字符串。"""
-    load_shared_taxonomy(path)
+    snap = _load_snapshot(path)
     raw = (name_or_code or "").strip()
     if not raw:
         return ""
     m = _TS_CODE_RE.search(raw)
     if m:
         return m.group(1).upper()
-    smap: dict[str, str] = _TAXONOMY_CACHE["stock_name_to_code"]  # type: ignore[assignment]
+    smap = snap.stock_name_to_code
     if raw in smap:
         return smap[raw]
     # 去掉末尾“股份/科技/集团”等尝试精确匹配
@@ -253,10 +262,10 @@ def extract_company_claims(
     limit: int = 8,
 ) -> list[dict[str, str]]:
     """确定性从观点文本与实体清单中提取 A 股公司级映射（含标准 ts_code），零模型开销。"""
-    load_shared_taxonomy(path)
-    smap: dict[str, str] = _TAXONOMY_CACHE["stock_name_to_code"]  # type: ignore[assignment]
-    cmap: dict[str, str] = _TAXONOMY_CACHE["code_to_stock_name"]  # type: ignore[assignment]
-    snames: tuple[str, ...] = _TAXONOMY_CACHE["stock_names_sorted"]  # type: ignore[assignment]
+    snap = _load_snapshot(path)
+    smap = snap.stock_name_to_code
+    cmap = snap.code_to_stock_name
+    snames = snap.stock_names_sorted
     found: list[dict[str, str]] = []
     seen_codes: set[str] = set()
 
@@ -310,13 +319,18 @@ def match_chain_node(text: str, *, path: Path | str | None = None) -> str:
 
 
 def synonyms_for(term):
-    """返回单个检索词对应的全部等价别名（含自身，均小写化）。"""
+    """返回单个检索词对应的全部等价别名（含自身，均小写化）；支持 O(1) A 股简称与代码互查。"""
     folded = term.casefold().strip()
     if not folded:
         return frozenset()
-    token_to_group, _ = _current_tables()
-    related = set(token_to_group.get(folded, (folded,)))
+    snap = _load_snapshot()
+    related = set(snap.token_to_group.get(folded, (folded,)))
     related.add(folded)
+    code_up = folded.upper()
+    if code_up in snap.code_to_stock_name:
+        related.add(snap.code_to_stock_name[code_up].casefold())
+    elif term.strip() in snap.stock_name_to_code:
+        related.add(snap.stock_name_to_code[term.strip()].casefold())
     return frozenset(related)
 
 

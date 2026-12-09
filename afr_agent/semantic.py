@@ -1,6 +1,7 @@
 """用已选定的隔离运行时（Codex 或 Antigravity）研读固定证据，一次深度萃取并经独立校读后签发。"""
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from datetime import date
 import fcntl
 import hashlib
 import json
@@ -8,6 +9,7 @@ import os
 import re
 from dataclasses import dataclass
 from pathlib import Path
+import tempfile
 from threading import Event
 import time
 
@@ -197,9 +199,10 @@ def _normalize_date_str(raw):
         return s
     m3 = re.fullmatch(r"(\d{4})[年./-](\d{1,2})[月./-](\d{1,2})日?", s)
     if m3:
-        y, mo, d = int(m3.group(1)), int(m3.group(2)), int(m3.group(3))
-        if 1 <= mo <= 12 and 1 <= d <= 31:
-            return f"{y:04d}-{mo:02d}-{d:02d}"
+        try:
+            return date(int(m3.group(1)), int(m3.group(2)), int(m3.group(3))).isoformat()
+        except ValueError:
+            return s
     m2 = re.fullmatch(r"(\d{4})[年./-](\d{1,2})月?", s)
     if m2:
         y, mo = int(m2.group(1)), int(m2.group(2))
@@ -1327,12 +1330,28 @@ def _targeted_hints_path(vault, identifier):
 
 
 def save_targeted_hints(vault, identifier, hints):
-    """写入定向人工修复提示，供下一次文章修复周期注入模型上下文。"""
+    """原子写入定向人工修复提示（0600 权限），供下一次文章修复周期注入模型上下文。"""
     cleaned = [str(h).strip()[:280] for h in (hints or ()) if str(h).strip()][:12]
     path = _targeted_hints_path(vault, identifier)
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps({"version": 1, "hints": cleaned, "updated_at": round(time.time(), 1)},
-                               ensure_ascii=False, indent=2), encoding="utf-8")
+    payload = json.dumps(
+        {"version": 1, "hints": cleaned, "updated_at": round(time.time(), 1)},
+        ensure_ascii=False,
+        indent=2,
+    ).encode("utf-8")
+    staged = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            os.fchmod(tmp.fileno(), 0o600)
+            tmp.write(payload)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+            staged = Path(tmp.name)
+        os.replace(staged, path)
+    except OSError:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
+        raise
     return cleaned
 
 
@@ -1417,62 +1436,69 @@ def inspect_human_review(vault, identifier):
 
 
 def approve_human_publication(vault, identifier, *, confirm=False, note=""):
-    """显式人工确认带风险徽章签发：必须 confirm=True 且保留全部原始校读提示到独立审计回执。"""
+    """显式人工确认带风险徽章签发：必须 confirm=True 且持有 process.lock，保留全部原始校读提示到独立审计回执。"""
     if confirm is not True:
         raise RequestError("confirmation_required")
-    info = inspect_human_review(vault, identifier)
-    folder, evidence = evidence_for(vault, identifier)
-    parts = evidence.get("parts") or []
-    if not parts:
-        raise RequestError("requires_ocr")
-    groups = info["draft_groups"]
-    if not groups:
-        # 若无完整覆盖草稿，至少回退到逐段完整原文保全组，绝不凭空编造
-        raise RequestError("draft_not_found")
-    groups = snap_viewpoint_quotes(groups, evidence_items(parts, 1, len(parts)))
-    if any(g.get("argument") == ORIGINAL_ARGUMENT for g in groups):
-        groups = [{**g, "argument": ORIGINAL_ARGUMENT} for g in groups]
-    standard = load_article_board_standard()
-    plan = {
-        "sha256": identifier, "groups": groups, "includes_source_text": True,
-        "board_layout": PASTEL_ARCHIVE_BOARD_LAYOUT, "reading_layout": CHAPTER_READING_LAYOUT,
-        "viewpoint_quote_mode": VIEWPOINT_QUOTE_MODE,
-    }
-    ev_sha = fingerprint(evidence)
-    pl_sha = fingerprint(plan)
-    approval_record = {
-        "version": 1,
-        "confirmed": True,
-        "approved_at": round(time.time(), 1),
-        "sha256": identifier,
-        "evidence_sha256": ev_sha,
-        "plan_sha256": pl_sha,
-        "review_role": info["review_role"],
-        "draft_role": info["draft_role"],
-        "issues": info["issues"],
-        "note": str(note or "").strip()[:300],
-    }
-    review_record = {
-        "version": REVIEW_VERSION,
-        "evidence_sha256": ev_sha,
-        "plan": plan,
-        "plan_sha256": pl_sha,
-        "reviews": [],
-        "draft_sha256": None,
-        "article_standard_sha256": fingerprint(standard),
-        "human_approved": True,
-    }
-    if info.get("suggested_domain") in filing.DOMAIN_TERMS:
-        review_record["suggested_domain"] = info["suggested_domain"]
-    approval_path = receipt(vault, identifier, "human_approval")
-    review_path = receipt(vault, identifier, "review")
-    approval_path.parent.mkdir(parents=True, exist_ok=True)
-    if not approval_path.exists():
-        exclusive_json(approval_path, approval_record)
-    if not review_path.exists():
-        exclusive_json(review_path, review_record)
-    clear_targeted_hints(vault, identifier)
-    return _publish_reviewed(vault, identifier)
+    lock_path = inside(vault, f".afr/analysis/{identifier}/process.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise RequestError("in_progress") from None
+        info = inspect_human_review(vault, identifier)
+        folder, evidence = evidence_for(vault, identifier)
+        parts = evidence.get("parts") or []
+        if not parts:
+            raise RequestError("requires_ocr")
+        groups = info["draft_groups"]
+        if not groups:
+            # 若无完整覆盖草稿，绝不凭空编造
+            raise RequestError("draft_not_found")
+        groups = snap_viewpoint_quotes(groups, evidence_items(parts, 1, len(parts)))
+        if any(g.get("argument") == ORIGINAL_ARGUMENT for g in groups):
+            groups = [{**g, "argument": ORIGINAL_ARGUMENT} for g in groups]
+        standard = load_article_board_standard()
+        plan = {
+            "sha256": identifier, "groups": groups, "includes_source_text": True,
+            "board_layout": PASTEL_ARCHIVE_BOARD_LAYOUT, "reading_layout": CHAPTER_READING_LAYOUT,
+            "viewpoint_quote_mode": VIEWPOINT_QUOTE_MODE,
+        }
+        ev_sha = fingerprint(evidence)
+        pl_sha = fingerprint(plan)
+        approval_record = {
+            "version": 1,
+            "confirmed": True,
+            "approved_at": round(time.time(), 1),
+            "sha256": identifier,
+            "evidence_sha256": ev_sha,
+            "plan_sha256": pl_sha,
+            "review_role": info["review_role"],
+            "draft_role": info["draft_role"],
+            "issues": info["issues"],
+            "note": str(note or "").strip()[:300],
+        }
+        review_record = {
+            "version": REVIEW_VERSION,
+            "evidence_sha256": ev_sha,
+            "plan": plan,
+            "plan_sha256": pl_sha,
+            "reviews": [],
+            "draft_sha256": None,
+            "article_standard_sha256": fingerprint(standard),
+            "human_approved": True,
+        }
+        if info.get("suggested_domain") in filing.DOMAIN_TERMS:
+            review_record["suggested_domain"] = info["suggested_domain"]
+        approval_path = receipt(vault, identifier, "human_approval")
+        review_path = receipt(vault, identifier, "review")
+        approval_path.parent.mkdir(parents=True, exist_ok=True)
+        if not approval_path.exists():
+            exclusive_json(approval_path, approval_record)
+        if not review_path.exists():
+            exclusive_json(review_path, review_record)
+        clear_targeted_hints(vault, identifier)
+        return _publish_reviewed(vault, identifier)
 
 
 def process(vault, identifier, approvals=None, *, draft_sha=None, preserve_original=False, runtime_config=None,

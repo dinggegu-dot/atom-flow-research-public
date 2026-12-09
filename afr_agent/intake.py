@@ -10,6 +10,7 @@ import io
 import json
 import os
 from pathlib import Path
+import posixpath
 import re
 import sqlite3
 import stat
@@ -296,25 +297,55 @@ _PPTX_NS = {
     "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
 }
 _REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+_PPTX_MAX_XML_BYTES = 25 * 1024 * 1024
+_PPTX_MAX_ENTRY_BYTES = 4 * 1024 * 1024
+_PPTX_MAX_SLIDES = 500
 
 
-def _pptx_slide_order(archive):
+def _pptx_safe_target(base_dir, target):
+    """规范化 PPTX 关系目标路径并严格限制在 ppt/ 包内，防路径穿越。"""
+    raw = str(target or "").replace("\\", "/").strip()
+    if not raw or raw.startswith(("http://", "https://", "file:", "//")):
+        return None
+    joined = raw.lstrip("/") if raw.startswith("/") else f"{base_dir.rstrip('/')}/{raw}"
+    norm = posixpath.normpath(joined)
+    if norm.startswith("/") or norm.startswith("..") or not norm.startswith("ppt/"):
+        return None
+    return norm
+
+
+def _pptx_read_xml_bounded(archive, name, budget):
+    """有界读取 PPTX 内单个 XML 条目，防御 ZIP 压缩炸弹与伪造解压长度。"""
+    try:
+        info = archive.getinfo(name)
+    except KeyError:
+        raise RequestError("unsupported_file") from None
+    cap = min(_PPTX_MAX_ENTRY_BYTES, budget[0])
+    if info.file_size > _PPTX_MAX_ENTRY_BYTES or info.file_size > budget[0] or cap <= 0:
+        raise RequestError("unsupported_file")
+    with archive.open(info, "r") as stream:
+        raw = stream.read(cap + 1)
+    if len(raw) > cap:
+        raise RequestError("unsupported_file")
+    budget[0] -= len(raw)
+    return raw
+
+
+def _pptx_slide_order(archive, names, budget):
     """依据 presentation.xml 及其关系文件恢复真实幻灯片顺序，缺失时按 slide 编号兜底。"""
-    names = set(archive.namelist())
     ordered = []
     if "ppt/presentation.xml" in names and "ppt/_rels/presentation.xml.rels" in names:
         try:
-            rels_root = ET.fromstring(archive.read("ppt/_rels/presentation.xml.rels"))
+            rels_root = ET.fromstring(_pptx_read_xml_bounded(archive, "ppt/_rels/presentation.xml.rels", budget))
             rel_map = {}
             for rel in rels_root.findall(f"{{{_REL_NS}}}Relationship"):
                 rid = rel.attrib.get("Id", "")
                 target = rel.attrib.get("Target", "")
                 if rid and target:
-                    norm = target.lstrip("/")
-                    if not norm.startswith("ppt/"):
-                        norm = "ppt/" + norm.lstrip("./")
-                    rel_map[rid] = norm
-            pres_root = ET.fromstring(archive.read("ppt/presentation.xml"))
+                    norm = _pptx_safe_target("ppt", target)
+                    if norm:
+                        rel_map[rid] = norm
+            pres_root = ET.fromstring(_pptx_read_xml_bounded(archive, "ppt/presentation.xml", budget))
             rid_attr = f"{{{_PPTX_NS['r']}}}id"
             for sld in pres_root.findall(".//p:sldIdLst/p:sldId", _PPTX_NS):
                 target = rel_map.get(sld.attrib.get(rid_attr, ""))
@@ -326,23 +357,24 @@ def _pptx_slide_order(archive):
         slides = [n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)]
         slides.sort(key=lambda n: int(re.search(r"slide(\d+)\.xml$", n).group(1)))
         ordered = slides
+    if len(ordered) > _PPTX_MAX_SLIDES:
+        raise RequestError("unsupported_file")
     return ordered
 
 
-def _pptx_notes_target(archive, slide_name):
+def _pptx_notes_target(archive, slide_name, names, budget):
     base = Path(slide_name).name
     rels_name = f"ppt/slides/_rels/{base}.rels"
-    if rels_name not in archive.namelist():
+    if rels_name not in names:
         return None
     try:
-        root = ET.fromstring(archive.read(rels_name))
+        root = ET.fromstring(_pptx_read_xml_bounded(archive, rels_name, budget))
     except (ET.ParseError, KeyError):
         return None
     for rel in root.findall(f"{{{_REL_NS}}}Relationship"):
         if "notesSlide" in (rel.attrib.get("Type") or ""):
-            target = (rel.attrib.get("Target") or "").replace("\\", "/")
-            resolved = os.path.normpath(os.path.join("ppt/slides", target)).replace("\\", "/")
-            if resolved in archive.namelist():
+            resolved = _pptx_safe_target("ppt/slides", rel.attrib.get("Target") or "")
+            if resolved and resolved in names:
                 return resolved
     return None
 
@@ -370,12 +402,14 @@ def _extract_pptx_parts(data):
         raise RequestError("unsupported_file") from None
     parts, gaps = [], []
     with zf as archive:
-        slides = _pptx_slide_order(archive)
+        names = set(archive.namelist())
+        budget = [_PPTX_MAX_XML_BYTES]
+        slides = _pptx_slide_order(archive, names, budget)
         if not slides:
             raise RequestError("unsupported_file")
         for slide_idx, slide_name in enumerate(slides, 1):
             try:
-                root = ET.fromstring(archive.read(slide_name))
+                root = ET.fromstring(_pptx_read_xml_bounded(archive, slide_name, budget))
             except (ET.ParseError, KeyError):
                 gaps.append(f"第 {slide_idx} 页 XML 解析失败")
                 continue
@@ -453,10 +487,10 @@ def _extract_pptx_parts(data):
                         ))
 
             # 2. 提取演讲者备注
-            notes_target = _pptx_notes_target(archive, slide_name)
+            notes_target = _pptx_notes_target(archive, slide_name, names, budget)
             if notes_target:
                 try:
-                    nroot = ET.fromstring(archive.read(notes_target))
+                    nroot = ET.fromstring(_pptx_read_xml_bounded(archive, notes_target, budget))
                     note_lines = []
                     for sp in nroot.findall(".//p:spTree/p:sp", _PPTX_NS):
                         ph = sp.find(".//p:nvSpPr/p:nvPr/p:ph", _PPTX_NS)

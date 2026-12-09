@@ -13,9 +13,11 @@ import re
 import sqlite3
 import unicodedata
 from contextlib import closing
-from datetime import datetime, timezone
+from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+from . import storage
 
 
 ROTATION_TITLE_CUES = (
@@ -49,7 +51,7 @@ _ACTIONABLE_COND_RE = re.compile(
     r"(?:\d+(?:\.\d+)?\s*(?:点|%|％|日线|均线|亿|元)|5日|五日|10日|20日|60日|均线|支撑|压力|阻力|止损|减仓|清仓|离场|破位|跌破|站稳|站上|突破|金叉|死叉|缩量|放量|回踩|企稳|不追高|别追|半仓|轻仓|底仓|防守)"
 )
 _HISTORICAL_ANECDOTE_RE = re.compile(
-    r"(?:19\d{2}|200\d|201\d)\s*年|(?:当年|十年前|十几年前|以前|那时候|过去十几年|打个比方|举个例子|比如说|我朋友|买房的时候)"
+    r"(?:19\d{2}|200\d|201\d)\s*年|(?:当年|十年前|十几年前|(?<![日月年底节前])以前|那时候|过去十几年|打个比方|举个例子|比如说|我朋友|买房的时候)"
 )
 
 # 板块关键词表（与工作台 rotation_engine 对齐，并动态融合 shared-taxonomy.json）
@@ -63,7 +65,7 @@ SECTOR_KEYWORDS: List[Tuple[str, Tuple[str, ...]]] = [
     ("汽车/智能驾驶", ("汽车", "智驾", "智能驾驶", "新能源车", "整车", "汽配")),
     ("医药/创新药", ("医药", "创新药", "CXO", "医疗器械", "生物制品", "中药", "医疗")),
     ("大消费/食品饮料", ("消费", "白酒", "食品", "饮料", "家电", "零售", "旅游", "内需")),
-    ("有色/贵金属/资源", ("有色", "黄金", "贵金属", "铜", "铝", "稀土", "小金属", "资源品", "大宗商品")),
+    ("有色/贵金属/资源", ("有色", "黄金", "贵金属", "铜价", "电解铜", "铜矿", "铝价", "电解铝", "氧化铝", "稀土", "小金属", "资源品", "大宗商品")),
     ("化工/顺周期", ("化工", "化纤", "农化", "涨价", "顺周期")),
     ("红利/银行/高股息", ("红利", "高股息", "银行", "煤炭", "石油", "公用事业", "水电", "防御")),
     ("非银/券商/金融", ("券商", "证券", "非银", "保险", "大金融", "牛市旗手")),
@@ -290,11 +292,20 @@ def extract_rotation_signal(
     takeaways = [s[:110] for s in sentences if len(s) >= 10][:4] or [s[:110] for s in sentences[:4]]
 
     if not asof_date:
-        m = re.search(r"(20\d{2})[-/.年]?(\d{1,2})[-/.月]?(\d{1,2})", norm_title)
-        if m:
-            asof_date = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
-        else:
-            asof_date = datetime.now().strftime("%Y-%m-%d")
+        parsed_date = ""
+        for pat in (
+            r"(?<!\d)(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)",
+            r"(?<!\d)(20\d{2})年(\d{1,2})月(\d{1,2})[日号]?",
+            r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)",
+        ):
+            m = re.search(pat, norm_title)
+            if m:
+                try:
+                    parsed_date = date(int(m.group(1)), int(m.group(2)), int(m.group(3))).isoformat()
+                    break
+                except ValueError:
+                    pass
+        asof_date = parsed_date or datetime.now().strftime("%Y-%m-%d")
 
     digest = sha256 or content_hash(norm_text)
     return {
@@ -303,7 +314,7 @@ def extract_rotation_signal(
         "genre": genre_info["genre"],
         "genre_confidence": genre_info["confidence"],
         "asof_date": asof_date,
-        "speaker": speaker or genre_info["speaker"] or "Mistery",
+        "speaker": speaker or genre_info["speaker"] or "策略/市场观点",
         "title": norm_title,
         "market_stance": stance,
         "stance_tone": stance_tone,
@@ -320,7 +331,8 @@ def extract_rotation_signal(
 
 def _ensure_outbox(db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
-    with closing(sqlite3.connect(str(db_path))) as con:
+    with closing(storage.connect(db_path, readonly=False)) as con:
+        con.execute("PRAGMA journal_mode = WAL")
         con.execute(
             """CREATE TABLE IF NOT EXISTS rotation_signals (
                 signal_id TEXT PRIMARY KEY,
@@ -345,7 +357,7 @@ def write_rotation_signal_outbox(vault_path: Path, signal: Dict[str, Any]) -> Di
     """将结构化轮动信号幂等写入 Vault `.afr/rotation-signals.sqlite`。"""
     db_path = Path(vault_path) / ".afr" / "rotation-signals.sqlite"
     _ensure_outbox(db_path)
-    with closing(sqlite3.connect(str(db_path))) as con:
+    with closing(storage.connect(db_path, readonly=False)) as con:
         existing = con.execute(
             "SELECT signal_id FROM rotation_signals WHERE content_sha256 = ?",
             (signal["content_sha256"],),
@@ -383,7 +395,7 @@ def read_rotation_signal_outbox(vault_path: Path, limit: int = 50) -> List[Dict[
     if not db_path.is_file():
         return []
     out: List[Dict[str, Any]] = []
-    with closing(sqlite3.connect(db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5.0)) as con:
+    with closing(storage.connect(db_path, readonly=True)) as con:
         con.row_factory = sqlite3.Row
         for row in con.execute(
             "SELECT * FROM rotation_signals ORDER BY asof_date DESC, created_at DESC LIMIT ?",

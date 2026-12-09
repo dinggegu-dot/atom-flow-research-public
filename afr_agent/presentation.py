@@ -513,6 +513,7 @@ def write_fast_preview(vault, identifier):
 
     target = folder / PREVIEW_FILENAME
     content = ("\n".join(lines) + "\n").encode("utf-8")
+    staged = None
     try:
         with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
             tmp.write(content)
@@ -521,6 +522,8 @@ def write_fast_preview(vault, identifier):
             staged = Path(tmp.name)
         os.replace(staged, target)
     except OSError:
+        if staged is not None:
+            staged.unlink(missing_ok=True)
         return None
     return target.relative_to(Path(vault).resolve()).as_posix()
 
