@@ -81,16 +81,22 @@ def main():
     views = actions.add_parser("refresh-views", help="从本机知识记录重绘知识白板和时间线")
     views.add_argument("--topic", action="append", help="仅重绘指定知识主题和相关导航，可重复")
     outputs_cmd = actions.add_parser("refresh-outputs", help="增量刷新 FTS5 索引与产业/轮动/可核验主张四路出箱")
-    retry = actions.add_parser("retry", help="重排待处理版本（支持后台监听运行时热重排与批量重排）")
+    retry = actions.add_parser("retry", help="重排待处理版本（支持后台监听运行时热重排、批量重排与定向手术修复）")
     retry.add_argument("--sha256", default=None, help="单个待重排文章的原件 SHA-256")
     retry.add_argument("--scope", default=None, help="单个待重排知识批次的 scope 标识")
     retry.add_argument("--all-failed", action="store_true", help="批量重排全部失败的文章与知识批次（默认保留需人工判断项）")
     retry.add_argument("--include-human", action="store_true", help="配合 --all-failed 一并重排需人工复核项")
+    retry.add_argument("--targeted-repair", action="store_true", help="自动附带最近一轮校读 issues 提示进行定向修复")
     retry.add_argument("--no-knowledge", action="store_true", help="配合 --all-failed 仅重排文章，不重排知识批次")
+    human_reviews = actions.add_parser("human-reviews", help="查看所有停在需人工确认状态的文章及具体校读问题")
+    approve_human = actions.add_parser("approve-human", help="显式人工确认带风险徽章签发指定文章")
+    approve_human.add_argument("--sha256", required=True, help="待人工确认签发文章的原件 SHA-256")
+    approve_human.add_argument("--confirm", action="store_true", help="显式确认接受校读提示并签发")
+    approve_human.add_argument("--note", default="", help="人工确认说明（写入审计回执与风险横幅）")
     adopt = actions.add_parser("adopt-candidate", help="采纳已校读的跨篇候选研究问题")
     adopt.add_argument("--batch", required=True)
     adopt.add_argument("--position", required=True, type=int)
-    for cmd in (read, search, scan, evidence, publish, process, watch, curate, baseline, rebind, status, dashboard, views, outputs_cmd, retry, adopt):
+    for cmd in (read, search, scan, evidence, publish, process, watch, curate, baseline, rebind, status, dashboard, views, outputs_cmd, retry, human_reviews, approve_human, adopt):
         cmd.add_argument("--vault", type=Path, required=True)
     try:
         args = parser.parse_args()
@@ -225,7 +231,14 @@ def main():
                 include_knowledge=not args.no_knowledge,
                 include_human=args.include_human,
                 scope=args.scope,
+                targeted_repair=args.targeted_repair,
             )
+        elif args.action == "human-reviews":
+            from .workflow import list_human_reviews
+            data = list_human_reviews(vault)
+        elif args.action == "approve-human":
+            from .workflow import approve_human as confirm_human
+            data = confirm_human(vault, args.sha256, confirm=args.confirm, note=args.note)
         elif args.action == "adopt-candidate":
             from .reconcile import adopt_candidate
             data = adopt_candidate(vault, args.batch, args.position)

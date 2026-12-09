@@ -371,7 +371,15 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         start = moments.get("article_started")
         wait = (_duration(row["admitted"], now) + "（仍在排队）" if status == "排队中"
                 else _duration(row["admitted"], start))
-        progress.append(f"- **{plain(name)}**　{status} · 排队 {wait} · 返工与重试记录 {row['attempts']} 次")
+        preview_note = ""
+        if row["phase"] != "ready":
+            preview_rel = f"{folder}/快速预览.md"
+            try:
+                if inside(vault, preview_rel).is_file():
+                    preview_note = f" · [[{preview_rel}|快速预览（未校读）]]"
+            except RequestError:
+                pass
+        progress.append(f"- **{plain(name)}**　{status}{preview_note} · 排队 {wait} · 返工与重试记录 {row['attempts']} 次")
     if warning:
         label = "投放目录需要重新核对，当前只收录原文"
     elif isinstance(circuit, dict) and circuit.get("state") == "open":
@@ -415,6 +423,25 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
     if unsupported:
         suffixes = sorted({Path(item).suffix.lower() or "无后缀" for item in unsupported})
         details.append(f"> 投放目录另有 {len(unsupported)} 个暂不支持格式的文件已跳过（{'、'.join(suffixes[:4])}）")
+    human_rows = db.execute(
+        "SELECT sha256, folder FROM workflow WHERE phase!='ready' AND error='review_requires_human' ORDER BY admitted DESC LIMIT 6"
+    ).fetchall()
+    if human_rows:
+        details.append(f"> **需人工复核 {len(human_rows)} 篇**（可定向修复或显式确认签发）：")
+        for hrow in human_rows:
+            hsha = hrow["sha256"]
+            hfolder = locations.resolve(hrow["folder"], mapping)
+            hname = hfolder.rsplit("/", 1)[-1].rsplit(" · ", 1)[0]
+            top_issue = ""
+            try:
+                hinfo = semantic.inspect_human_review(vault, hsha)
+                hissues = hinfo.get("issues") or []
+                if hissues:
+                    first_i = hissues[0]
+                    top_issue = f"（{len(hissues)} 条，如第 {first_i.get('source', '?')} 段：{plain(str(first_i.get('detail', ''))[:52])}）"
+            except (RequestError, OSError):
+                pass
+            details.append(f"> - [[{hfolder}/固定原文.md|{_alias(hname)}]] · `{hsha[:12]}`{top_issue}")
     details.extend([">", *[f"> {line}" for line in progress]])
     archive = "资料档案/资料索引.md"
     checks = "资料档案/读取核验/读取核验.md"

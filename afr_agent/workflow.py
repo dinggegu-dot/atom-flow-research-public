@@ -157,9 +157,14 @@ def process_article(vault, identifier, approvals, *, preserve_original, runtime_
     kwargs = {"preserve_original": preserve_original}
     if runtime_config is not None:
         kwargs["runtime_config"] = runtime_config
+    hints = semantic.load_targeted_hints(vault, identifier)
+    if hints:
+        kwargs["targeted_hints"] = hints
     result = semantic.process(vault, identifier, approvals, **kwargs)
     if result["state"] == "existing_publication":
         raise RequestError("legacy_publication_requires_review")
+    if hints:
+        semantic.clear_targeted_hints(vault, identifier)
     count = result.get("topics")
     if count is None:
         count = len(semantic.reviewed_plan(vault, identifier)["groups"])
@@ -888,12 +893,22 @@ class WatchJobs:
                     WHERE sha256=?""", (json.dumps(list(range(1, count + 1))), row["sha256"]))
                 _event(db, row["sha256"], "article_signed")
 
+    def _effective_article_limit(self, config):
+        limit = self.article_workers
+        route = config.for_role("article_reader")
+        if route.runtime == runtime.ANTIGRAVITY and route.fallback_route is None:
+            from . import antigravity
+            if antigravity.should_failover_model(route.resolved_model, min_five_hour_pct=8):
+                return min(limit, 1)
+        return limit
+
     def schedule_articles(self, vault, db, approvals, preserve_original, attempted=None, *, runtime_config=None):
         config = runtime.ensure(runtime_config)
         running = {row["sha256"] for row in self.articles.values()}
         allowed = semantic.approved_versions(approvals, destination=config.required_destinations(runtime.ARTICLE_ROLES))
         now = time.time()
         self._next_retry = self.breaker.next_wakeup(now=now)
+        worker_cap = self._effective_article_limit(config)
         rows = db.execute("SELECT * FROM workflow WHERE phase!='ready' ORDER BY admitted,rowid").fetchall()
         for row in rows:
             sha, error = row["sha256"], row["error"]
@@ -906,7 +921,7 @@ class WatchJobs:
                 continue
             if error != "local_only" and row["attempts"] >= retry_limit_for(error):
                 continue
-            if len(self.articles) >= self.article_workers:
+            if len(self.articles) >= worker_cap:
                 continue
             if not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
                 wakeup = self.breaker.next_wakeup(now=now)
@@ -1046,10 +1061,12 @@ def _maybe_refresh_fast_outputs(vault, db, errors):
                 and inside(vault, fast_index.INDEX_PATH).is_file()
                 and inside(vault, fast_index.ROTATION_OUTBOX_PATH).is_file()
                 and inside(vault, fast_index.CLAIMS_OUTBOX_PATH).is_file()
-                and inside(vault, fast_index.TECH_OUTBOX_PATH).is_file()):
+                and inside(vault, fast_index.TECH_OUTBOX_PATH).is_file()
+                and inside(vault, fast_index.EVENTS_OUTBOX_PATH).is_file()):
             try:
                 prev = json.loads(stamp_path.read_text(encoding="utf-8"))
-                if (prev.get("signed_articles") == len(ready_shas)
+                if (prev.get("schema") == "afr50-outputs-v3"
+                        and prev.get("signed_articles") == len(ready_shas)
                         and prev.get("ledger_sig") == ledger_sig):
                     return None
             except (OSError, ValueError):
@@ -1103,6 +1120,13 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             result["errors"].append({"file": knowledge.OVERVIEW,
                                      "error": str(exc) if isinstance(exc, RequestError) else "local_io_failed"})
     admitted = {row["sha256"]: row["folder"] for row in collected["versions"]}
+    if collected["added"]:
+        from . import presentation
+        for item in collected["added"]:
+            try:
+                presentation.write_fast_preview(vault, item["sha256"])
+            except Exception:
+                pass
     now = int(time.time())
     with contextlib.closing(database(vault)) as db:
         with db:
@@ -1296,15 +1320,35 @@ def drain_control_queue(vault, db, *, running_articles=frozenset(), running_know
         except (OSError, ValueError, RequestError):
             path.unlink(missing_ok=True)
             continue
-        if isinstance(payload, dict) and payload.get("action") == "retry":
+        if isinstance(payload, dict) and payload.get("action") == "approve_human":
+            identifier = payload.get("sha256")
+            note = str(payload.get("note") or "")
+            if (payload.get("confirm") is True and isinstance(identifier, str)
+                    and bool(_HEX64.fullmatch(identifier)) and identifier not in running_articles):
+                try:
+                    res = semantic.approve_human_publication(vault, identifier, confirm=True, note=note)
+                    with db:
+                        db.execute(
+                            "UPDATE workflow SET phase='ready',error=NULL,next_at=0,deferred=?,question_count=0 WHERE sha256=?",
+                            (json.dumps(list(range(1, int(res.get("topics") or 1) + 1))), identifier),
+                        )
+                        _event(db, identifier, "article_signed", detail="human_approved")
+                    processed += 1
+                except (RequestError, OSError, sqlite3.Error):
+                    pass
+        elif isinstance(payload, dict) and payload.get("action") == "retry":
             identifier = payload.get("sha256")
             scope = payload.get("scope")
             all_failed = bool(payload.get("all_failed"))
             include_knowledge = bool(payload.get("include_knowledge", True))
             include_human = bool(payload.get("include_human", False))
+            targeted_repair = bool(payload.get("targeted_repair", False))
             valid_id = identifier is None or (isinstance(identifier, str) and bool(_HEX64.fullmatch(identifier)))
             valid_scope = scope is None or (isinstance(scope, str) and bool(_SCOPE_HEX.fullmatch(scope)))
             if valid_id and valid_scope and (all_failed or identifier or scope):
+                if targeted_repair and identifier:
+                    _prepare_targeted_repair_hints(vault, identifier)
+                    include_human = True
                 with db:
                     _apply_retry_locked(
                         db,
@@ -1323,7 +1367,102 @@ def drain_control_queue(vault, db, *, running_articles=frozenset(), running_know
     return processed
 
 
-def retry(vault, identifier=None, *, all_failed=False, include_knowledge=True, include_human=False, scope=None):
+def _prepare_targeted_repair_hints(vault, identifier):
+    """从最近一轮校读回执中提取精准修复提示，供定向手术修复注入。"""
+    try:
+        info = semantic.inspect_human_review(vault, identifier)
+    except (RequestError, OSError):
+        return ()
+    hints = []
+    for issue in info.get("issues") or ():
+        if isinstance(issue, dict):
+            hints.append(
+                f"[start={issue.get('start')}, source=第{issue.get('source')}段, kind={issue.get('kind')}] "
+                f"{issue.get('detail', '')}"
+            )
+    if hints:
+        semantic.save_targeted_hints(vault, identifier, hints)
+    return tuple(hints)
+
+
+def list_human_reviews(vault):
+    """列出全部停在 review_requires_human 的文章及其最近一轮逐条校读问题，零模型开销。"""
+    vault = Path(vault).resolve()
+    items = []
+    with contextlib.closing(database(vault)) as db:
+        rows = db.execute(
+            "SELECT sha256, folder, admitted, attempts, error FROM workflow "
+            "WHERE phase!='ready' AND error='review_requires_human' ORDER BY admitted DESC, rowid DESC"
+        ).fetchall()
+    mapping = locations.load(vault)
+    for row in rows:
+        sha = row["sha256"]
+        try:
+            info = semantic.inspect_human_review(vault, sha)
+        except (RequestError, OSError):
+            folder = locations.resolve(row["folder"], mapping)
+            info = {
+                "sha256": sha,
+                "title": folder.rsplit("/", 1)[-1].rsplit(" · ", 1)[0],
+                "folder": folder,
+                "source_path": f"{folder}/固定原文.md",
+                "preview_path": f"{folder}/快速预览.md" if inside(vault, f"{folder}/快速预览.md").is_file() else "",
+                "review_role": "",
+                "issues": [],
+                "has_draft": False,
+                "draft_role": "",
+            }
+        items.append({
+            "sha256": sha,
+            "title": info["title"],
+            "folder": info["folder"],
+            "admitted": row["admitted"],
+            "attempts": row["attempts"],
+            "review_role": info["review_role"],
+            "issue_count": len(info["issues"]),
+            "issues": info["issues"][:12],
+            "has_draft": bool(info.get("has_draft")),
+            "draft_role": info.get("draft_role", ""),
+            "source_path": info["source_path"],
+            "preview_path": info.get("preview_path", ""),
+        })
+    return {"items": items, "count": len(items)}
+
+
+def approve_human(vault, identifier, *, confirm=False, note=""):
+    """显式确认将 review_requires_human 文章以带风险徽章方式签发（在线监听时自动走控制队列）。"""
+    if confirm is not True:
+        raise RequestError("confirmation_required")
+    if not isinstance(identifier, str) or not _HEX64.fullmatch(identifier):
+        raise RequestError("invalid_request")
+    try:
+        with watcher_lock(vault), contextlib.closing(database(vault)) as db:
+            res = semantic.approve_human_publication(vault, identifier, confirm=True, note=note)
+            with db:
+                db.execute(
+                    "UPDATE workflow SET phase='ready',error=NULL,next_at=0,deferred=?,question_count=0 WHERE sha256=?",
+                    (json.dumps(list(range(1, int(res.get("topics") or 1) + 1))), identifier),
+                )
+                _event(db, identifier, "article_signed", detail="human_approved")
+            errors = []
+            _index_ready_articles(vault, db, errors)
+            _maybe_refresh_fast_outputs(vault, db, errors)
+        return {**res, "human_approved": True, "state": "published"}
+    except RequestError as exc:
+        if str(exc) != "watcher_running":
+            raise
+        request_id = _enqueue_control_request(vault, {
+            "version": 1,
+            "action": "approve_human",
+            "sha256": identifier,
+            "confirm": True,
+            "note": str(note or "")[:300],
+        })
+        return {"sha256": identifier, "state": "queued_live", "human_approved": True, "request": request_id}
+
+
+def retry(vault, identifier=None, *, all_failed=False, include_knowledge=True, include_human=False, scope=None,
+          targeted_repair=False):
     """重排失败的文章或知识批次：监听离线时立即落库，监听在线时无中断热投递到控制队列。"""
     if not all_failed and not identifier and not scope:
         raise RequestError("invalid_request")
@@ -1331,6 +1470,9 @@ def retry(vault, identifier=None, *, all_failed=False, include_knowledge=True, i
         raise RequestError("invalid_request")
     if scope is not None and (not isinstance(scope, str) or not _SCOPE_HEX.fullmatch(scope)):
         raise RequestError("invalid_request")
+    if targeted_repair and identifier:
+        _prepare_targeted_repair_hints(vault, identifier)
+        include_human = True
     try:
         with watcher_lock(vault), contextlib.closing(database(vault)) as db, db:
             counts = _apply_retry_locked(
@@ -1352,6 +1494,7 @@ def retry(vault, identifier=None, *, all_failed=False, include_knowledge=True, i
             "all_failed": bool(all_failed),
             "include_knowledge": bool(include_knowledge),
             "include_human": bool(include_human),
+            "targeted_repair": bool(targeted_repair),
         })
         result = {"state": "queued_live", "request": request_id}
         if identifier:
@@ -1360,6 +1503,8 @@ def retry(vault, identifier=None, *, all_failed=False, include_knowledge=True, i
             result["scope"] = scope
         if all_failed:
             result["all_failed"] = True
+        if targeted_repair:
+            result["targeted_repair"] = True
         return result
     if all_failed:
         return {"state": "queued", "all_failed": True, **counts}
@@ -1367,4 +1512,7 @@ def retry(vault, identifier=None, *, all_failed=False, include_knowledge=True, i
         raise RequestError("not_found")
     if scope:
         return {"scope": scope, "state": "queued"}
-    return {"sha256": identifier, "state": "queued"}
+    res = {"sha256": identifier, "state": "queued"}
+    if targeted_repair:
+        res["targeted_repair"] = True
+    return res

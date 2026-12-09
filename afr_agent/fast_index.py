@@ -26,8 +26,10 @@ OUTBOX_PATH = ".afr/signals-outbox.sqlite"
 ROTATION_OUTBOX_PATH = ".afr/rotation-signals.sqlite"
 CLAIMS_OUTBOX_PATH = ".afr/claims-outbox.sqlite"
 TECH_OUTBOX_PATH = ".afr/tech-insights.sqlite"
+EVENTS_OUTBOX_PATH = ".afr/events-outbox.sqlite"
+FEEDBACK_DB_PATH = ".afr/finance-feedback.sqlite"
 OUTPUTS_STAMP_PATH = ".afr/outputs-refresh.json"
-INDEX_SCHEMA_VERSION = "afr-fast-index-v1"
+INDEX_SCHEMA_VERSION = "afr-fast-index-v2"
 
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_TOKEN = re.compile(r"[a-z0-9][a-z0-9._+-]{0,31}")
@@ -112,6 +114,235 @@ def _obsidian_uri(vault: Path, relative_path: str) -> str:
         + "&file="
         + quote(relative_path, safe="")
     )
+
+
+_PFBOEC_CUES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("C", ("现金流", "回款", "分红", "自由现金流", "股息", "经营现金")),
+    ("E", ("净利润", "营收同比", "业绩预告", "业绩兑现", "毛利率提升", "财报", "扣非")),
+    ("O", ("量产", "交付", "订单", "定点", "签约", "出货", "放量", "批量供货", "中标")),
+    ("B", ("招标", "建设", "开工", "扩产", "投产", "装机", "产线", "采购")),
+    ("F", ("特别国债", "财政", "预算", "补贴", "贴息", "融资", "资本开支", "拨款")),
+    ("P", ("政策", "规划", "顶层设计", "国常会", "发改委", "工信部", "标准", "指导意见")),
+)
+
+
+def _infer_pfboec_stage(stage: str = "", text: str = "") -> str:
+    """将阶段与正文映射为 P-F-B-O-E-C 产业兑现层级。"""
+    if stage in ("支付",):
+        return "C"
+    if stage in ("量产", "交付", "定点", "签约", "推广", "生产部署"):
+        return "O"
+    if stage in ("实际建设", "投产", "试点"):
+        return "B"
+    if stage in ("审批",):
+        return "P"
+    hay = text or ""
+    for code, cues in _PFBOEC_CUES:
+        if any(c in hay for c in cues):
+            return code
+    return ""
+
+
+def _read_finance_feedback(vault: Path) -> dict:
+    """只读读取下游 61580 回写的脱敏验证回执（TOPS 来源胜率、★我的已核验研判、证伪警示）。"""
+    fb_path = inside(vault, FEEDBACK_DB_PATH)
+    empty = {"sources": {}, "syntheses": [], "falsified": []}
+    if not fb_path.is_file():
+        return empty
+    sources: dict[str, dict] = {}
+    syntheses: list[dict] = []
+    falsified: list[dict] = []
+    try:
+        with contextlib.closing(storage.connect(fb_path, readonly=True)) as conn:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "source_feedback" in tables:
+                for row in conn.execute(
+                    "SELECT source_org, total_scored, hit_count, partial_count, miss_count, invalidated_count, "
+                    "hit_rate_pct, avg_excess_pct, updated_at FROM source_feedback"
+                ):
+                    org = str(row[0] or "").strip()
+                    if not org:
+                        continue
+                    scored = int(row[1] or 0)
+                    hit_rate = float(row[6]) if row[6] is not None else None
+                    badge = (
+                        f"TOPS 命中率 {hit_rate:.0f}%（{scored}条）"
+                        if (hit_rate is not None and scored >= 3)
+                        else (f"TOPS 已核 {scored} 条（样本<3）" if scored > 0 else "")
+                    )
+                    sources[org.casefold()] = {
+                        "source_org": org,
+                        "verified_count": scored,
+                        "hit_count": int(row[2] or 0),
+                        "partial_count": int(row[3] or 0),
+                        "miss_count": int(row[4] or 0),
+                        "invalidated_count": int(row[5] or 0),
+                        "hit_rate_pct": hit_rate,
+                        "avg_excess_pct": float(row[7]) if row[7] is not None else None,
+                        "low_sample": scored < 3,
+                        "badge": badge,
+                        "updated_at": str(row[8] or ""),
+                    }
+            if "verified_syntheses" in tables:
+                for row in conn.execute(
+                    "SELECT view_id, asof_date, title, speaker, market_stance, position_bias, "
+                    "sectors_json, key_takeaways_json, parent_view_id, updated_at "
+                    "FROM verified_syntheses ORDER BY asof_date DESC, updated_at DESC LIMIT 40"
+                ):
+                    syntheses.append({
+                        "view_id": str(row[0] or ""),
+                        "asof_date": str(row[1] or ""),
+                        "title": str(row[2] or ""),
+                        "speaker": str(row[3] or "我的研判"),
+                        "market_stance": str(row[4] or ""),
+                        "position_bias": str(row[5] or ""),
+                        "sectors": json.loads(row[6] or "[]"),
+                        "key_takeaways": json.loads(row[7] or "[]"),
+                        "parent_view_id": str(row[8] or ""),
+                        "updated_at": str(row[9] or ""),
+                    })
+            if "scored_claims_log" in tables:
+                for row in conn.execute(
+                    "SELECT claim_id, source_org, theme, debate_topic, thesis, verify_status, "
+                    "realized_excess_pct, verify_note, due_date, verified_at "
+                    "FROM scored_claims_log WHERE verify_status IN ('verified_miss', 'invalidated') "
+                    "ORDER BY verified_at DESC LIMIT 40"
+                ):
+                    falsified.append({
+                        "claim_id": str(row[0] or ""),
+                        "source_org": str(row[1] or ""),
+                        "theme": str(row[2] or ""),
+                        "debate_topic": str(row[3] or ""),
+                        "thesis": str(row[4] or ""),
+                        "verify_status": str(row[5] or ""),
+                        "realized_excess_pct": float(row[6]) if row[6] is not None else None,
+                        "verify_note": str(row[7] or ""),
+                        "due_date": str(row[8] or ""),
+                        "verified_at": str(row[9] or ""),
+                    })
+    except (OSError, ValueError, sqlite3.Error):
+        return empty
+    return {"sources": sources, "syntheses": syntheses, "falsified": falsified}
+
+
+def _match_source_record(speaker: str, title: str, feedback_sources: dict[str, dict]) -> dict | None:
+    if not feedback_sources:
+        return None
+    for cand in (speaker, _clean_source_org(speaker, title)):
+        key = str(cand or "").strip().casefold()
+        if key and key in feedback_sources:
+            return feedback_sources[key]
+    return None
+
+
+def _read_finance_context(groups: list[frozenset[str]], *, finance_dir: Path | None = None) -> dict:
+    """只读读取本机金融研究中枢快照（动态产业链、SW2 行业动量与活跃路标），未挂载时优雅降级。"""
+    target_dir = finance_dir
+    if target_dir is None:
+        env_dir = os.environ.get("AFR_FINANCE_DATA_DIR", "").strip()
+        if env_dir:
+            target_dir = Path(env_dir).expanduser()
+    if target_dir is None or not target_dir.is_dir():
+        return {"available": False, "sectors": [], "sw2_snapshot": [], "active_signposts": []}
+
+    sectors_hit: list[dict] = []
+    sw2_hit: list[dict] = []
+    signposts_hit: list[dict] = []
+
+    bb_path = target_dir / "v05-chains-blackboard.sqlite3"
+    if bb_path.is_file():
+        try:
+            with contextlib.closing(storage.connect(bb_path, readonly=True)) as conn:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "sector_chains" in tables:
+                    for sid, name, summary, contra, afr_q in conn.execute(
+                        "SELECT sector_id, name, summary, primary_contradiction, afr_query FROM sector_chains"
+                    ):
+                        hay = f"{sid} {name} {summary} {contra} {afr_q}".casefold()
+                        hits, _ = _score_groups(hay, groups)
+                        if not hits:
+                            continue
+                        theses = []
+                        if "living_theses" in tables:
+                            theses = [
+                                {"title": r[0], "status": r[1]}
+                                for r in conn.execute(
+                                    "SELECT title, status FROM living_theses WHERE sector_id=? ORDER BY updated_at DESC LIMIT 4",
+                                    (sid,),
+                                )
+                            ]
+                        core_cnt = 0
+                        if "dual_track_stocks" in tables:
+                            core_cnt = int(conn.execute(
+                                "SELECT COUNT(*) FROM dual_track_stocks WHERE sector_id=? AND track='core_a'",
+                                (sid,),
+                            ).fetchone()[0])
+                        sectors_hit.append({
+                            "sector_id": sid,
+                            "name": name,
+                            "primary_contradiction": str(contra or "")[:140],
+                            "core_a_count": core_cnt,
+                            "living_theses": theses,
+                        })
+        except (OSError, sqlite3.Error):
+            pass
+
+    mkt_path = target_dir / "v06-market-cache.sqlite3"
+    if mkt_path.is_file():
+        try:
+            with contextlib.closing(storage.connect(mkt_path, readonly=True)) as conn:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "sw_daily" in tables:
+                    latest_row = conn.execute("SELECT MAX(trade_date) FROM sw_daily").fetchone()
+                    latest_dt = latest_row[0] if latest_row and latest_row[0] else ""
+                    if latest_dt:
+                        for code, nm, pct_chg, pe, pb in conn.execute(
+                            "SELECT ts_code, name, pct_change, pe, pb FROM sw_daily WHERE trade_date=?",
+                            (latest_dt,),
+                        ):
+                            if _score_groups(str(nm or "").casefold(), groups)[0] > 0:
+                                sw2_hit.append({
+                                    "ts_code": code,
+                                    "name": nm,
+                                    "trade_date": latest_dt,
+                                    "pct_change": pct_chg,
+                                    "pe": pe,
+                                    "pb": pb,
+                                })
+                                if len(sw2_hit) >= 6:
+                                    break
+        except (OSError, sqlite3.Error):
+            pass
+
+    ws_path = target_dir / "v03-workspace.sqlite3"
+    if ws_path.is_file():
+        try:
+            with contextlib.closing(storage.connect(ws_path, readonly=True)) as conn:
+                tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "afr_claims" in tables:
+                    for cid, ttl, org, th, thesis, due, vst in conn.execute(
+                        "SELECT id, title, source_org, theme, thesis, due_date, verify_status FROM afr_claims ORDER BY seq DESC LIMIT 80"
+                    ):
+                        if _score_groups(f"{ttl} {th} {thesis}".casefold(), groups)[0] > 0:
+                            signposts_hit.append({
+                                "id": cid,
+                                "title": str(ttl or "")[:80],
+                                "source_org": org,
+                                "theme": th,
+                                "due_date": due or "",
+                                "verify_status": vst or "pending",
+                            })
+                            if len(signposts_hit) >= 6:
+                                break
+        except (OSError, sqlite3.Error):
+            pass
+
+    return {
+        "available": True,
+        "sectors": sectors_hit[:5],
+        "sw2_snapshot": sw2_hit[:6],
+        "active_signposts": signposts_hit[:6],
+    }
 
 
 def _infer_stage_level(stage: str = "", text: str = "") -> str:
@@ -303,8 +534,39 @@ def _rebuild_articles_and_topics(
                 conditions = vp.get("conditions") or []
                 ents = vp.get("entities") or []
                 evs = vp.get("evidence") or []
-                chain_node = vp.get("chain_node") or ""
-                company_claims = vp.get("company_claims") or []
+                stage_lvl = _infer_stage_level(str(vp.get("stage", "")), str(vp.get("judgment", "")))
+                chain_node = str(vp.get("chain_node") or "").strip()
+                if not chain_node:
+                    chain_node = entities.match_chain_node(f"{title} {vp.get('judgment', '')} {' '.join(ents)}")
+                raw_cc = vp.get("company_claims") or []
+                company_claims = []
+                seen_cc: set[str] = set()
+                for item in raw_cc:
+                    if not isinstance(item, dict):
+                        continue
+                    comp = str(item.get("company") or "").strip()
+                    if not comp:
+                        continue
+                    enriched = dict(item)
+                    if not enriched.get("ts_code"):
+                        code = entities.lookup_stock_code(comp)
+                        if code:
+                            enriched["ts_code"] = code
+                    key = str(enriched.get("ts_code") or comp)
+                    if key not in seen_cc:
+                        seen_cc.add(key)
+                        company_claims.append(enriched)
+                if len(company_claims) < 6:
+                    for auto_item in entities.extract_company_claims(
+                        f"{vp.get('judgment', '')} {' '.join(grounds)}",
+                        ents,
+                        stage_level=stage_lvl,
+                        limit=6 - len(company_claims),
+                    ):
+                        key = str(auto_item.get("ts_code") or auto_item.get("company") or "")
+                        if key and key not in seen_cc:
+                            seen_cc.add(key)
+                            company_claims.append(auto_item)
                 cur = conn.execute(
                     """INSERT INTO viewpoints
                        (sha256, card_id, viewpoint_id, judgment, speaker, kind, stage, event_date,
@@ -515,8 +777,10 @@ def build_research_pack(
     limit_topics: int = 6,
     limit_articles: int = 8,
     limit_passages: int = 10,
+    include_finance_context: bool = False,
+    finance_dir: Path | None = None,
 ) -> dict:
-    """一次调用完成跨知识库 + 签发观点 + 全文(含历史迁移)的毫秒级综合研究包组装。"""
+    """一次调用完成跨知识库 + 签发观点 + 全文 + 历史来源胜率 + ★我的研判 + 可选金融中枢快照的毫秒级综合研究包组装。"""
     t0 = time.perf_counter()
     groups = entities.query_groups(query)
     if not groups:
@@ -531,6 +795,8 @@ def build_research_pack(
     allowed_signed = set(versions)
     allowed_all = allowed_signed | set(legacy_map.keys())
     expanded_terms = sorted({alias for group in groups for alias in group})[:24]
+    feedback = _read_finance_feedback(vault)
+    feedback_sources = feedback["sources"]
 
     fts_tokens = _query_fts_terms(groups)
     fts_expr = _fts_or_expr(fts_tokens)
@@ -761,34 +1027,37 @@ def build_research_pack(
                 if hits == 0:
                     continue
                 score = full * 15 + hits * 5 + (2 if kind in ("reported_fact", "interpretation") else 1)
+                track_rec = _match_source_record(speaker, art["title"], feedback_sources)
+                if track_rec and not track_rec["low_sample"] and isinstance(track_rec.get("hit_rate_pct"), (int, float)):
+                    if track_rec["hit_rate_pct"] >= 60.0:
+                        score += 3
+                    elif track_rec["hit_rate_pct"] < 40.0:
+                        score -= 2
                 first_num = evs[0]["number"] if evs else 1
                 ev_path = f"{art['source_path']}#^e{first_num}"
-                ranked_vps.append(
-                    (
-                        -score,
-                        sha,
-                        vid,
-                        {
-                            "sha256": sha,
-                            "article_title": art["title"],
-                            "viewpoint_id": vpid,
-                            "card_id": card_id,
-                            "judgment": knowledge._short(judgment, 200),
-                            "speaker": speaker,
-                            "kind": kind,
-                            "stage": stage,
-                            "stage_level": _infer_stage_level(stage, judgment),
-                            "event_date": ev_date,
-                            "grounds": [knowledge._short(g, 120) for g in grounds[:3]],
-                            "conditions": [knowledge._short(c, 120) for c in conditions[:3]],
-                            "entities": ents[:6],
-                            "chain_node": chain_node,
-                            "company_claims": company_claims[:4],
-                            "source_path": ev_path,
-                            "obsidian_uri": _obsidian_uri(vault, ev_path),
-                        },
-                    )
-                )
+                vp_payload = {
+                    "sha256": sha,
+                    "article_title": art["title"],
+                    "viewpoint_id": vpid,
+                    "card_id": card_id,
+                    "judgment": knowledge._short(judgment, 200),
+                    "speaker": speaker,
+                    "kind": kind,
+                    "stage": stage,
+                    "stage_level": _infer_stage_level(stage, judgment),
+                    "pfboec_stage": _infer_pfboec_stage(stage, f"{judgment} {' '.join(grounds)}"),
+                    "event_date": ev_date,
+                    "grounds": [knowledge._short(g, 120) for g in grounds[:3]],
+                    "conditions": [knowledge._short(c, 120) for c in conditions[:3]],
+                    "entities": ents[:6],
+                    "chain_node": chain_node,
+                    "company_claims": company_claims[:4],
+                    "source_path": ev_path,
+                    "obsidian_uri": _obsidian_uri(vault, ev_path),
+                }
+                if track_rec:
+                    vp_payload["source_track_record"] = track_rec
+                ranked_vps.append((-score, sha, vid, vp_payload))
 
         ranked_vps.sort(key=lambda item: (item[0], item[1], item[2]))
         seen_vp_per_article: Counter[str] = Counter()
@@ -892,7 +1161,7 @@ def build_research_pack(
     finally:
         conn.close()
 
-    # 整理时间线（新事件在前）与实体汇总
+    # 整理时间线（新事件在前）、实体汇总，以及严格分区的「★ 我的已核验研判」与「历史证伪警示」
     timeline_out.sort(key=lambda item: item.get("date") or "", reverse=True)
     entity_summary = [
         {
@@ -903,9 +1172,27 @@ def build_research_pack(
         }
         for ent, count in entity_counter.most_common(16)
     ]
+    my_syntheses = []
+    for syn in feedback["syntheses"]:
+        hay = " ".join((
+            syn.get("title", ""), syn.get("market_stance", ""), syn.get("position_bias", ""),
+            " ".join(str(s.get("sector", "")) for s in syn.get("sectors") or () if isinstance(s, dict)),
+            " ".join(str(k) for k in syn.get("key_takeaways") or ()),
+        )).casefold()
+        if _score_groups(hay, groups)[0] > 0:
+            my_syntheses.append(syn)
+            if len(my_syntheses) >= 5:
+                break
+    falsified_pitfalls = []
+    for pit in feedback["falsified"]:
+        hay = f"{pit.get('theme', '')} {pit.get('debate_topic', '')} {pit.get('thesis', '')} {pit.get('verify_note', '')}".casefold()
+        if _score_groups(hay, groups)[0] > 0:
+            falsified_pitfalls.append(pit)
+            if len(falsified_pitfalls) >= 5:
+                break
 
     latency_ms = round((time.perf_counter() - t0) * 1000, 2)
-    return {
+    pack = {
         "query": query,
         "expanded_terms": expanded_terms,
         "latency_ms": latency_ms,
@@ -922,11 +1209,19 @@ def build_research_pack(
         "entity_summary": entity_summary,
         "articles": list(articles_hit.values()),
         "passages": passages_out,
+        "my_verified_synthesis": my_syntheses,
+        "falsified_pitfalls": falsified_pitfalls,
         "coverage_note": (
             f"本次检索覆盖 {len(allowed_signed)} 篇已签发文章与 {len(legacy_map)} 篇获准历史归档，"
-            f"命中 {len(topics_out)} 个知识主题、{len(viewpoints_out)} 条结构化观点、{len(passages_out)} 条固定原文片段。"
+            f"命中 {len(topics_out)} 个知识主题、{len(viewpoints_out)} 条结构化观点、{len(passages_out)} 条固定原文片段"
+            + (f"，并匹配 {len(my_syntheses)} 条「★ 我的研判」" if my_syntheses else "")
+            + (f"与 {len(falsified_pitfalls)} 条历史证伪警示" if falsified_pitfalls else "")
+            + "。"
         ),
     }
+    if include_finance_context or finance_dir is not None:
+        pack["finance_context"] = _read_finance_context(groups, finance_dir=finance_dir)
+    return pack
 
 
 # ---------------------------------------------------------------------------
@@ -986,13 +1281,75 @@ def _extract_sanitized_keywords(topic: dict, events: list[dict]) -> list[str]:
     return cleaned
 
 
-def emit_topic_signals(vault: Path, state: dict, topic_ids: list[str] | set[str]) -> int:
-    """在知识账本入账后向 .afr/signals-outbox.sqlite 写入脱敏的逻辑变化信号。"""
+_REVISED_RELATIONS = frozenset({"更正", "修正", "correction", "revised"})
+_INVALIDATED_CUES = ("证伪", "撤回", "推翻", "作废", "失效", "取消", "终止")
+
+
+def _classify_logic_event_type(latest: dict, events: list[dict]) -> str:
+    """将知识主题最新事件映射为标准活逻辑状态机（proposed/strengthened/revised/contested/invalidated）。"""
+    rel = str(latest.get("relation") or "").strip()
+    kind = str(latest.get("kind") or "").strip()
+    claim_blob = f"{latest.get('claim', '')} {latest.get('headline', '')}"
+    if rel in _REVISED_RELATIONS or str(latest.get("supersedes") or "").strip():
+        if any(cue in claim_blob for cue in _INVALIDATED_CUES):
+            return "invalidated"
+        return "revised"
+    if rel in _CONTESTED_RELATIONS or kind in _CONTESTED_KINDS:
+        return "contested"
+    if len(events) == 1 or rel == "新增":
+        return "proposed"
+    return "strengthened"
+
+
+def _resolve_signal_source_date(
+    latest: dict,
+    admitted_dates: dict[str, str],
+    article_titles: dict[str, str],
+) -> str:
+    """优先提取可核验的事件/来源日期，避免在已有标题或入库日时回退为“原件修改时间待核”。"""
+    raw_label = str(knowledge._source_label(latest) or "").strip()
+    if raw_label and "待核" not in raw_label:
+        m = re.search(r"(20\d{2}-\d{2}-\d{2})", raw_label)
+        if m:
+            return m.group(1)
+        m_ym = re.search(r"(20\d{2}-\d{2})", raw_label)
+        if m_ym:
+            return m_ym.group(1)
+    raw_date = str(latest.get("date") or "").strip()
+    if re.fullmatch(r"20\d{2}-\d{2}-\d{2}", raw_date):
+        return raw_date
+    sha = str(latest.get("sha256") or "")
+    title = str(latest.get("article_title") or article_titles.get(sha) or "")
+    inferred = _infer_date_from_title(title, fallback="") if title else ""
+    if inferred:
+        return inferred
+    if sha in admitted_dates:
+        return admitted_dates[sha]
+    if re.fullmatch(r"20\d{2}(?:-\d{2})?", raw_date):
+        return raw_date
+    return ""
+
+
+def emit_topic_signals(vault: Path, state: dict, topic_ids: list[str] | set[str], *, prune_missing: bool = False) -> int:
+    """在知识账本入账后向 .afr/signals-outbox.sqlite 写入脱敏的逻辑变化信号（按 topic_id 精确去重）。"""
     vault = Path(vault).resolve()
     topics = state.get("topics", {}) if isinstance(state, dict) else {}
     if not topic_ids or not topics:
         return 0
     mapping = locations.load(vault)
+    admitted_dates = _workflow_admitted_dates(vault)
+    article_titles: dict[str, str] = {}
+    idx_path = inside(vault, INDEX_PATH)
+    if idx_path.is_file():
+        try:
+            with contextlib.closing(storage.connect(idx_path, readonly=True)) as iconn:
+                article_titles = {
+                    r[0]: r[1]
+                    for r in iconn.execute("SELECT sha256, title FROM articles")
+                    if isinstance(r[0], str)
+                }
+        except (OSError, sqlite3.Error):
+            article_titles = {}
     outbox_path = inside(vault, OUTBOX_PATH)
     outbox_path.parent.mkdir(parents=True, exist_ok=True)
     emitted = 0
@@ -1000,6 +1357,11 @@ def emit_topic_signals(vault: Path, state: dict, topic_ids: list[str] | set[str]
     with contextlib.closing(storage.connect(outbox_path, readonly=False)) as conn:
         _init_outbox_schema(conn)
         with conn:
+            if prune_missing:
+                active_tids = set(topics.keys())
+                for (old_tid,) in conn.execute("SELECT DISTINCT topic_id FROM signals_outbox").fetchall():
+                    if old_tid not in active_tids:
+                        conn.execute("DELETE FROM signals_outbox WHERE topic_id=?", (old_tid,))
             for tid in topic_ids:
                 topic = topics.get(tid)
                 if not isinstance(topic, dict):
@@ -1008,13 +1370,7 @@ def emit_topic_signals(vault: Path, state: dict, topic_ids: list[str] | set[str]
                 if not events:
                     continue
                 latest = events[-1]
-                rel = str(latest.get("relation") or "")
-                if rel in _CONTESTED_RELATIONS:
-                    ev_type = "contradiction"
-                elif len(events) == 1:
-                    ev_type = "new_topic"
-                else:
-                    ev_type = "logic_update"
+                ev_type = _classify_logic_event_type(latest, events)
 
                 evidence_refs = [
                     {
@@ -1029,12 +1385,14 @@ def emit_topic_signals(vault: Path, state: dict, topic_ids: list[str] | set[str]
                 category = knowledge._category(topic)
                 obj_name = str(topic.get("object", ""))[:60]
                 dimension = str(topic.get("dimension", ""))[:60]
-                src_date = knowledge._source_label(latest)
+                src_date = _resolve_signal_source_date(latest, admitted_dates, article_titles)
                 headline_short = knowledge._short(f"{obj_name}｜{dimension}（{ev_type}）", 80)
                 sig_hash = hashlib.sha256(
                     f"{tid}:{latest['id']}:{ev_type}".encode("utf-8")
                 ).hexdigest()[:20]
                 signal_id = f"sig-{sig_hash}"
+                # 每个 topic_id 仅保留最新事件对应的精准状态信号，清除历史重复残留
+                conn.execute("DELETE FROM signals_outbox WHERE topic_id=? AND signal_id!=?", (tid, signal_id))
                 conn.execute(
                     """INSERT OR REPLACE INTO signals_outbox
                        (signal_id, topic_id, event_type, category, object_name, dimension,
@@ -1065,7 +1423,7 @@ def sync_signals_from_ledger(vault: Path) -> int:
     if not ledger_path.is_file():
         return 0
     state = knowledge._state(ledger_path)
-    return emit_topic_signals(vault, state, list(state.get("topics", {}).keys()))
+    return emit_topic_signals(vault, state, list(state.get("topics", {}).keys()), prune_missing=True)
 
 
 def list_logic_signals(
@@ -1238,31 +1596,92 @@ def _infer_date_from_title(title: str, fallback: str = "") -> str:
     s = rotation_genre.normalize_text(title)
     m4 = re.search(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})", s)
     if m4:
-        return f"{int(m4.group(1)):04d}-{int(m4.group(2)):02d}-{int(m4.group(3)):02d}"
-    m8 = re.search(r"(20\d{2})(\d{2})(\d{2})", s)
-    if m8 and 1 <= int(m8.group(2)) <= 12 and 1 <= int(m8.group(3)) <= 31:
-        return f"{m8.group(1)}-{m8.group(2)}-{m8.group(3)}"
+        try:
+            return date(int(m4.group(1)), int(m4.group(2)), int(m4.group(3))).isoformat()
+        except ValueError:
+            pass
+    m8 = re.search(r"(?<!\d)(20\d{2})(\d{2})(\d{2})(?!\d)", s)
+    if m8:
+        try:
+            return date(int(m8.group(1)), int(m8.group(2)), int(m8.group(3))).isoformat()
+        except ValueError:
+            pass
     m6 = re.search(r"(?<!\d)(2[4-9])(0[1-9]|1[0-2])(0[1-9]|[12]\d|3[01])(?!\d)", s)
     if m6:
-        return f"20{m6.group(1)}-{m6.group(2)}-{m6.group(3)}"
-    return fallback or date.today().isoformat()
+        try:
+            return date(2000 + int(m6.group(1)), int(m6.group(2)), int(m6.group(3))).isoformat()
+        except ValueError:
+            pass
+    return fallback
 
 
-def _infer_claim_due_date(text: str, pub_date: str) -> str:
+def _resolve_article_published_date(title: str, ev_date: str, fallback_day: str = "") -> str:
+    """严格区分文章发布日与观点中的未来验证路标日：绝不把未来日期写成 published_date。"""
+    today_iso = date.today().isoformat()
+    from_title = _infer_date_from_title(title or "", fallback="")
+    if from_title and from_title <= today_iso:
+        return from_title
+    if fallback_day and re.fullmatch(r"\d{4}-\d{2}-\d{2}", fallback_day) and fallback_day <= today_iso:
+        return fallback_day
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(ev_date or "")) and str(ev_date) <= today_iso:
+        return str(ev_date)
+    return from_title or fallback_day or today_iso
+
+
+def _infer_claim_due_date(text: str, pub_date: str, *, event_date: str = "") -> str:
     try:
         base = date.fromisoformat(pub_date) if re.fullmatch(r"\d{4}-\d{2}-\d{2}", pub_date or "") else date.today()
     except ValueError:
         base = date.today()
     norm = rotation_genre.normalize_text(text)
+
+    # 1. 优先识别文本中显式的具体验证/到期日期（YYYY-MM-DD / YYYY年M月D日）
+    explicit_dates: list[date] = []
+    for m_full in re.finditer(r"(202[5-9])[-/.年](\d{1,2})[-/.月](\d{1,2})日?", norm):
+        try:
+            cand = date(int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3)))
+            if cand >= base:
+                explicit_dates.append(cand)
+        except ValueError:
+            pass
+    if explicit_dates:
+        return min(explicit_dates).isoformat()
+
+    # 2. 识别文本中的月日（M月D日前/左右）并按发布基准年推算未来日期
+    for m_md in re.finditer(r"(?<!\d)(1[0-2]|0?[1-9])月([12]\d|3[01]|0?[1-9])[日号](?:前|以前|之前|左右|附近|底)?", norm):
+        try:
+            yr = base.year
+            cand = date(yr, int(m_md.group(1)), int(m_md.group(2)))
+            if cand < base - timedelta(days=7):
+                cand = date(yr + 1, int(m_md.group(1)), int(m_md.group(2)))
+            if cand >= base:
+                return cand.isoformat()
+        except ValueError:
+            pass
+
+    # 3. 若观点抽取出的 event_date 严格晚于文章发布日，视为精确路标验证日而非发布日
+    ev_s = str(event_date or "").strip()
+    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", ev_s):
+        try:
+            ev_d = date.fromisoformat(ev_s)
+            if ev_d > base:
+                return ev_d.isoformat()
+        except ValueError:
+            pass
+
     m_q = re.search(r"(202[5-9])\s*年?\s*(?:Q([1-4])|第([一二三四1-4])季度)", norm, re.IGNORECASE)
     if m_q:
         yr = int(m_q.group(1))
         q_raw = m_q.group(2) or m_q.group(3)
         q_map = {"1": "03-31", "2": "06-30", "3": "09-30", "4": "12-31", "一": "03-31", "二": "06-30", "三": "09-30", "四": "12-31"}
-        return f"{yr}-{q_map.get(q_raw, '12-31')}"
+        cand_s = f"{yr}-{q_map.get(q_raw, '12-31')}"
+        if cand_s >= base.isoformat():
+            return cand_s
     m_h = re.search(r"(202[5-9])\s*年?\s*([上下])半年", norm)
     if m_h:
-        return f"{int(m_h.group(1))}-{'06-30' if m_h.group(2) == '上' else '12-31'}"
+        cand_s = f"{int(m_h.group(1))}-{'06-30' if m_h.group(2) == '上' else '12-31'}"
+        if cand_s >= base.isoformat():
+            return cand_s
     m_y = re.search(r"(202[5-9])\s*年", norm)
     if m_y:
         yr = int(m_y.group(1))
@@ -1274,6 +1693,10 @@ def _infer_claim_due_date(text: str, pub_date: str) -> str:
         unit = m_rel.group(2)
         days = n * 7 if "周" in unit else (n * 90 if "季" in unit else (n * 365 if "年" in unit else n * 30))
         return (base + timedelta(days=min(days, 730))).isoformat()
+    if "下周" in norm or "本周" in norm:
+        return (base + timedelta(days=10)).isoformat()
+    if "下个月" in norm or "下月" in norm or "本月" in norm:
+        return (base + timedelta(days=30)).isoformat()
     if "明年" in norm:
         return f"{base.year + 1}-06-30"
     if "年底" in norm or "年内" in norm:
@@ -1286,6 +1709,9 @@ def _infer_claim_theme(blob: str) -> str:
     for theme, kws in _CLAIM_THEMES:
         if any(k in low for k in kws):
             return theme
+    for sec_name, kws in entities.shared_sector_keywords():
+        if any(k.casefold() in low for k in kws):
+            return sec_name
     return "综合/产业研究"
 
 
@@ -1333,7 +1759,7 @@ def sync_rotation_signals(vault: Path, conn_index: sqlite3.Connection | None = N
                     g = rotation_genre.detect_document_genre(title or "", body)
                     if g["genre"] != "market_rotation":
                         continue
-                    asof = _infer_date_from_title(title or "")
+                    asof = _infer_date_from_title(title or "", fallback=date.today().isoformat())
                     sig = rotation_genre.extract_rotation_signal(
                         title or "",
                         body,
@@ -1468,8 +1894,8 @@ def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = 
                         continue
 
                     fallback_day = admitted_dates.get(sha, "")
-                    pub_date = ev_date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(ev_date or "")) else _infer_date_from_title(title or "", fallback=fallback_day)
-                    due_date = _infer_claim_due_date(combined, pub_date)
+                    pub_date = _resolve_article_published_date(title or "", str(ev_date or ""), fallback_day)
+                    due_date = _infer_claim_due_date(combined, pub_date, event_date=str(ev_date or ""))
                     theme = _infer_claim_theme(f"{title} {j_norm} {' '.join(ents)} {chain_node or ''}")
                     stance = _infer_claim_stance(kind or "", j_norm)
                     spk = rotation_genre.normalize_text(speaker or "").strip()
@@ -1515,10 +1941,22 @@ def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = 
 _TECH_CATEGORIES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
     ("boll_volatility", "布林带与波动收口", "boll_squeeze_breakout", ("布林", "boll", "开口", "收口", "上轨", "中轨", "下轨", "带宽")),
     ("oscillator_divergence", "MACD / KDJ / 背离参数", "mistery_macd_kdj", ("macd", "kdj", "rsi", "背离", "背驰", "金叉", "死叉", "零轴", "水上")),
-    ("volume_chips", "量价结构与筹码锁仓", "platform_shrink_pullback", ("筹码", "获利盘", "锁仓", "洗盘", "震仓", "缩量", "放量", "换手", "量比", "平台突破", "平底")),
-    ("market_breadth_antidrop", "冰点宽度与逆风抗跌", "freeze_day_antidrop", ("冰点", "抗跌", "逆势", "宽度", "高低切", "情绪周期", "涨停梯队", "超额")),
+    ("volume_chips", "量价结构与筹码锁仓", "platform_shrink_pullback", ("筹码", "获利盘", "锁仓", "洗盘", "震仓", "缩量", "放量突破", "放量上涨", "放量下跌", "放量滞涨", "换手", "量比", "平台突破", "平底")),
+    ("market_breadth_antidrop", "冰点宽度与逆风抗跌", "freeze_day_antidrop", ("冰点", "抗跌", "逆势", "市场宽度", "涨跌家数", "高低切", "情绪周期", "涨停梯队")),
     ("ma_structure", "均线与多周期共振", "ma5_reclaim_trend", ("5日线", "五日线", "10日线", "20日线", "60日线", "均线", "破五", "反五", "回踩", "多头排列", "三周期", "周线", "月线")),
     ("position_exit", "仓位金字塔与防守止损", "ma5_reclaim_trend", ("金字塔", "止损", "止盈", "逃顶", "仓位", "底仓", "分批", "回撤", "不追高")),
+)
+
+# 排除产业基本面/制造端“放量/突破”（如“机器人放量”“产能放量”“良率突破”）误入盘面技术指标实验室
+_INDUSTRIAL_VOLUME_RE = re.compile(
+    r"(?:产能|出货|订单|需求|销量|装机|产品|产业|商业化|应用|供给|招标|交付|下游|行业|终端|机器人|人形|电池|模组|芯片|丝杠|药|单品|客户|主机厂|海外|国内|规模化?|批量|商业|202\d年?).{0,8}放量"
+    r"|放量.{0,4}(?:交付|生产|出货|增长|爬坡|落地|阶段|周期|元年|弹性|节奏|预期|至|到)"
+)
+_MARKET_VOLUME_CTX_RE = re.compile(
+    r"(?:成交额|成交量|量能|换手|k线|均线|日线|周线|月线|涨停|跌停|阳线|阴线|上轨|下轨|中轨|筹码|获利盘|大盘|上证|沪深|指数|回踩|缩量|滞涨|背离|金叉|死叉|布林|boll|macd|kdj|支撑位|压力位|阻力位|放量突破|放量上涨|放量下跌|放量滞涨|缩量回踩|缩量回调)"
+)
+_INDUSTRIAL_NOISE_CTX_RE = re.compile(
+    r"(?:毛利率|营收|净利|市占率|渗透率|出货量|产能|良率|定点|送样|晶圆|产线|主机厂|临床|商业化|招采|中标|装机量|销量)"
 )
 
 
@@ -1594,10 +2032,20 @@ def sync_tech_insights(vault: Path, conn_index: sqlite3.Connection | None = None
                     )
                     strict_chart_term = any(
                         t in blob
-                        for t in ("布林", "boll", "macd", "kdj", "破五", "反五", "均线", "k线", "日线", "周线", "涨停", "回踩", "量比", "冰点", "止损")
+                        for t in (
+                            "布林", "boll", "macd", "kdj", "rsi", "破五", "反五", "均线",
+                            "5日线", "五日线", "10日线", "20日线", "60日线", "k线", "日线",
+                            "涨停", "回踩", "量比", "冰点", "止损", "放量突破", "放量滞涨", "缩量回踩",
+                        )
                     )
                     if (is_non_fin_folder or is_social_metaphor) and not strict_chart_term:
                         continue
+                    # 若出现产业端“产能/出货/机器人放量”且缺乏明确二级市场盘面指标词，直接跳过
+                    if _INDUSTRIAL_VOLUME_RE.search(blob) and not strict_chart_term:
+                        continue
+                    if _INDUSTRIAL_NOISE_CTX_RE.search(blob) and not _MARKET_VOLUME_CTX_RE.search(blob):
+                        continue
+
                     best = None
                     best_hits = 0
                     matched_terms: list[str] = []
@@ -1607,25 +2055,27 @@ def sync_tech_insights(vault: Path, conn_index: sqlite3.Connection | None = None
                             best_hits = len(hits)
                             best = (cat, cat_lbl, preset_id)
                             matched_terms = hits
-                    # 至少命中 2 个技术特征词（或 1 个强专用K线/指标词）才捕获；“筹码”需伴随交易技术上下文，防止命中政治/博弈比喻
-                    trading_tech_ctx = any(
+                    # 至少命中 2 个技术特征词（或 1 个强专用K线/指标词）才捕获；严防产业“放量/突破”误触发
+                    trading_tech_ctx = bool(_MARKET_VOLUME_CTX_RE.search(blob)) or any(
                         t in blob
                         for t in (
-                            "获利盘", "套牢", "均线", "k线", "日线", "周线", "月线", "涨停", "放量", "缩量",
-                            "换手", "回踩", "突破", "买点", "卖点", "洗盘", "震仓", "支撑", "压力",
-                            "布林", "boll", "macd", "kdj", "rsi", "背离", "背驰", "金叉", "死叉", "破五", "反五",
-                            "量比", "冰点", "抗跌", "高低切", "趋势线", "缺口", "止损", "仓位",
+                            "套牢", "买点", "卖点", "洗盘", "震仓", "破五", "反五",
+                            "量比", "冰点", "抗跌", "高低切", "趋势线", "缺口", "止损", "仓位", "平台突破",
                         )
                     )
                     strong_single = any(
                         t in blob
-                        for t in ("布林", "boll", "macd", "kdj", "破五", "反五", "冰点", "均线", "回踩", "背离", "金叉", "死叉", "缩量", "放量", "获利盘")
+                        for t in (
+                            "布林", "boll", "macd", "kdj", "rsi", "破五", "反五", "冰点",
+                            "均线", "5日线", "五日线", "20日线", "60日线", "回踩", "背离", "背驰",
+                            "金叉", "死叉", "缩量", "获利盘", "放量突破", "放量滞涨", "平台突破",
+                        )
                     )
                     if not best or not trading_tech_ctx or (best_hits < 2 and not strong_single):
                         continue
                     cat, cat_lbl, preset_id = best
                     fallback_day = admitted_dates.get(sha, "")
-                    pub_date = ev_date if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(ev_date or "")) else _infer_date_from_title(title or "", fallback=fallback_day)
+                    pub_date = _resolve_article_published_date(title or "", str(ev_date or ""), fallback_day)
                     ev_num = int(evs[0].get("number", 1)) if (evs and isinstance(evs[0], dict)) else 1
                     iid = f"tech-{sha[:10]}-{card_id}-{vid}"
                     q_hint = f"命中技术维度：{'、'.join(matched_terms[:4])}" + (f"；前提：{conds[0][:80]}" if conds else "")
@@ -1709,13 +2159,150 @@ def list_tech_insights(
     return {"insights": insights, "count": len(insights)}
 
 
+def _init_events_outbox_schema(conn: sqlite3.Connection) -> None:
+    conn.executescript(
+        """
+        PRAGMA journal_mode = WAL;
+        CREATE TABLE IF NOT EXISTS finance_events (
+            event_id TEXT PRIMARY KEY,
+            event_kind TEXT NOT NULL,
+            source_sha256 TEXT NOT NULL DEFAULT '',
+            sector_hint TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            payload_json TEXT NOT NULL,
+            event_date TEXT NOT NULL DEFAULT '',
+            created_at TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_fev_kind ON finance_events(event_kind, event_date DESC);
+        """
+    )
+
+
+def sync_finance_events(vault: Path) -> int:
+    """AFR 5.0 事件驱动增量总线：汇总最新逻辑信号、轮动只读预览、实验室干跑预设与人工复核提示写入 .afr/events-outbox.sqlite。"""
+    vault = Path(vault).resolve()
+    out_path = inside(vault, EVENTS_OUTBOX_PATH)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    now_iso = datetime.now(timezone.utc).isoformat()
+    emitted = 0
+
+    with contextlib.closing(storage.connect(out_path, readonly=False)) as conn:
+        _init_events_outbox_schema(conn)
+        with conn:
+            conn.execute("DELETE FROM finance_events")
+            # 1. 产业链逻辑增量事件
+            sig_db = inside(vault, OUTBOX_PATH)
+            if sig_db.is_file():
+                try:
+                    with contextlib.closing(storage.connect(sig_db, readonly=True)) as sconn:
+                        for sig_id, tid, ev_t, cat, obj, dim, sd, head, kw_r, refs_r in sconn.execute(
+                            "SELECT signal_id, topic_id, event_type, category, object_name, dimension, "
+                            "source_date, headline_short, sanitized_keywords_json, evidence_refs_json "
+                            "FROM signals_outbox ORDER BY source_date DESC, created_at DESC LIMIT 80"
+                        ):
+                            refs = json.loads(refs_r or "[]")
+                            first_sha = str(refs[0].get("sha256") or "") if refs else ""
+                            sector_hint = entities.match_chain_node(f"{obj} {dim} {' '.join(json.loads(kw_r or '[]'))}")
+                            conn.execute(
+                                "INSERT OR REPLACE INTO finance_events VALUES (?,?,?,?,?,?,?,?)",
+                                (
+                                    f"ev-sig-{sig_id}",
+                                    "chain_evidence",
+                                    first_sha,
+                                    sector_hint,
+                                    head,
+                                    json.dumps({
+                                        "signal_id": sig_id, "topic_id": tid, "event_type": ev_t,
+                                        "category": cat, "object": obj, "dimension": dim,
+                                        "sanitized_keywords": json.loads(kw_r or "[]"),
+                                        "evidence_refs": refs,
+                                    }, ensure_ascii=False),
+                                    sd or "",
+                                    now_iso,
+                                ),
+                            )
+                            emitted += 1
+                except (OSError, sqlite3.Error, ValueError):
+                    pass
+
+            # 2. 轮动只读预览事件（绝不自动落盘已确认观点）
+            rot_db = inside(vault, ROTATION_OUTBOX_PATH)
+            if rot_db.is_file():
+                try:
+                    with contextlib.closing(storage.connect(rot_db, readonly=True)) as rconn:
+                        cols = {r[1] for r in rconn.execute("PRAGMA table_info(rotation_signals)")}
+                        src_col = "source_sha256" if "source_sha256" in cols else "content_sha256"
+                        for row in rconn.execute(
+                            f"SELECT signal_id, {src_col}, asof_date, speaker, title, market_stance, stance_tone, "
+                            "position_bias, sectors_json, triggers_json, invalidations_json, source_path "
+                            "FROM rotation_signals ORDER BY asof_date DESC LIMIT 20"
+                        ):
+                            conn.execute(
+                                "INSERT OR REPLACE INTO finance_events VALUES (?,?,?,?,?,?,?,?)",
+                                (
+                                    f"ev-rot-{row[0]}",
+                                    "rotation_preview",
+                                    str(row[1] or ""),
+                                    "市场轮动",
+                                    str(row[4] or ""),
+                                    json.dumps({
+                                        "signal_id": row[0], "asof_date": row[2], "speaker": row[3],
+                                        "market_stance": row[5], "stance_tone": row[6],
+                                        "position_bias": row[7], "sectors": json.loads(row[8] or "[]"),
+                                        "triggers": json.loads(row[9] or "[]"),
+                                        "invalidations": json.loads(row[10] or "[]"),
+                                        "source_path": row[11] or "", "readonly_preview": True,
+                                    }, ensure_ascii=False),
+                                    str(row[2] or ""),
+                                    now_iso,
+                                ),
+                            )
+                            emitted += 1
+                except (OSError, sqlite3.Error, ValueError):
+                    pass
+
+            # 3. 技术假设 1-click dryrun 卡片事件
+            tech_db = inside(vault, TECH_OUTBOX_PATH)
+            if tech_db.is_file():
+                try:
+                    with contextlib.closing(storage.connect(tech_db, readonly=True)) as tconn:
+                        for row in tconn.execute(
+                            "SELECT insight_id, source_sha256, article_title, speaker, category, category_label, "
+                            "hypothesis, quant_hint, preset_id, published_date, source_path "
+                            "FROM tech_insights ORDER BY published_date DESC LIMIT 30"
+                        ):
+                            conn.execute(
+                                "INSERT OR REPLACE INTO finance_events VALUES (?,?,?,?,?,?,?,?)",
+                                (
+                                    f"ev-lab-{row[0]}",
+                                    "lab_dryrun_card",
+                                    str(row[1] or ""),
+                                    str(row[5] or ""),
+                                    str(row[6] or "")[:90],
+                                    json.dumps({
+                                        "insight_id": row[0], "article_title": row[2], "speaker": row[3],
+                                        "category": row[4], "category_label": row[5],
+                                        "hypothesis": row[6], "quant_hint": row[7],
+                                        "preset_id": row[8], "source_path": row[10] or "",
+                                        "dryrun_payload": {"preset_id": row[8], "save": False},
+                                    }, ensure_ascii=False),
+                                    str(row[9] or ""),
+                                    now_iso,
+                                ),
+                            )
+                            emitted += 1
+                except (OSError, sqlite3.Error, ValueError):
+                    pass
+    return emitted
+
+
 def refresh_all_outputs(
     vault: Path,
     versions: frozenset[str] | None = None,
     *,
     legacy_articles: dict | None = None,
 ) -> dict:
-    """AFR 4.5 统一五路出箱增量刷新：FTS5 索引 + 产业逻辑信号 + 市场轮动信号 + 可核验卖方主张 + 技术细节假设。"""
+    """AFR 5.0 统一六路出箱增量刷新：FTS5 索引 + 产业逻辑信号 + 市场轮动信号 + 可核验卖方主张 + 技术细节假设 + 金融事件总线。"""
     vault = Path(vault).resolve()
     t0 = time.perf_counter()
     if versions is None:
@@ -1736,9 +2323,10 @@ def refresh_all_outputs(
         tech_cnt = sync_tech_insights(vault, conn)
     finally:
         conn.close()
+    events_cnt = sync_finance_events(vault)
 
     stamp = {
-        "schema": "afr45-outputs-v2",
+        "schema": "afr50-outputs-v3",
         "refreshed_at": datetime.now(timezone.utc).isoformat(),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         "index_cache_hit": cache_hit,
@@ -1747,6 +2335,7 @@ def refresh_all_outputs(
         "rotation_signals": rot_cnt,
         "verifiable_claims": claims_cnt,
         "tech_insights": tech_cnt,
+        "finance_events": events_cnt,
         "workflow_sig": _stat_sig(inside(vault, ".afr/workflow.sqlite")),
         "ledger_sig": _stat_sig(inside(vault, f"{knowledge.STATE}/ledger.json")),
     }

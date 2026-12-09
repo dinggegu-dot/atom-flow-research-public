@@ -27,6 +27,7 @@ TEXT = {"type": "string", "minLength": 1}
 REVISION = {"type": "integer", "minimum": 1, "maximum": (1 << 63) - 1}
 LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
 OFFSET = {"type": "integer", "minimum": 0}
+BOOL = {"type": "boolean"}
 ARTICLE_TEXT_BYTES = 12_000
 TOPIC_CITATION_LIMIT = 100
 DATA_ERRORS = (OSError, ValueError, TypeError, KeyError, sqlite3.Error)
@@ -72,8 +73,8 @@ TOOLS = {
              {"topic_id": KNOWLEDGE_TOPIC_ID, "offset": OFFSET, "limit": LIMIT}, ["topic_id"]),
         tool("get_workflow_status", "查看 AFR 知识库当前已签发文章数、排队状态与知识策展实时进度（仅返回脱敏计数与阶段）。",
              {}, []),
-        tool("build_research_pack", "毫秒级复合研究包：一次返回已获准来源相关的知识时间线、分歧与待核查点、签发观点、提及实体/阶段及固定原文片段（含 Obsidian 链接）。",
-             {"query": TEXT, "category": CATEGORY, "limit_topics": LIMIT, "limit_articles": LIMIT, "limit_passages": LIMIT},
+        tool("build_research_pack", "毫秒级复合研究包：一次返回已获准来源相关的知识时间线、分歧与待核查点、签发观点、来源胜率、★我的已核验研判、提及实体/阶段及固定原文片段；可选联动本机金融中枢快照。",
+             {"query": TEXT, "category": CATEGORY, "limit_topics": LIMIT, "limit_articles": LIMIT, "limit_passages": LIMIT, "include_finance_context": BOOL},
              ["query"]),
         tool("list_logic_signals", "读取 AFR 知识入账生成的脱敏逻辑变化信号（仅含主题、脱敏关键词与来源引用，不含原文正文），供下游政策/新闻与产业链 Agent 消费。",
              {"category": CATEGORY, "limit": LIMIT}, []),
@@ -83,6 +84,8 @@ TOOLS = {
              {"theme": TEXT, "limit": LIMIT}, []),
         tool("list_tech_insights", "读取 AFR 从获准研报与市场观察中自动捕获的技术指标与盘面细节假设（均线/布林/MACD/筹码/冰点抗跌等），供技术指标研发实验室回测验证。",
              {"category": CATEGORY, "limit": LIMIT}, []),
+        tool("list_human_reviews", "列出当前会话获准范围内停在需人工确认状态的文章及最近一轮具体校读问题，便于决定定向修复或人工确认签发。",
+             {}, []),
         tool("update_question", "用户确认保存后，把本次讨论的 Markdown 追加到指定版本的研究问题笔记，保留此前内容。",
              {"id": TEXT, "expected_revision": REVISION, "body": TEXT},
              ["id", "expected_revision", "body"], read_only=False),
@@ -108,6 +111,9 @@ def validate_arguments(schema, args):
         field = properties[key]
         if field["type"] == "integer":
             if type(value) is not int or not field["minimum"] <= value <= field.get("maximum", value):
+                raise RequestError("invalid_request")
+        elif field["type"] == "boolean":
+            if type(value) is not bool:
                 raise RequestError("invalid_request")
         elif (not isinstance(value, str) or len(value) < field.get("minLength", 0)
               or ("pattern" in field and not re.fullmatch(field["pattern"], value))
@@ -670,7 +676,23 @@ class ResearchTools:
                 limit_topics=min(args.get("limit_topics", 6), 30),
                 limit_articles=min(args.get("limit_articles", 8), 30),
                 limit_passages=min(args.get("limit_passages", 10), 40),
+                include_finance_context=bool(args.get("include_finance_context", False)),
             )
+        if name == "list_human_reviews":
+            from . import workflow as wf
+            all_hr = wf.list_human_reviews(self.vault)
+            # 仅透出获准访问或已授权自动新投放范围的待复核条目，防止泄漏私密文件名
+            policy = semantic.read_approval_policy(self.approvals, destination=self.destination) if self.approvals is not None and not isinstance(self.approvals, semantic.WatchApprovals) else {}
+            allow_open = bool(self.allow_signed and policy.get("allow_signed_articles") is True)
+            filtered = [
+                {
+                    **item,
+                    "obsidian_uri": self._obsidian_uri(item["source_path"]) if item.get("source_path") else "",
+                }
+                for item in all_hr.get("items", ())
+                if allow_open or item["sha256"] in versions
+            ]
+            return {"items": filtered, "count": len(filtered)}
         if name == "list_logic_signals":
             return fast_index.list_logic_signals(
                 self.vault,

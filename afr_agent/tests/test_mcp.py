@@ -392,7 +392,7 @@ class MCPTests(unittest.TestCase):
                                                         "read_knowledge_topic", "get_workflow_status",
                                                         "build_research_pack", "list_logic_signals",
                                                         "list_rotation_signals", "list_verifiable_claims",
-                                                        "list_tech_insights"})
+                                                        "list_tech_insights", "list_human_reviews"})
                 self.assertEqual(tools & write_tools, write_tools if writable else set())
                 self.assertEqual("read_discussion" in tools, discussion_read)
                 self.assertEqual(denied["result"]["content"][0]["text"], "local_only")
