@@ -917,6 +917,8 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
         related_ids = set(touched_topic_ids) | set(conflict_ids)
         review_payload = {
             "new_articles": briefs,
+            "draft_topic_count": len(current_draft["topics"]),
+            "expected_topic_numbers": list(range(1, len(current_draft["topics"]) + 1)),
             "draft": numbered_draft,
             "related_existing_topics": _related_existing_for_review(
                 current_draft, current_catalog, related_ids, candidate_headers,
@@ -1066,7 +1068,7 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
                                 t0 = time.monotonic()
                                 res = warm.send_turn(prompt_text)
                                 elapsed_ms = round((time.monotonic() - t0) * 1000)
-                                turn_out = res.value
+                                turn_out = dict(res)
                                 turn_timing = {
                                     "elapsed_ms": elapsed_ms,
                                     "input_bytes": len(prompt_text.encode("utf-8")),
@@ -1094,7 +1096,7 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
                                 t0 = time.monotonic()
                                 res = warm.send_turn(prompt_text)
                                 elapsed_ms = round((time.monotonic() - t0) * 1000)
-                                turn_out = res.value
+                                turn_out = dict(res)
                                 turn_timing = {
                                     "elapsed_ms": elapsed_ms,
                                     "input_bytes": len(prompt_text.encode("utf-8")),

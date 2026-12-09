@@ -465,6 +465,96 @@ class Afr5UpgradeTests(unittest.TestCase):
             self.assertTrue(pack["finance_context"]["available"])
             self.assertEqual(pack["finance_context"]["sectors"][0]["sector_id"], "embodied_ai")
 
+    def test_warm_session_curator_multi_turn_uses_structured_result_dict(self) -> None:
+        from afr_agent import codex
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            inbox, vault = root / "inbox", root / "vault"
+            inbox.mkdir()
+            vault.mkdir()
+            (inbox / "暖会话测试研报.md").write_text(
+                "# 暖会话测试\n\n特高压直流工程 2026 年招标提速，换流阀产能紧张。\n",
+                encoding="utf-8",
+            )
+            sha = intake.scan(vault, inbox, settle_seconds=0)["added"][0]["sha256"]
+            policy = root / "approvals.json"
+            policy.write_text(json.dumps({"destination": "Google Antigravity", "sha256": [sha]}), encoding="utf-8")
+            policy.chmod(0o600)
+            group = {
+                "start": 1, "end": 2, "title": "特高压换流阀产能紧张", "branch": "特高压",
+                "summary": "特高压直流工程 2026 年招标提速，换流阀产能紧张。",
+                "argument": presentation.ORIGINAL_ARGUMENT,
+                "viewpoints": [{
+                    "judgment": "特高压直流工程 2026 年招标提速，换流阀产能紧张",
+                    "speaker": "研报", "kind": "reported_fact",
+                    "grounds": ["招标提速"], "conditions": [],
+                    "entities": ["特高压", "换流阀"], "event_date": "2026", "stage": "实际建设",
+                    "evidence": [{"number": 2, "quote": "特高压直流工程 2026 年招标提速，换流阀产能紧张。"}],
+                }],
+            }
+            cfg = runtime.RuntimeConfig(default=runtime.Route(runtime="antigravity", model="gemini-4-hydrogen", effort="medium"))
+            with patch.object(
+                antigravity, "run_structured",
+                side_effect=[
+                    codex.StructuredResult({"domain": "科技与产业", "groups": [group]}, None, model="gemini-4-hydrogen", harness="antigravity_cli", effort="medium"),
+                    codex.StructuredResult({"passed": True, "issues": []}, None, model="gemini-4-neon", harness="antigravity_cli", effort="low"),
+                ],
+            ):
+                semantic.process(vault, sha, policy, preserve_original=True, runtime_config=cfg)
+
+            turns_sent = []
+            vp_id = semantic.article_viewpoints(semantic.reviewed_plan(vault, sha))[0]["id"]
+
+            class _FakeWarmSession:
+                def __init__(self, schema, **kwargs):
+                    self.schema = schema
+                def __enter__(self):
+                    return self
+                def __exit__(self, *exc):
+                    return False
+                def send_turn(self, prompt_text):
+                    turns_sent.append(prompt_text)
+                    if len(turns_sent) == 1:
+                        return codex.StructuredResult(
+                            {"action": "tool_calls", "tool_calls": [{"tool": "list_knowledge_topics", "query": "", "topic_id": "", "article_sha": "", "card_id": 0, "start": 0, "limit": 5, "category": ""}], "updates": []},
+                            {"input_tokens": 2000, "output_tokens": 100, "cached_input_tokens": 0},
+                            model="gemini-4-hydrogen", harness="antigravity_cli", effort="medium",
+                        )
+                    return codex.StructuredResult(
+                        {
+                            "action": "commit", "tool_calls": [],
+                            "updates": [{
+                                "topic_id": "", "object": "特高压直流换流阀", "dimension": "招标与产能",
+                                "category": "energy-grid", "main_judgment": "特高压招标提速带动换流阀紧缺",
+                                "overview": "换流阀产能紧张。", "follow_up": "跟踪招标落地", "change_summary": "新建主题",
+                                "reading_branches": [],
+                                "links": [{
+                                    "viewpoint_id": vp_id, "sha256": "", "card_id": 0, "evidence_number": 0,
+                                    "quote": "", "origin": "", "independence": "独立", "stage": "实际建设",
+                                    "date": "2026", "kind": "事实", "claim": "", "supersedes": "",
+                                    "relation": "新增", "related_event": "", "ref": "",
+                                    "headline": "换流阀产能紧张", "context": "", "estimate": "", "to_verify": "",
+                                }],
+                            }],
+                        },
+                        {"input_tokens": 2200, "output_tokens": 180, "cached_input_tokens": 1800},
+                        model="gemini-4-hydrogen", harness="antigravity_cli", effort="medium",
+                    )
+
+            real_review = lambda instructions, payload, schema, **kw: codex.StructuredResult(
+                {"approved_topic_numbers": [1], "dropped_topic_numbers": [], "patched_topics": [], "added_topics": []},
+                None, model="gemini-4-neon", harness="antigravity_cli", effort="low",
+            )
+            real_review._afr_runtime_adapter = True
+
+            # 保持 propose_runner 为带 _afr_real_antigravity=True 的真实函数分支，仅拦截 AntigravitySession 与 delta review
+            with patch.object(antigravity, "AntigravitySession", _FakeWarmSession), \
+                    patch.object(curator.runtime, "runner_for", side_effect=[antigravity.run_structured, real_review, antigravity.run_structured]):
+                res = curator.run(vault, [sha], policy, runtime_config=cfg)
+            self.assertEqual(res["topics"], 1)
+            self.assertEqual(len(turns_sent), 2)
+            self.assertIn("<TOOL_RESULTS_JSON>", turns_sent[1])
+
 
 if __name__ == "__main__":
     unittest.main()
