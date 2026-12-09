@@ -470,6 +470,10 @@ def _classify_failure(error_text="", stderr=b"", *, returncode=None, cli_hint=""
         return "antigravity_network"
     if any(word in combined for word in ("timeout", "timed out", "deadline_exceeded", "context deadline exceeded")):
         return "antigravity_timeout"
+    if stage == "init" and ("--effort is not supported for model" in combined or "invalid model selection" in combined):
+        with _model_lock:
+            _model_cache.clear()
+        return "antigravity_network"
     # init 阶段未输出任何协议事件即退出（典型表现为代理/TLS 断流超时退出），归类为网络故障以触发熔断与长退避。
     if stage == "init" and not (error_text or "").strip():
         return "antigravity_network"
@@ -686,7 +690,24 @@ def _exchange_stream_json(proc, *, staging, expected_models, schema, packet, tim
                 )
             reply = result_obj.get("structured_output")
             if not isinstance(reply, dict):
-                raise RequestError("invalid_antigravity_output", detail="stage=result;reason=non_dict_structured_output")
+                resp_text = result_obj.get("response")
+                if isinstance(resp_text, str):
+                    candidate = resp_text.strip()
+                    if candidate.startswith("```"):
+                        candidate = re.sub(r"^```(?:json)?\s*|\s*```$", "", candidate, flags=re.I | re.S).strip()
+                    if candidate.startswith("{"):
+                        try:
+                            parsed = json.loads(candidate)
+                        except ValueError:
+                            parsed = None
+                        if isinstance(parsed, dict):
+                            reply = parsed
+            if not isinstance(reply, dict):
+                resp_len = len(result_obj["response"]) if isinstance(result_obj.get("response"), str) else 0
+                raise RequestError(
+                    "invalid_antigravity_output",
+                    detail=f"stage=result;reason=non_dict_structured_output;so={type(reply).__name__};resp_len={resp_len}",
+                )
             return reply, _extract_usage(result_obj.get("usage"))
 
 

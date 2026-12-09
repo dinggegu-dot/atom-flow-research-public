@@ -502,6 +502,19 @@ class ResilienceIsolationTests(unittest.TestCase):
             detail = workflow._exception_detail(exc)
         self.assertTrue(detail.startswith("TypeError@test_resilience_isolation.py:"))
 
+    def test_rate_limit_tiered_backoff_and_effort_model_fallback_classification(self):
+        self.assertEqual(workflow._retry_delay("antigravity_rate_limited", 1), 120)
+        self.assertEqual(workflow._retry_delay("antigravity_rate_limited", 2), 240)
+        self.assertEqual(workflow._retry_delay("antigravity_rate_limited", 3), 1200)
+        self.assertEqual(workflow._retry_delay("antigravity_rate_limited", 6), 5400)
+        self.assertEqual(
+            antigravity._classify_failure(
+                'invalid model selection (--model "gemini-4-hydrogen" --effort "high"): --effort is not supported for model "gemini-4-hydrogen"',
+                stage="init",
+            ),
+            "antigravity_network",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -179,7 +179,9 @@ def _event(db, scope, kind, error=None, retry_at=None, detail=None):
 
 def _retry_delay(error, attempts):
     if error in {"codex_rate_limited", "antigravity_rate_limited"}:
-        return min(1800, 120 * (2 ** max(0, attempts - 1)))
+        if attempts <= 2:
+            return 120 * max(1, attempts)
+        return min(5400, 150 * (2 ** attempts))
     if error in AUTH_ERRORS:
         return min(1800, 300 * max(1, attempts))
     if error in {"antigravity_network", "antigravity_crashed", "antigravity_timeout", "codex_timeout"}:
@@ -1154,6 +1156,9 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             if jobs.knowledge_error:
                 result["errors"].append({"file": "knowledge_summary", "error": jobs.knowledge_error})
             circuit = jobs.breaker.snapshot()
+            if circuit is not None and circuit["state"] == "half_open" and jobs._active_total() == 0:
+                jobs.breaker.reset()
+                circuit = None
             if circuit is not None:
                 result["circuit"] = circuit
         _maybe_refresh_fast_outputs(vault, db, result["errors"])
