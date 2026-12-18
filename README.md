@@ -25,7 +25,7 @@ AFR（Atom Flow Research）是一套 **Local-First 的本机研报研究引擎**
 | **投递即签发** | 放进 PDF / DOCX / Markdown，macOS 后台静默守护自动还原 PDF 矢量表格与双栏版面、固定段落锚点（`#^e1..N`），逐篇校读通过即在 Obsidian 可读。 |
 | **双层真并行** | 单篇研读支持 **1–12 路并行**（`--workers`），知识策展支持按实体/领域不重叠拆分的 **1–4 路无锁并行**（`--knowledge-workers`）与乐观短锁落盘，批量消化几十篇研报也能高效收尾。 |
 | **多运行时自由路由** | 统一路由层支持 **Google Antigravity CLI（`agy` · Gemini 4 Hydrogen High，免 API Key）**、**OpenAI Codex CLI** 或按 4 个角色自由混搭，全链路沙箱隔离与 `0600` 目的地独立授权。 |
-| **双端 MCP 毫秒级检索** | 同时接入 Antigravity 与 Codex；内置中英文实体别名（如 `英伟达 / NVIDIA`、`先进封装 / CoWoS`），`search_knowledge`（~10 ms）与 `search_articles`（~170 ms）一键直达 `obsidian://` 原文。 |
+| **双端 MCP 毫秒级检索** | 同时接入 Antigravity 与 Codex；共提供 **16 项只读 MCP 工具**，内置中英文实体别名（如 `英伟达 / NVIDIA`、`先进封装 / CoWoS`）、一步复合研究包 `build_research_pack`（`search_knowledge` ~10 ms）及 6 路脱敏结构化信号出箱，一键直达 `obsidian://` 原文。 |
 
 ---
 
@@ -104,7 +104,7 @@ python3 -m afr_agent search --vault "$demo/vault" --scope source --query '机柜
 python3 -m afr_agent models
 ```
 
-搜索结果包含匹配段落、版本和 Obsidian 定位链接。把 `$demo/vault` 在 Obsidian 中打开即可查看收录成果。处理 DOCX 或 PDF 时按 [运行手册](afr_agent/README.md) 在虚拟环境中安装 `python-docx`、`PyMuPDF`、`pydantic`。
+搜索结果包含匹配段落、版本和 Obsidian 定位链接。把 `$demo/vault` 在 Obsidian 中打开即可查看收录成果。完整依赖可通过 `pyproject.toml` 一键安装（`pip install -e ".[all]"`），自动安装 `PyMuPDF`、`python-docx`、`pydantic`、`python-pptx` 并注册 `afr-agent` 与 `afr-mcp` 命令。
 
 ### 2. 开启「放文件即自动跑」后台并行监听（macOS）
 
@@ -168,7 +168,11 @@ PYTHONPATH = "/path/to/afr"
 PYTHONUTF8 = "1"
 ```
 
-可用只读工具包括：`search_articles`、`search_knowledge`、`list_knowledge_topics`、`read_knowledge_topic`、`list_articles`、`read_topic`、`read_article`、`get_workflow_status`、`search_questions`、`read_question`。详细参数见 [afr_agent/README.md](afr_agent/README.md)。
+可用只读 MCP 工具（共 16 项）包括：
+- **核心检索与复合包**：`build_research_pack`、`search_knowledge`、`search_articles`、`list_knowledge_topics`、`read_knowledge_topic`、`list_articles`、`read_topic`、`read_article`、`search_questions`、`read_question`、`get_workflow_status`
+- **AFR 5.0 脱敏结构化信号与人工复核**：`list_logic_signals`、`list_rotation_signals`、`list_verifiable_claims`、`list_tech_insights`、`list_human_reviews`
+
+详细参数见 [afr_agent/README.md](afr_agent/README.md)。
 
 </details>
 

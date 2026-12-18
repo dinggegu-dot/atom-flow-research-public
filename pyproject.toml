@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "atom-flow-research"
+version = "5.0.1"
+description = "Local-first research report ingestion, Obsidian Canvas synthesis, and 19-tool MCP knowledge engine."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.11"
+authors = [
+  { name = "Dinge Gu", email = "dinggegu@link.cuhk.edu.cn" }
+]
+keywords = ["local-first", "obsidian", "mcp", "research-agent", "knowledge-graph", "pdf-parsing"]
+dependencies = [
+  "PyMuPDF>=1.24.0",
+  "python-docx>=1.1.0",
+  "pydantic>=2.6.0",
+]
+
+[project.optional-dependencies]
+pptx = ["python-pptx>=0.6.23"]
+all = ["python-pptx>=0.6.23"]
+
+[project.scripts]
+afr-agent = "afr_agent.__main__:main"
+afr-mcp = "afr_agent.mcp:main"
+
+[tool.setuptools.packages.find]
+include = ["afr_agent*"]

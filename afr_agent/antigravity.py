@@ -24,6 +24,7 @@ DEFAULT_MODEL = "gemini-4-neon"
 DEFAULT_EFFORT = "medium"
 DEFAULT_MAX_CONCURRENT = 4
 DEFAULT_LAUNCH_STAGGER_SECONDS = 1.0
+DEFAULT_AUTH_TTL_SECONDS = 2700.0
 _VALID_MODEL = re.compile(r"[A-Za-z0-9._-]{1,80}")
 _VALID_EFFORTS = frozenset({"low", "medium", "high", "xhigh", "auto"})
 _SANDBOX = Path("/usr/bin/sandbox-exec")
@@ -110,9 +111,31 @@ _model_cache = {}
 _model_lock = threading.Lock()
 _usage_cache = {"expires": 0.0, "snapshot": None}
 _usage_lock = threading.Lock()
+_auth_ok_at = {}
+_auth_lock = threading.Lock()
 _concurrency_cond = threading.Condition()
 _active_calls = 0
 _last_launch_at = 0.0
+
+
+def _auth_ttl_seconds():
+    raw = os.environ.get("AFR_ANTIGRAVITY_AUTH_TTL", "").strip()
+    if raw:
+        try:
+            return max(60.0, min(float(raw), 3300.0))
+        except ValueError:
+            pass
+    return DEFAULT_AUTH_TTL_SECONDS
+
+
+def _mark_auth_ok(program):
+    if program is not None:
+        _auth_ok_at[program] = time.monotonic()
+
+
+def _clear_auth_ok(program):
+    if program is not None:
+        _auth_ok_at.pop(program, None)
 
 
 def _owner_home():
@@ -232,16 +255,16 @@ def _prepare_isolated_home(staging):
     return iso_home
 
 
-def _seatbelt(program, staging, private_directories=()):
+def _seatbelt(program, staging, private_directories=(), *, allow_cli_auth_store=False):
     home = _owner_home()
     # 复用本机 Keychain 登录，彻底阻断个人规则、插件、全局会话库和业务库暴露给隔离会话。
-    discovery = [
-        home / ".gemini" / name
-        for name in (
-            "agents", "extensions", "skills", "AGENTS.md", "GEMINI.md", "settings.json",
-            "antigravity", "antigravity-cli",
-        )
+    cli_names = [
+        "agents", "extensions", "skills", "AGENTS.md", "GEMINI.md", "settings.json",
+        "antigravity",
     ]
+    if not allow_cli_auth_store:
+        cli_names.append("antigravity-cli")
+    discovery = [home / ".gemini" / name for name in cli_names]
     discovery += [home / name for name in (".agents", "AGENTS.md", "GEMINI.md")]
     discovery += [
         home / ".gemini/config" / name
@@ -259,7 +282,10 @@ def _seatbelt(program, staging, private_directories=()):
         "(version 1)",
         "(allow default)",
         "(deny process-exec)",
-        f'(allow process-exec (literal {json.dumps(str(program))}) (literal "/usr/bin/security"))',
+        (
+            f'(allow process-exec (literal {json.dumps(str(program))}) '
+            '(literal "/usr/bin/security") (literal "/usr/sbin/scutil"))'
+        ),
         *[f"(deny file-read* file-write* (subpath {json.dumps(str(path), ensure_ascii=False)}))"
           for path in discovery],
         *[f"(deny file-read* file-write* (subpath {json.dumps(str(path), ensure_ascii=False)}))"
@@ -326,12 +352,14 @@ def available_models(*, refresh=False):
             try:
                 listing = subprocess.run(
                     command, env=_environment(staging, iso_home), cwd=staging, stdin=subprocess.DEVNULL,
-                    capture_output=True, text=True, timeout=15, check=True,
+                    capture_output=True, text=True, timeout=25, check=True,
                 )
                 models = _parse_models_output(listing.stdout)
             except (OSError, subprocess.SubprocessError):
                 models = {}
         _model_cache[program] = (time.monotonic() + (60.0 if models else 8.0), models)
+        if models:
+            _mark_auth_ok(program)
         return models
 
 
@@ -386,15 +414,82 @@ def usage_snapshot(*, refresh=False, ttl=90.0):
         try:
             proc = subprocess.run(
                 command, env=_environment(staging, iso_home), cwd=staging, stdin=subprocess.DEVNULL,
-                capture_output=True, text=True, timeout=12, check=True,
+                capture_output=True, text=True, timeout=25, check=True,
             )
             pools = _parse_usage_output(proc.stdout)
         except (OSError, subprocess.SubprocessError):
             pools = {}
+    if pools:
+        _mark_auth_ok(program)
     with _usage_lock:
         _usage_cache["snapshot"] = pools
         _usage_cache["expires"] = time.monotonic() + (ttl if pools else 30.0)
     return dict(pools)
+
+
+def _probe_owner_usage_refresh(program, *, timeout=25):
+    """无提示词、空目录、只查额度的后备刷新：仅在隔离 HOME 无法静默续签 1 小时 OAuth 令牌时启用。"""
+    owner = _owner_home()
+    with tempfile.TemporaryDirectory(prefix="afr-antigravity-auth-") as temporary:
+        staging = Path(temporary).resolve()
+        settings_path = staging / "settings.json"
+        settings_path.write_text(json.dumps(_SETTINGS), encoding="utf-8")
+        command = [
+            str(program),
+            "--settings", str(settings_path),
+            "--log-file", str(staging / "cli.log"),
+            "usage",
+        ]
+        if sys.platform == "darwin":
+            policy = staging / "auth.sb"
+            policy.write_text(_seatbelt(program, staging, allow_cli_auth_store=True), encoding="utf-8")
+            command = [str(_SANDBOX), "-f", str(policy), *command]
+        try:
+            proc = subprocess.run(
+                command, env=_environment(staging, owner), cwd=staging, stdin=subprocess.DEVNULL,
+                capture_output=True, text=True, timeout=timeout, check=True,
+            )
+            return bool(_parse_usage_output(proc.stdout))
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+
+def ensure_fresh_auth(*, force=False, timeout=25, stopping=None, failed_after=0.0):
+    """串行预热/续签 Antigravity OAuth 访问令牌，避免并发工作线程在令牌过期后同时触发登录失败与熔断。"""
+    if stopping is not None and stopping.is_set():
+        raise RequestError("local_only")
+    program = executable()
+    if program is None:
+        return False
+    ttl = _auth_ttl_seconds()
+    with _auth_lock:
+        if stopping is not None and stopping.is_set():
+            raise RequestError("local_only")
+        last_ok = _auth_ok_at.get(program, 0.0)
+        now = time.monotonic()
+        if not force and last_ok > 0.0 and (now - last_ok) < ttl:
+            return True
+        if force and failed_after > 0.0 and last_ok > failed_after:
+            return True
+        if force and failed_after <= 0.0 and last_ok > 0.0 and (now - last_ok) < 15.0:
+            return True
+        if force and sys.platform == "darwin" and (_owner_home() / ".gemini" / "antigravity-cli").is_dir():
+            if _probe_owner_usage_refresh(program, timeout=timeout):
+                with _model_lock:
+                    _model_cache.pop(program, None)
+                _mark_auth_ok(program)
+                return True
+        if available_models(refresh=True):
+            _mark_auth_ok(program)
+            return True
+        if not force and sys.platform == "darwin" and (_owner_home() / ".gemini" / "antigravity-cli").is_dir():
+            if _probe_owner_usage_refresh(program, timeout=timeout):
+                with _model_lock:
+                    _model_cache.pop(program, None)
+                _mark_auth_ok(program)
+                return True
+        _clear_auth_ok(program)
+        return False
 
 
 def model_quota_pool(model):
@@ -472,17 +567,10 @@ class AntigravitySession:
         self._expected_models = set()
         self.resolved_model = None
         self.resolved_effort = None
+        self._program = None
         self.turns = 0
 
-    def __enter__(self):
-        if self.stopping is not None and self.stopping.is_set():
-            raise RequestError("local_only")
-        program = executable()
-        if program is None:
-            raise RequestError("antigravity_unavailable")
-        self.resolved_model, self.resolved_effort, model_flags, self._expected_models = _resolve_model_flags(
-            self.model, self.effort,
-        )
+    def _open_once(self, program, model_flags):
         self._slot = _concurrency_slot(timeout=self.timeout, stopping=self.stopping)
         self._slot.__enter__()
         try:
@@ -549,9 +637,31 @@ class AntigravitySession:
             ):
                 _fail_with_context(self._proc, stage="init", stderr_buf=self._stderr_buf, log_path=self._log_path, force_code="antigravity_failed", reason="bad_init")
             self._session_id = session
+            _mark_auth_ok(program)
             return self
         except BaseException:
             self._cleanup()
+            raise
+
+    def __enter__(self):
+        if self.stopping is not None and self.stopping.is_set():
+            raise RequestError("local_only")
+        program = executable()
+        if program is None:
+            raise RequestError("antigravity_unavailable")
+        self._program = program
+        ensure_fresh_auth(force=False, stopping=self.stopping)
+        self.resolved_model, self.resolved_effort, model_flags, self._expected_models = _resolve_model_flags(
+            self.model, self.effort,
+        )
+        attempt_started = time.monotonic()
+        try:
+            return self._open_once(program, model_flags)
+        except RequestError as exc:
+            if str(exc) == "antigravity_authentication" and ensure_fresh_auth(
+                force=True, stopping=self.stopping, failed_after=attempt_started,
+            ):
+                return self._open_once(program, model_flags)
             raise
 
     def _pump(self, deadline, write_state=None):
@@ -665,9 +775,15 @@ class AntigravitySession:
             if result_obj.get("conversation_id") != self._session_id:
                 _fail_with_context(self._proc, stage="result", stderr_buf=self._stderr_buf, log_path=self._log_path, force_code="antigravity_failed", reason="session_mismatch")
             if result_obj.get("status") != "SUCCESS":
-                _fail_with_context(self._proc, stage="result", error_text=str(result_obj.get("error", "")), stderr_buf=self._stderr_buf, log_path=self._log_path, reason=f"status={result_obj.get('status')}")
+                try:
+                    _fail_with_context(self._proc, stage="result", error_text=str(result_obj.get("error", "")), stderr_buf=self._stderr_buf, log_path=self._log_path, reason=f"status={result_obj.get('status')}")
+                except RequestError as exc:
+                    if str(exc) == "antigravity_authentication":
+                        _clear_auth_ok(self._program)
+                    raise
             reply = _extract_reply_dict(result_obj)
             self.turns += 1
+            _mark_auth_ok(self._program)
             return StructuredResult(
                 reply,
                 _extract_usage(result_obj.get("usage")),
@@ -1094,27 +1210,8 @@ def _exchange_stream_json(proc, *, staging, expected_models, schema, packet, tim
             return reply, _extract_usage(result_obj.get("usage"))
 
 
-def run_structured(instructions, payload, schema, *, timeout=600, stopping=None, model=None, effort=None):
-    """通过隔离的本机 Antigravity CLI 执行单轮只读结构化输出（每次独立临时 HOME，零全局会话残留）。"""
-    if stopping is not None and stopping.is_set():
-        raise RequestError("local_only")
-    program = executable()
-    if program is None:
-        raise RequestError("antigravity_unavailable")
-    resolved_model, resolved_effort, model_flags, expected_models = _resolve_model_flags(model, effort)
-    sandbox_guard = (
-        "【只读结构化沙箱】严禁调用任何运行环境内置工具（如 read_file、write_file、command 等；"
-        "当前沙箱为空目录且全部内置工具均被拒绝，任何工具调用都会立即中止任务）。"
-        "请仅根据输入 JSON 直接返回符合 JSON Schema 的结构化结果。\n\n"
-    )
-    prompt = (
-        sandbox_guard
-        + instructions
-        + "\n\n<RESEARCH_DATA_JSON>\n"
-        + json.dumps(payload, ensure_ascii=False)
-        + "\n</RESEARCH_DATA_JSON>"
-    )
-    packet = (json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n").encode("utf-8")
+def _run_structured_once(program, resolved_model, resolved_effort, model_flags, expected_models,
+                         schema, packet, *, timeout, stopping):
     with _concurrency_slot(timeout=timeout, stopping=stopping), \
             tempfile.TemporaryDirectory(prefix="afr-antigravity-") as temporary:
         staging = Path(temporary).resolve()
@@ -1180,6 +1277,7 @@ def run_structured(instructions, payload, schema, *, timeout=600, stopping=None,
                     proc.wait(timeout=2)
                 except subprocess.TimeoutExpired:
                     _terminate_process_group(proc)
+        _mark_auth_ok(program)
         return StructuredResult(
             reply,
             usage,
@@ -1187,6 +1285,45 @@ def run_structured(instructions, payload, schema, *, timeout=600, stopping=None,
             harness="antigravity_cli",
             effort=resolved_effort,
         )
+
+
+def run_structured(instructions, payload, schema, *, timeout=600, stopping=None, model=None, effort=None):
+    """通过隔离的本机 Antigravity CLI 执行单轮只读结构化输出（每次独立临时 HOME，零全局会话残留）。"""
+    if stopping is not None and stopping.is_set():
+        raise RequestError("local_only")
+    program = executable()
+    if program is None:
+        raise RequestError("antigravity_unavailable")
+    ensure_fresh_auth(force=False, stopping=stopping)
+    resolved_model, resolved_effort, model_flags, expected_models = _resolve_model_flags(model, effort)
+    sandbox_guard = (
+        "【只读结构化沙箱】严禁调用任何运行环境内置工具（如 read_file、write_file、command 等；"
+        "当前沙箱为空目录且全部内置工具均被拒绝，任何工具调用都会立即中止任务）。"
+        "请仅根据输入 JSON 直接返回符合 JSON Schema 的结构化结果。\n\n"
+    )
+    prompt = (
+        sandbox_guard
+        + instructions
+        + "\n\n<RESEARCH_DATA_JSON>\n"
+        + json.dumps(payload, ensure_ascii=False)
+        + "\n</RESEARCH_DATA_JSON>"
+    )
+    packet = (json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False) + "\n").encode("utf-8")
+    attempt_started = time.monotonic()
+    try:
+        return _run_structured_once(
+            program, resolved_model, resolved_effort, model_flags, expected_models,
+            schema, packet, timeout=timeout, stopping=stopping,
+        )
+    except RequestError as exc:
+        if str(exc) == "antigravity_authentication" and ensure_fresh_auth(
+            force=True, stopping=stopping, failed_after=attempt_started,
+        ):
+            return _run_structured_once(
+                program, resolved_model, resolved_effort, model_flags, expected_models,
+                schema, packet, timeout=timeout, stopping=stopping,
+            )
+        raise
 
 
 run_structured._afr_runtime_adapter = True

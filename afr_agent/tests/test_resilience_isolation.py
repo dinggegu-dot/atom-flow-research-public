@@ -123,6 +123,7 @@ def _install_fake_agy(directory: Path, *, name="fake_agy", mode="ok", record_pat
 class ResilienceIsolationTests(unittest.TestCase):
     def setUp(self):
         antigravity._model_cache.clear()
+        antigravity._auth_ok_at.clear()
         antigravity._active_calls = 0
         antigravity._last_launch_at = 0.0
 
@@ -514,6 +515,109 @@ class ResilienceIsolationTests(unittest.TestCase):
             ),
             "antigravity_network",
         )
+
+    def test_auth_keepalive_serializes_probes_and_recovers_expired_print_session(self):
+        with TemporaryDirectory() as temp:
+            root = Path(temp).resolve()
+            fake = root / "fake_agy"
+            state_file = root / "auth_state.json"
+            state_file.write_text(json.dumps({"refreshed": False, "model_calls": 0, "usage_calls": 0, "print_calls": 0}))
+            script = (
+                f"#!{sys.executable}\n"
+                "import json, os, sys\n"
+                "from pathlib import Path\n"
+                f"state_path = Path({str(state_file)!r})\n"
+                "st = json.loads(state_path.read_text())\n"
+                "args = sys.argv[1:]\n"
+                "if 'models' in args:\n"
+                "    st['model_calls'] += 1\n"
+                "    st['refreshed'] = True\n"
+                "    state_path.write_text(json.dumps(st))\n"
+                "    sys.stdout.write('gemini-4-hydrogen-medium\\tGemini 4 Hydrogen (Medium)\\n')\n"
+                "    sys.exit(0)\n"
+                "if 'usage' in args:\n"
+                "    st['usage_calls'] += 1\n"
+                "    st['refreshed'] = True\n"
+                "    state_path.write_text(json.dumps(st))\n"
+                "    sys.stdout.write('Gemini Models\\tFive Hour Limit Remaining\\t95%\\t2026-12-13\\n')\n"
+                "    sys.exit(0)\n"
+                "st['print_calls'] += 1\n"
+                "if not st['refreshed']:\n"
+                "    state_path.write_text(json.dumps(st))\n"
+                "    print(json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'error': 'authentication failed or timed out'}}), flush=True)\n"
+                "    sys.exit(1)\n"
+                "state_path.write_text(json.dumps(st))\n"
+                "schema_file = args[args.index('--json-schema') + 1]\n"
+                "schema = json.loads(Path(schema_file).read_text())\n"
+                "print(json.dumps({'event': 'init', 'conversation_id': 'c1', 'init': {'cwd': os.getcwd(), 'model': 'gemini-4-hydrogen', 'permission_mode': 'strict', 'json_schema': schema}}), flush=True)\n"
+                "_ = sys.stdin.readline()\n"
+                "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c1', 'status': 'SUCCESS', 'structured_output': {'ok': True}}}), flush=True)\n"
+            )
+            fake.write_text(script, encoding="utf-8")
+            fake.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+
+            policy_default = antigravity._seatbelt(fake, root / "stage")
+            policy_auth = antigravity._seatbelt(fake, root / "stage", allow_cli_auth_store=True)
+            self.assertIn("antigravity-cli", policy_default)
+            self.assertNotIn("antigravity-cli", policy_auth)
+            self.assertIn('/usr/sbin/scutil', policy_default)
+
+            # 1. 并发预热：4 个线程同时唤醒，只触发 1 次模型探测续签。
+            barrier = Barrier(4)
+            results = []
+            with patch.dict(os.environ, {"AFR_ANTIGRAVITY_EXECUTABLE": str(fake), "AFR_ANTIGRAVITY_LAUNCH_STAGGER": "0"}), \
+                 patch.object(antigravity, "_owner_home", return_value=root), \
+                 patch.object(sys, "platform", "linux"):
+                def probe():
+                    barrier.wait()
+                    results.append(antigravity.ensure_fresh_auth())
+                threads = [Thread(target=probe) for _ in range(4)]
+                for th in threads:
+                    th.start()
+                for th in threads:
+                    th.join(timeout=5)
+                self.assertEqual(results, [True, True, True, True])
+                st = json.loads(state_file.read_text())
+                self.assertEqual(st["model_calls"], 1)
+
+                # 2. 模拟令牌在 TTL 内过期导致首轮 --print 报 authentication failed or timed out：
+                #    AntigravitySession 与 run_structured 均自动单飞续签并透明重试成功。
+                st["refreshed"] = False
+                state_file.write_text(json.dumps(st))
+                res = antigravity.run_structured(
+                    "prompt", {"text": "hi"}, {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]},
+                    model="gemini-4-hydrogen", effort="medium",
+                )
+                self.assertTrue(res["ok"])
+                st = json.loads(state_file.read_text())
+                self.assertEqual(st["model_calls"], 2)
+                self.assertEqual(st["print_calls"], 2)
+
+                st["refreshed"] = False
+                state_file.write_text(json.dumps(st))
+                schema = {"type": "object", "properties": {"ok": {"type": "boolean"}}, "required": ["ok"]}
+                with antigravity.AntigravitySession(schema, model="gemini-4-hydrogen", effort="medium") as sess:
+                    turn = sess.send_turn("hello")
+                    self.assertTrue(turn["ok"])
+                st = json.loads(state_file.read_text())
+                self.assertEqual(st["model_calls"], 3)
+                self.assertEqual(st["print_calls"], 4)
+
+                # 3. 若底层账号彻底退出（models/usage 均失败），仍准确抛出 antigravity_authentication。
+                antigravity._auth_ok_at.clear()
+                fail_fake = root / "fail_agy"
+                fail_fake.write_text(
+                    f"#!{sys.executable}\nimport json, sys\n"
+                    "if 'models' in sys.argv[1:] or 'usage' in sys.argv[1:]:\n    sys.exit(1)\n"
+                    "print(json.dumps({'event': 'result', 'result': {'status': 'ERROR', 'error': 'authentication failed or timed out'}}), flush=True)\n"
+                    "sys.exit(1)\n",
+                    encoding="utf-8",
+                )
+                fail_fake.chmod(stat.S_IRUSR | stat.S_IWUSR | stat.S_IXUSR)
+                with patch.dict(os.environ, {"AFR_ANTIGRAVITY_EXECUTABLE": str(fail_fake)}), \
+                     self.assertRaises(RequestError) as ctx:
+                    antigravity.run_structured("prompt", {"text": "hi"}, schema, model="gemini-4-hydrogen", effort="medium")
+                self.assertEqual(str(ctx.exception), "antigravity_authentication")
 
 
 if __name__ == "__main__":
