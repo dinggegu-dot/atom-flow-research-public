@@ -1,5 +1,5 @@
-/* AFR 首页与有固定主题入口的知识卡片。 */
-:is(:is(.markdown-preview-view, .markdown-source-view):has(.callout[data-callout="afr-status"]), .canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="./篇内论述"], [data-href^="../文章白板"]))) {
+/* AFR 首页与有固定主题入口的知识卡片（含指向资料档案/篇内论述/简报的双向直连卡片）。 */
+:is(:is(.markdown-preview-view, .markdown-source-view):has(.callout[data-callout="afr-status"]), .canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="资料档案/"], [href^="资料档案/"], [data-href^="00_知识动态简报"], [href^="00_知识动态简报"], [data-href^="./篇内论述"], [data-href^="../文章白板"]))) {
     --afr-ink: #29383d;
     --afr-link: #425f69;
     --afr-link-hover: #263f47;
@@ -8,7 +8,7 @@
     --afr-gray: #f2f3f1;
 }
 
-.theme-dark :is(:is(.markdown-preview-view, .markdown-source-view):has(.callout[data-callout="afr-status"]), .canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="./篇内论述"], [data-href^="../文章白板"]))) {
+.theme-dark :is(:is(.markdown-preview-view, .markdown-source-view):has(.callout[data-callout="afr-status"]), .canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="资料档案/"], [href^="资料档案/"], [data-href^="00_知识动态简报"], [href^="00_知识动态简报"], [data-href^="./篇内论述"], [data-href^="../文章白板"]))) {
     --afr-ink: #e0e7e7;
     --afr-link: #b1cbd3;
     --afr-link-hover: #d5e8eb;
@@ -81,38 +81,38 @@
     margin: 0.3em 0 0;
 }
 
-.canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="./篇内论述"], [data-href^="../文章白板"])) .canvas-node-content :is(.markdown-rendered, .markdown-preview-view) {
+.canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="资料档案/"], [href^="资料档案/"], [data-href^="00_知识动态简报"], [href^="00_知识动态简报"], [data-href^="./篇内论述"], [data-href^="../文章白板"])) .canvas-node-content :is(.markdown-rendered, .markdown-preview-view) {
     color: var(--afr-ink);
     font-size: 17px;
     line-height: 1.55;
     overflow-wrap: anywhere;
 }
 
-.canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="./篇内论述"], [data-href^="../文章白板"])) .canvas-node-content :is(h1, h2) {
+.canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="资料档案/"], [href^="资料档案/"], [data-href^="00_知识动态简报"], [href^="00_知识动态简报"], [data-href^="./篇内论述"], [data-href^="../文章白板"])) .canvas-node-content :is(h1, h2) {
     font-size: 23px;
     line-height: 1.28;
     color: var(--afr-ink);
     margin: 0 0 0.56em;
 }
 
-.canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="./篇内论述"], [data-href^="../文章白板"])) .canvas-node-content :is(p, ul, ol) {
+.canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="资料档案/"], [href^="资料档案/"], [data-href^="00_知识动态简报"], [href^="00_知识动态简报"], [data-href^="./篇内论述"], [data-href^="../文章白板"])) .canvas-node-content :is(p, ul, ol) {
     font-size: 17px;
     line-height: 1.55;
     margin: 0 0 0.64em;
 }
 
-.canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="./篇内论述"], [data-href^="../文章白板"])) .canvas-node-content em {
+.canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="资料档案/"], [href^="资料档案/"], [data-href^="00_知识动态简报"], [href^="00_知识动态简报"], [data-href^="./篇内论述"], [data-href^="../文章白板"])) .canvas-node-content em {
     font-size: 0.91em;
     font-style: normal;
 }
 
-.canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="./篇内论述"], [data-href^="../文章白板"])) .internal-link {
+.canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="资料档案/"], [href^="资料档案/"], [data-href^="00_知识动态简报"], [href^="00_知识动态简报"], [data-href^="./篇内论述"], [data-href^="../文章白板"])) .internal-link {
     color: var(--afr-link);
     text-decoration-color: color-mix(in srgb, var(--afr-link), transparent 40%);
     text-underline-offset: 0.19em;
 }
 
-.canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="./篇内论述"], [data-href^="../文章白板"])) .internal-link:hover {
+.canvas-node:has(a.internal-link:is([data-href^="知识总结/"], [href^="知识总结/"], [data-href^="资料档案/"], [href^="资料档案/"], [data-href^="00_知识动态简报"], [href^="00_知识动态简报"], [data-href^="./篇内论述"], [data-href^="../文章白板"])) .internal-link:hover {
     color: var(--afr-link-hover);
 }
 

@@ -170,6 +170,12 @@ CURATOR_INSTRUCTIONS = """你是 AFR 的增量知识策展 Agent。输入包含�
 - 在每条 link 中，**优先填写 viewpoint_id（如 v-xxxx）**：程序会自动从已签发观点确定性继承 sha256、card_id、evidence_number、逐字原文 quote，以及（当留空时）claim、origin、date、context，无需手抄长原文！只有该卡片没有 viewpoints 时才手填 sha256、card_id、evidence_number 和逐字 quote。
 - 若匹配已有主题，topic_id 填其精确 k-... 标识，object 与 dimension 与原主题保持一致；若新建主题，topic_id 留空，以「具体对象 × 持续跟踪维度」命名并选定准确 category。
 - 严格区分新增、进展、佐证、转载、分歧与更正（更正/撤回填 supersedes）。仅提交有明确证据支撑的实质知识更新；若整批材料均无值得长期跟踪的判断，提交空 updates。
+
+白板卡片写作标准（四段式，严禁省略或同义复读）：
+- headline：去报道腔的纯粹主张陈述句（≤40字，写清“具体对象 + 动作/变化 + 结论”，禁止用“作者认为/发言者称/报告指出”起头，发言者放在 origin）；
+- context：写凭什么成立（因果机制、成本/供需推导、关键数字及分母/时点口径），禁止把 headline 原句重复抄一遍；
+- estimate：涉及测算值、弹性、份额或预期目标时单列测算假设与口径，无则留空；
+- to_verify：只写会改变该判断的具体前提或证据缺口，禁止写“待观察后续发展”之类空话。
 不要调用外部工具，仅返回符合 schema 的结构化 JSON。"""
 
 DELTA_REVIEW_INSTRUCTIONS = """你是 AFR 知识策展的独立差量校读者。输入包含新签发文章的核验观点、策展草案（draft.topics，从 1 开始编号）、所涉既有主题的已授权历史事件，以及程序自动发现的校验问题（draft_validation_issues，如有）。
@@ -181,7 +187,7 @@ DELTA_REVIEW_INSTRUCTIONS = """你是 AFR 知识策展的独立差量校读者�
 - patched_topics：仅针对确需修正的主题，返回 {topic_number, topic}（修正该主题字段或剔除不实事件）；
 - added_topics：若草案遗漏了新材料中明显成立且有明确证据的主题（含草案为空时），在此补列。
 
-每个草案编号（1..N）在 approved_topic_numbers、dropped_topic_numbers、patched_topics 中必须且只能出现一次。
+每个草案编号（1..N）在 approved_topic_numbers、dropped_topic_numbers、patched_topics 中必须且只能出现一次。同时核查卡片写作质量：headline 禁止带“作者认为/发言者称”报道腔前缀，context 禁止复读 headline 且须体现依据或机制，to_verify 禁止空泛套话。
 不要调用外部工具，仅返回符合 schema 的结构化 JSON。"""
 
 

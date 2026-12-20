@@ -27,7 +27,7 @@ STATE = ".afr/knowledge-summary"
 STANDARD = Path(__file__).with_name("KNOWLEDGE-SUMMARY-STANDARD.md")
 CONTRACT = "knowledge-summary-v1"
 APPLICATION_REVISION = "resolve-evidence-card-and-preserve-canvas-v2"
-VIEW_REVISION = 14
+VIEW_REVISION = 15
 LONG_TIMELINE = 12
 READING_BRANCH_COLORS = ("#9ab2bd", "#a3b59d", "#b2a6c5", "#bba997")
 MAX_TOPICS = 18
@@ -1320,7 +1320,8 @@ def _timeline_cue(event):
     return _short(text or _headline(event), 49)
 
 
-def _continuous_timeline(root, events, cards, paths, mapping, minimum_heights, branch_cards=()):
+def _continuous_timeline(root, events, cards, paths, mapping, minimum_heights, branch_cards=(), *,
+                         reverse_months=False, pick_link_fn=None):
     """主题的每个月按两列连续展开，沿同一条纵向阅读路径。"""
     width, gutter, inset = 524, 48, 34
     span = width * 2 + gutter + inset * 2
@@ -1329,15 +1330,22 @@ def _continuous_timeline(root, events, cards, paths, mapping, minimum_heights, b
         stamp = event.get("source_modified_ns")
         month = source_day(stamp).strftime("%Y年%m月") if stamp is not None else "材料时间待核"
         sections.setdefault(month, []).append((event, card))
-    picks = {month: max(items, key=lambda entry: (
+    month_keys = list(sections)
+    if reverse_months:
+        # 最新月份置顶，但「材料时间待核」固定留在最底部。
+        dated = [m for m in month_keys if m != "材料时间待核"]
+        month_keys = [*dated, *(["材料时间待核"] if "材料时间待核" in sections else [])]
+    picks = {month: max(sections[month], key=lambda entry: (
         entry[0]["kind"] in ("更正", "撤回"), entry[0].get("timeline_pick", 0),
         entry[0].get("relation") in ("进展", "分歧"), entry[0]["kind"] == "事实"))[0]
-        for month, items in sections.items()}
+        for month in month_keys}
 
     def pick_link(event):
+        if pick_link_fn is not None:
+            return pick_link_fn(event)
         return f"[[{paths[event['id']]}|{plain(_headline(event))}]] · [[{_timeline_source(event, mapping)}|固定原文]]"
 
-    shortcuts = [f"**{month} · {len(sections[month])} 条**　{pick_link(pick)}" for month, pick in picks.items()]
+    shortcuts = [f"**{month} · {len(sections[month])} 条**　{pick_link(picks[month])}" for month in month_keys]
     intro = root["text"] + "\n\n### 按月选读\n\n" + "\n\n".join(shortcuts)
     root_height = max(170, ceil(_card_height(intro) * 0.82) + 54)
     header = {"id": "choose-month", "type": "group", "label": "按月选读", "x": 0, "y": 0,
@@ -1354,19 +1362,22 @@ def _continuous_timeline(root, events, cards, paths, mapping, minimum_heights, b
             result.extend(row)
             top += max(card["height"] for card in row) + 44
         top += 56
-    for month, items in sections.items():
+    for month in month_keys:
+        items = sections[month]
         pick = picks[month]
         section = {"id": "month-" + month, "type": "group",
                    "label": f"{month} · {len(items)} 条　{_timeline_cue(pick)}",
                    "x": 0, "y": top, "width": span, "color": ROOT_COLOR}
         result.append(section)
-        strip = _text_node("pick-" + month, f"**本月选读**　{pick_link(pick)}", ROOT_COLOR, inset,
-                           top + inset, span - 2 * inset, max(84, 42 + 28 * ceil(len(_headline(pick)) / 44)))
+        strip_text = f"**本月选读**　{pick_link(pick)}"
+        strip_display_len = len(re.sub(r"\[\[[^\]\n]+\|([^\]]+)\]\]", r"\1", strip_text))
+        strip = _text_node("pick-" + month, strip_text, ROOT_COLOR, inset,
+                           top + inset, span - 2 * inset, max(88, 44 + 28 * ceil(strip_display_len / 52)))
         result.append(strip)
         y = strip["y"] + strip["height"] + 32
         for start in range(0, len(items), 2):
             row = [{**card, "x": inset + column * (width + gutter), "y": y, "width": width,
-                    "height": max(210, ceil(_card_height(card["text"]) * 1.10) + 16,
+                    "height": max(card["height"], 210, ceil(_card_height(card["text"]) * 1.10) + 16,
                                   minimum_heights.get(card["id"], 0))}
                    for column, (_, card) in enumerate(items[start:start + 2])]
             result.extend(row)
@@ -1911,6 +1922,12 @@ def _publish(vault, path, state, previous=None, *, selected=None, categories=())
         else:
             state["projections"][relative] = saved
     state.pop("topic_view_pending", None)
+    if anchor_mode:
+        mapping = locations.load(vault)
+        backlink_protected = anchor_views.sync_article_backlinks(
+            vault, state, mapping=mapping, knowledge_mod=sys.modules[__name__], selected=selected,
+        )
+        protected.extend(p for p in backlink_protected if p not in protected)
     _save(path, state)
     return protected
 

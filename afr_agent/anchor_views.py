@@ -2,14 +2,19 @@
 
 from collections import defaultdict
 from datetime import datetime, timezone
+import hashlib
 import json
 from math import ceil
+from pathlib import Path, PurePosixPath
 import re
+import unicodedata
 from zoneinfo import ZoneInfo
 
 from . import locations, reading_canvas
 from .board_style import ROOT_COLOR, branch_color
-from .intake import plain, source_day
+from .intake import inside, plain, source_bytes, source_day
+from .library import RequestError
+from .questions import _write_projection
 
 VIEW_MODE = "anchor-tree-v1"
 BRIEF_PATH = "00_知识动态简报.md"
@@ -19,6 +24,8 @@ OBSERVATION_DIR = f"{ROOT}/_新兴观察与个案池"
 OBSERVATION_NOTE = f"{OBSERVATION_DIR}/新兴观察与个案池.md"
 LEGACY_ARCHIVE_DIR = f"{ROOT}/_历史归档"
 LEGACY_ARCHIVE_NOTE = f"{LEGACY_ARCHIVE_DIR}/早期材料进展归档索引.md"
+BACKLINKS_MANIFEST = ".afr/article-backlinks.json"
+BACKLINKS_NODE_ID = "afr-knowledge-links"
 
 CHINA = ZoneInfo("Asia/Shanghai")
 RECENT_EVENT_LIMIT = 8
@@ -32,6 +39,15 @@ TIER_LABELS = {
     "spinoff": "深化子专题",
     "observation": "单篇观察",
 }
+_ATTRIBUTION_PREFIX = re.compile(
+    r"^(?:《[^》]{1,40}》)?(?:[^\s，,。：:；;]{0,16}?)"
+    r"(?:讲述者|发言人|发言者|演讲者|主持人|嘉宾|受访者|作者|讲者|报告|纪要|材料|文章|周报|直播)"
+    r"(?:认为|称|指出|表示|提到|强调|分析|判断|提出|提醒|总结|补充|推测|观察到|观察称|说)"
+    r"[，,、：: ]*"
+)
+_GENERIC_VERIFY = re.compile(
+    r"^(?:待观察|待跟踪|需跟踪|关注|观察)?(?:后续|未来)?(?:发展|进展|变化|情况|验证|兑现)?[。！；]*$"
+)
 
 
 def is_anchor_mode(state):
@@ -264,10 +280,234 @@ def _render_event_block(event, mapping, *, knowledge_mod, topic_note_path, repla
     return lines
 
 
-def _render_topic_canvas(identifier, topic, note_path, canvas_path, mapping, *, knowledge_mod):
-    """生成精简脉络白板：卡片直接链接母题 .md#^e-... 与固定原文，不再生成单句碎白板。"""
+def _sentence_clip(text, limit=240):
+    """按完整句号边界截断正文，杜绝半句话生硬中断。"""
+    cleaned = " ".join(str(text or "").split())
+    if len(cleaned) <= limit:
+        return cleaned
+    window = cleaned[:limit]
+    best = max(window.rfind(mark) for mark in ("。", "！", "？"))
+    if best >= max(6, limit // 3):
+        return cleaned[: best + 1]
+    semi = max(window.rfind("；"), window.rfind(";"))
+    if semi >= max(10, limit // 2):
+        return cleaned[: semi + 1]
+    comma = max(window.rfind("，"), window.rfind(","))
+    if comma >= max(12, limit // 2):
+        return cleaned[:comma].rstrip() + "……"
+    return cleaned[: limit - 1].rstrip() + "…"
+
+
+def _clean_claim_headline(text, *, knowledge_mod, limit=50):
+    """去报道腔主张句：剥离句首“作者认为/发言者称/《xxx》讲述者称”等套话，保留真实语义与限定词。"""
+    raw = " ".join(str(text or "").split()).strip()
+    stripped = _ATTRIBUTION_PREFIX.sub("", raw, count=1).strip()
+    if stripped and len(stripped) >= 8 and not stripped.startswith(("而", "但", "且", "并")):
+        raw = stripped
+    raw = raw.rstrip("。；;")
+    if len(raw) <= limit:
+        return raw
+    for sep in ("；", "。", "，", "："):
+        idx = raw.rfind(sep, 18, limit)
+        if idx >= 18:
+            return raw[:idx].rstrip() + "…"
+    return knowledge_mod._short(raw, limit)
+
+
+def _article_short_title(event, art_folder=""):
+    title = (event.get("article_title") or "").strip()
+    if not title and art_folder:
+        title = PurePosixPath(art_folder).name.rsplit(" · ", 1)[0]
+    title = re.sub(r"\s*·\s*[0-9a-f]{8,16}$", "", title).strip()
+    if len(title) > 22:
+        title = title[:21].rstrip("—-·、， ") + "…"
+    return title or "未命名材料"
+
+
+def _resolve_article_links(vault, event, mapping, arg_dir_cache, *, knowledge_mod):
+    """解析知识事件对应的原文章白板、篇内论述白板与固定原文段落。"""
+    source = knowledge_mod._timeline_source(event, mapping)
+    source_file, _, source_anchor = source.partition("#")
+    ev_num = source_anchor.removeprefix("^e") if source_anchor.startswith("^e") else ""
+    card_path = locations.resolve(event.get("card_path") or "", mapping)
+    cp_file, _, cp_frag = card_path.partition("#")
+    art_folder = (
+        PurePosixPath(cp_file).parent.as_posix()
+        if cp_file
+        else (PurePosixPath(source_file).parent.as_posix() if source_file else "")
+    )
+    article_board = ""
+    arg_board = ""
+    if art_folder and vault is not None:
+        candidate_board = f"{art_folder}/文章白板.canvas"
+        if (vault / candidate_board).is_file():
+            article_board = candidate_board
+        if art_folder not in arg_dir_cache:
+            arg_dir = vault / art_folder / "篇内论述"
+            index = {}
+            if arg_dir.is_dir():
+                for entry in sorted(arg_dir.iterdir()):
+                    if entry.is_file() and entry.suffix == ".canvas" and " · " in entry.stem:
+                        key = entry.stem.rsplit(" · ", 1)[-1]
+                        index.setdefault(key, f"{art_folder}/篇内论述/{entry.name}")
+            arg_dir_cache[art_folder] = index
+        by_anchor = arg_dir_cache[art_folder]
+        if cp_frag.startswith("^topic-"):
+            anchor = cp_frag.removeprefix("^topic-")
+            arg_board = by_anchor.get(anchor, "")
+            if not arg_board and "-p" in anchor:
+                prefix = anchor.split("-p", 1)[0]
+                arg_board = by_anchor.get(f"{prefix}-p001", "")
+    primary_link = arg_board or card_path or source
+    primary_is_arg = bool(arg_board)
+    return {
+        "source": source,
+        "source_file": source_file,
+        "evidence_num": ev_num,
+        "card_path": card_path,
+        "art_folder": art_folder,
+        "article_board": article_board,
+        "arg_board": arg_board,
+        "primary_link": primary_link,
+        "primary_is_arg": primary_is_arg,
+        "article_short": _article_short_title(event, art_folder),
+    }
+
+
+def _card_height_for_text(text, width=524):
+    """按 Obsidian 23px 标题 / 17px 正文真实折行宽度估算卡片高度，避免底部裁字。"""
+    # 524px 宽度扣除内边距约 48px -> 约 476px；17px 中文字符约 17.5px 宽 -> 每行 ~27 字（54 半角格）
+    cols_body = max(32, int((width - 52) / 8.8))
+    cols_h2 = max(24, int((width - 52) / 11.8))
+    height = 58
+    for line in text.splitlines():
+        display = re.sub(r"\[\[[^\]\n]+\|([^\]]+)\]\]", r"\1", line).replace("\\", "")
+        if not display.strip():
+            height += 16
+            continue
+        columns = sum(2 if unicodedata.east_asian_width(ch) in {"F", "W", "A"} else 1 for ch in display)
+        if line.startswith("## "):
+            height += ceil(columns / cols_h2) * 34 + 10
+        elif line.startswith("### "):
+            height += ceil(columns / cols_h2) * 31 + 8
+        elif line.startswith("*"):
+            height += ceil(columns / (cols_body * 1.08)) * 26 + 4
+        else:
+            height += ceil(columns / cols_body) * 28 + 4
+    return max(220, height + 22)
+
+
+def _event_card_text(event, note_path, vault, mapping, arg_dir_cache, fixed_cache, *, knowledge_mod):
+    """按四段式“主张—凭据—边界—直连”语法生成白板事件卡片文本。"""
+    ev_id = event["id"]
+    links_info = _resolve_article_links(vault, event, mapping, arg_dir_cache, knowledge_mod=knowledge_mod)
+    raw_headline = knowledge_mod._headline(event)
+    clean_title = _clean_claim_headline(raw_headline, knowledge_mod=knowledge_mod, limit=50)
+    title_norm = knowledge_mod._normalized(clean_title)
+
+    ext_label = (event.get("extension_label") or "").strip()
+    relation = (event.get("relation") or "").strip()
+    kind_val = str(event.get("kind") or "观点")
+    prefix = ""
+    if kind_val in ("更正", "撤回"):
+        prefix = f"🔄 {kind_val}："
+    elif relation == "分歧":
+        prefix = "⚡ 分歧："
+    elif ext_label:
+        prefix = "🌱 "
+
+    heading_text = plain(f"{prefix}{clean_title}")
+    blocks = [f"## [[{links_info['primary_link']}|{heading_text}]]"]
+
+    # 第二层：因果机制 / 推导凭据（绝不复读标题）
+    steps = (event.get("reading_reason") or {}).get("steps") or ()
+    reason_text = ""
+    if steps:
+        bodies = [_sentence_clip(step.get("body", ""), 135) for step in steps[:2] if step.get("body")]
+        reason_text = " ".join(bodies)
+    else:
+        candidates = []
+        ctx = (event.get("context") or "").strip()
+        if ctx:
+            candidates.append(ctx)
+        claim = (event.get("claim") or "").strip()
+        if claim:
+            claim_clean = _ATTRIBUTION_PREFIX.sub("", claim, count=1).strip() or claim
+            claim_norm = knowledge_mod._normalized(claim_clean)
+            if claim_norm and claim_norm != title_norm and claim_norm not in knowledge_mod._normalized(ctx):
+                if not (title_norm and title_norm in claim_norm and len(claim_clean) - len(clean_title) < 12):
+                    candidates.append(claim_clean)
+        if candidates:
+            reason_text = _sentence_clip(" ".join(candidates), 240)
+        else:
+            # 历史旧事件缺 context 时，从固定原文段提取含因果连接词的解释句或原段摘录
+            source_file = links_info["source_file"]
+            ev_num = links_info["evidence_num"]
+            primary = ""
+            if vault is not None and source_file and ev_num.isdecimal():
+                primary = reading_canvas.fixed_blocks(vault, source_file, fixed_cache).get(int(ev_num), "")
+            if primary:
+                explicit = reading_canvas._explicit_reason(clean_title, claim or event.get("quote", ""), [(primary, links_info["source"])])
+                if explicit:
+                    reason_text = _sentence_clip(explicit[0], 220)
+                else:
+                    reason_text = _sentence_clip(primary, 210)
+            else:
+                reason_text = _sentence_clip(event.get("quote") or "", 210)
+
+    if reason_text and knowledge_mod._normalized(reason_text) != title_norm:
+        blocks.append(plain(reason_text))
+
+    estimate = (event.get("estimate") or "").strip()
+    if estimate:
+        blocks.append(f"📊 **测算口径**：{plain(_sentence_clip(estimate, 150))}")
+
+    # 第三层：成立边界与待核点
+    limit_text = ((event.get("reading_reason") or {}).get("limit") or event.get("to_verify") or "").strip()
+    if limit_text and not _GENERIC_VERIFY.match(limit_text):
+        blocks.append(f"⚠️ **边界与待核**：{plain(_sentence_clip(limit_text, 130))}")
+
+    # 第四层：归属元数据 + 四向直连底栏
+    stage = event.get("stage") or "其他"
+    kind_label = (f"{stage}·" if stage not in ("其他", "未知") else "") + kind_val
+    origin = plain((event.get("origin") or "").strip() or links_info["article_short"])
+    source_date = knowledge_mod._source_label(event)
+    art_short = plain(links_info["article_short"])
+    meta_parts = [source_date, f"{origin}（《{art_short}》）" if art_short and art_short not in origin else origin, kind_label]
+    if relation in ("分歧", "进展", "更正", "撤回"):
+        meta_parts.append(relation)
+    if ext_label:
+        meta_parts.append(f"🌱 {plain(ext_label)}")
+    blocks.append("*" + " · ".join(meta_parts) + "*")
+
+    nav_links = []
+    if links_info["primary_is_arg"]:
+        nav_links.append(f"[[{links_info['arg_board']}|🎯 篇内论述]]")
+    elif links_info["card_path"]:
+        nav_links.append(f"[[{links_info['card_path']}|🎯 完整阅读]]")
+    if links_info["article_board"]:
+        nav_links.append(f"[[{links_info['article_board']}|🗺️ 文章白板]]")
+    src_label = f"📄 原文第 {links_info['evidence_num']} 段" if links_info["evidence_num"] else "📄 固定原文"
+    nav_links.append(f"[[{links_info['source']}|{src_label}]]")
+    nav_links.append(f"[[{note_path}#^{ev_id}|📝 母题笔记]]")
+    related_id = event.get("related_event")
+    if related_id and relation in ("分歧", "进展"):
+        rel_lbl = "⚡ 对照另一判断" if relation == "分歧" else "⏮ 此前记录"
+        nav_links.append(f"[[{note_path}#^{related_id}|{rel_lbl}]]")
+    elif event.get("supersedes"):
+        nav_links.append(f"[[{note_path}#^{event['supersedes']}|🔄 被修订记录]]")
+    extra_links = event.get("evidence_links") or ()
+    if extra_links:
+        nav_links.append(f"+{len(extra_links)} 份佐证")
+    blocks.append(" · ".join(nav_links))
+
+    return "\n\n".join(blocks)
+
+
+def _render_topic_canvas(identifier, topic, note_path, canvas_path, mapping, *, knowledge_mod, vault=None):
+    """生成四段式双向直连母题脉络白板（最新月份置顶，直连篇内论述与文章白板）。"""
     title = short_title(topic, knowledge_mod=knowledge_mod)
-    events_asc = sorted(topic["events"], key=knowledge_mod._source_order)
+    events_desc = sorted(topic["events"], key=_event_sort_key_desc, reverse=True)
     hierarchy = topic.get("reading_hierarchy")
     colors = {}
     if hierarchy:
@@ -277,49 +517,73 @@ def _render_topic_canvas(identifier, topic, note_path, canvas_path, mapping, *, 
 
     cat_key = knowledge_mod._category(topic)
     cat_summary = category_summary_path(cat_key, knowledge_mod=knowledge_mod)
+    cat_canvas = category_canvas_path(cat_key, knowledge_mod=knowledge_mod)
+    exts = topic_extensions(topic)
     intro_parts = [
         f"# {plain(title)}",
         plain(knowledge_mod._topic_overview(topic)),
     ]
     if topic.get("main_judgment"):
         intro_parts.append(f"**当前核心判断**：{plain(topic['main_judgment'])}")
+    if exts:
+        ext_chips = " · ".join(f"`🌱 {plain(e['label'])}`" for e in exts[:6])
+        intro_parts.append(f"**已延伸分支**：{ext_chips}")
+    if topic.get("follow_up"):
+        intro_parts.append(f"**🎯 待核验路标**：{plain(_sentence_clip(topic['follow_up'], 120))}")
     intro_parts.append(
-        f"[[{note_path}|阅读图文详情页]] · [[{cat_summary}|分类结论总表]] · [[{BASE_PATH}|全局看板]] · [[{knowledge_mod.OVERVIEW}|总白板]]"
+        f"[[{note_path}|阅读图文详情页]] · [[{cat_canvas}|分类白板总览]] · "
+        f"[[{cat_summary}|分类结论总表]] · [[{BASE_PATH}|全局看板]] · [[{knowledge_mod.OVERVIEW}|总白板]]"
     )
     root = knowledge_mod._text_node("root", "\n\n".join(intro_parts), ROOT_COLOR, 0, 0, 540, 0)
     color = branch_color(topic.get("color_index", 0))
-    paths_to_anchor = {ev["id"]: f"{note_path}#^{ev['id']}" for ev in events_asc}
+    paths_to_anchor = {ev["id"]: f"{note_path}#^{ev['id']}" for ev in events_desc}
+    arg_dir_cache = {}
+    fixed_cache = {}
+    event_link_map = {}
 
     cards = []
-    for event in events_asc:
+    for event in events_desc:
         ev_id = event["id"]
-        heading = plain(knowledge_mod._headline(event))
-        stage = event.get("stage") or "其他"
-        kind = (f"{stage} · " if stage not in ("其他", "未知") else "") + str(event.get("kind") or "观点")
-        ext_label = (event.get("extension_label") or "").strip()
-        ext_txt = f" · 🌱 {plain(ext_label)}" if ext_label else ""
-        label = f"**{knowledge_mod._source_label(event)}**　{plain(event.get('origin') or event['article_title'])} · {plain(kind)}{ext_txt}"
-        source = knowledge_mod._timeline_source(event, mapping)
-        lead = event.get("context") or (
-            event["claim"]
-            if knowledge_mod._normalized(event["claim"]) != knowledge_mod._normalized(knowledge_mod._headline(event))
-            else event["quote"]
+        event_link_map[ev_id] = _resolve_article_links(vault, event, mapping, arg_dir_cache, knowledge_mod=knowledge_mod)
+        text = _event_card_text(
+            event, note_path, vault, mapping, arg_dir_cache, fixed_cache, knowledge_mod=knowledge_mod
         )
-        link = f"[[{paths_to_anchor[ev_id]}|{heading}]]"
-        refs = f"[[{paths_to_anchor[ev_id]}|定位详情]] · [[{source}|固定原文]]"
-        text = "\n\n".join([f"## {link}", plain(knowledge_mod._short(lead, 185)), label, refs])
-        cards.append(knowledge_mod._text_node(ev_id, text, colors.get(ev_id, color), 0, 0, 540, 0))
+        card_h = _card_height_for_text(text, width=524)
+        cards.append(knowledge_mod._text_node(ev_id, text, colors.get(ev_id, color), 0, 0, 524, card_h))
 
-    # 兼容 _continuous_timeline 的按月选读链接（指向母题 .md#^e-...）
+    def _pick_link(event):
+        ev_id = event["id"]
+        info = event_link_map[ev_id]
+        clean_t = _clean_claim_headline(knowledge_mod._headline(event), knowledge_mod=knowledge_mod, limit=46)
+        primary_lbl = plain(clean_t)
+        parts = [f"[[{info['primary_link']}|{primary_lbl}]]"]
+        if info["article_board"]:
+            parts.append(f"[[{info['article_board']}|文章白板]]")
+        parts.append(f"[[{info['source']}|原文]]")
+        parts.append(f"[[{paths_to_anchor[ev_id]}|母题笔记]]")
+        return " · ".join(parts)
+
     branch_cards = ()
     if hierarchy and hierarchy.get("branches"):
-        branch_cards = knowledge_mod._question_branches(hierarchy, paths_to_anchor)
+        branch_cards = []
+        for index, branch in enumerate(hierarchy["branches"]):
+            arguments = []
+            for item in branch.get("arguments", ()):
+                ev_id = item.get("event")
+                if ev_id in event_link_map:
+                    lbl = plain(_clean_claim_headline(item.get("title", ""), knowledge_mod=knowledge_mod, limit=44))
+                    arguments.append(f"- [[{event_link_map[ev_id]['primary_link']}|{lbl}]] · [[{paths_to_anchor[ev_id]}|笔记]]")
+            b_text = "\n\n".join([f"## {plain(branch['title'])}", plain(branch["reason"]), "\n".join(arguments)])
+            b_color = knowledge_mod.READING_BRANCH_COLORS[index % len(knowledge_mod.READING_BRANCH_COLORS)]
+            branch_cards.append(knowledge_mod._text_node(f"branch-{branch['id']}", b_text, b_color, 0, 0, 524, _card_height_for_text(b_text, 524)))
     return knowledge_mod._continuous_timeline(
-        root, events_asc, cards, paths_to_anchor, mapping, topic.get("timeline_minimum_heights", {}), branch_cards
+        root, events_desc, cards, paths_to_anchor, mapping,
+        topic.get("timeline_minimum_heights", {}), branch_cards,
+        reverse_months=True, pick_link_fn=_pick_link,
     )
 
 
-def render_anchor_topic(identifier, topic, topics, path_map, mapping, *, knowledge_mod):
+def render_anchor_topic(identifier, topic, topics, path_map, mapping, *, knowledge_mod, vault=None):
     """渲染单个核心母题或分蘖子专题的 .md 主阅读页与 _白板/*.canvas。"""
     note_path, canvas_path = topic_paths(identifier, path_map)
     cat_key = knowledge_mod._category(topic)
@@ -461,7 +725,7 @@ def render_anchor_topic(identifier, topic, topics, path_map, mapping, *, knowled
                 )
 
     note_bytes = ("\n".join(lines) + "\n").encode("utf-8")
-    canvas_bytes = _render_topic_canvas(identifier, topic, note_path, canvas_path, mapping, knowledge_mod=knowledge_mod)
+    canvas_bytes = _render_topic_canvas(identifier, topic, note_path, canvas_path, mapping, knowledge_mod=knowledge_mod, vault=vault)
     return {note_path: note_bytes, canvas_path: canvas_bytes}
 
 
@@ -540,11 +804,13 @@ def _render_category_summary(cat_key, members, path_map, *, knowledge_mod):
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def _render_category_canvas(cat_key, members, path_map, color, *, knowledge_mod):
-    """分类白板总览：按最近更新时间倒序排列，卡片链接母题 .md 与锚点。"""
+def _render_category_canvas(cat_key, members, path_map, color, *, knowledge_mod, vault=None, mapping=None):
+    """分类白板总览：按最近更新时间倒序、两列等高，融合跟踪范围与直连篇内论述的代表判断。"""
     label = knowledge_mod.CATEGORIES[cat_key]
     summary_md = category_summary_path(cat_key, knowledge_mod=knowledge_mod)
     ordered = sorted(members, key=lambda item: topic_latest_dates(item[1])[2], reverse=True)
+    mapping = mapping or {}
+    arg_dir_cache = {}
     nodes = [
         knowledge_mod._text_node(
             "root",
@@ -559,24 +825,47 @@ def _render_category_canvas(cat_key, members, path_map, color, *, knowledge_mod)
             note_path, topic_canvas = topic_paths(tid, path_map)
             title = short_title(topic, knowledge_mod=knowledge_mod)
             latest_day, _, _ = topic_latest_dates(topic)
-            events_desc = sorted(topic.get("events", ()), key=_event_sort_key_desc, reverse=True)
-            mj = topic.get("main_judgment") or knowledge_mod._topic_overview(topic)
+            superseded = {ev.get("supersedes") for ev in topic.get("events", ()) if ev.get("supersedes")}
+            live_events = [ev for ev in topic.get("events", ()) if ev["id"] not in superseded] or list(topic.get("events", ()))
+            events_desc = sorted(live_events, key=_event_sort_key_desc, reverse=True)
+            by_id = {ev["id"]: ev for ev in events_desc}
+            curated = topic.get("category_card") or {}
+            mj = (curated.get("title") or topic.get("main_judgment") or "").strip()
+            scope = (curated.get("scope") or knowledge_mod._topic_overview(topic) or "").strip()
+            card_lines = [f"## [[{topic_canvas}|{plain(title)}]]"]
+            if mj and knowledge_mod._normalized(mj) != knowledge_mod._normalized(title):
+                card_lines.append(f"**{plain(_sentence_clip(mj, 90))}**")
+            if scope and knowledge_mod._normalized(scope) != knowledge_mod._normalized(mj):
+                card_lines.append(plain(_sentence_clip(scope, 86)))
             exts = topic_extensions(topic)
-            card_lines = [f"## [[{note_path}|{plain(title)}]]", plain(knowledge_mod._short(mj, 110))]
             if exts:
                 card_lines.append("🌱 " + " / ".join(plain(e["label"]) for e in exts[:2]))
-            if events_desc:
-                picks = [
-                    f"- [[{note_path}#^{ev['id']}|{plain(knowledge_mod._short(knowledge_mod._headline(ev), 72))}]]"
-                    for ev in events_desc[:2]
-                ]
-                card_lines.append("\n".join(picks))
-            card_lines.append(f"[[{topic_canvas}|脉络白板]] · {len(events_desc)} 条 · 最新 {latest_day or '待核'}")
+
+            picked = [(by_id[p["event"]], p["text"]) for p in curated.get("picks", ()) if p.get("event") in by_id]
+            used_ids = {ev["id"] for ev, _ in picked}
+            newest_extra = [ev for ev in events_desc if curated and ev.get("recorded_at", "") > curated.get("through", "") and ev["id"] not in used_ids]
+            if newest_extra:
+                picked = [(newest_extra[0], knowledge_mod._headline(newest_extra[0])), *picked[:1]]
+            if not picked:
+                picked = [(ev, knowledge_mod._headline(ev)) for ev in events_desc[:2]]
+            if picked:
+                rows = []
+                for ev, summary in picked[:2]:
+                    info = _resolve_article_links(vault, ev, mapping, arg_dir_cache, knowledge_mod=knowledge_mod)
+                    lbl = plain(_clean_claim_headline(summary, knowledge_mod=knowledge_mod, limit=48))
+                    ev_day = _event_day_iso(ev) or "待核"
+                    rows.append(f"- [[{info['primary_link']}|{lbl}]]（{ev_day}）")
+                card_lines.append("\n".join(rows))
+
+            fu = (topic.get("follow_up") or "").strip()
+            if fu:
+                card_lines.append(f"🎯 **待核**：{plain(_sentence_clip(fu, 68))}")
+            card_lines.append(f"[[{topic_canvas}|脉络白板]] · [[{note_path}|图文结论页]] · {len(topic.get('events', ()))} 条 · 最新 {latest_day or '待核'}")
             text = "\n\n".join(card_lines)
             row.append(
                 knowledge_mod._text_node(
                     tid, text, branch_color(topic.get("color_index", 0)), 576 * slot, card_y, 524,
-                    max(310, ceil(knowledge_mod._card_height(text) * 1.15) + 42),
+                    max(310, _card_height_for_text(text, width=524)),
                 )
             )
         row_h = max(c["height"] for c in row)
@@ -925,7 +1214,7 @@ def projections(vault, state, selected=None, categories=(), *, knowledge_mod):
         category = knowledge_mod._category(topic)
         groups[category].append((identifier, topic))
         if selected is None or identifier in selected:
-            generated.update(render_anchor_topic(identifier, topic, topics, path_map, mapping, knowledge_mod=knowledge_mod))
+            generated.update(render_anchor_topic(identifier, topic, topics, path_map, mapping, knowledge_mod=knowledge_mod, vault=vault))
             if category_filter is not None:
                 category_filter.add(category)
 
@@ -982,7 +1271,9 @@ def projections(vault, state, selected=None, categories=(), *, knowledge_mod):
             index_lines.extend([f"### [[{cat_md}|{label}]]（{len(members)} 题）", ""])
             if category_filter is None or key in category_filter:
                 generated[cat_md] = _render_category_summary(key, members, path_map, knowledge_mod=knowledge_mod)
-                generated[cat_canvas] = _render_category_canvas(key, members, path_map, color, knowledge_mod=knowledge_mod)
+                generated[cat_canvas] = _render_category_canvas(
+                    key, members, path_map, color, knowledge_mod=knowledge_mod, vault=vault, mapping=mapping
+                )
             for tid, topic in members:
                 note_path, _ = topic_paths(tid, path_map)
                 title = short_title(topic, knowledge_mod=knowledge_mod)
@@ -1006,3 +1297,149 @@ def projections(vault, state, selected=None, categories=(), *, knowledge_mod):
     if archived and (selected is None or LEGACY_ARCHIVE_NOTE not in state.get("projections", {})):
         generated[LEGACY_ARCHIVE_NOTE] = _render_legacy_archive(archived, topics, path_map, knowledge_mod=knowledge_mod)
     return generated
+
+
+def _node_digest(node):
+    return hashlib.sha256(json.dumps(node, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def sync_article_backlinks(vault, state, *, mapping=None, knowledge_mod, selected=None):
+    """在已签发文章的《文章白板.canvas》顶部无侵入挂载 `afr-knowledge-links` 反向母题卡。"""
+    vault = Path(vault).resolve()
+    topics = state.get("topics") or {}
+    mapping = locations.load(vault) if mapping is None else mapping
+    path_map = topic_path_map(topics, knowledge_mod=knowledge_mod)
+
+    # 按文章白板收集其沉淀的全部母题记录
+    by_board = defaultdict(lambda: defaultdict(lambda: {"events": 0, "dispute": False, "exts": [], "latest": ""}))
+    touched_boards = set()
+    for tid, topic in topics.items():
+        is_sel = selected is None or tid in selected
+        obs = is_observation(topic)
+        for ev in topic.get("events") or ():
+            src = locations.resolve(ev.get("card_path") or ev.get("source_path") or "", mapping).partition("#")[0]
+            if not src:
+                continue
+            art_folder = PurePosixPath(src).parent.as_posix()
+            board_rel = f"{art_folder}/文章白板.canvas"
+            if is_sel:
+                touched_boards.add(board_rel)
+            entry = by_board[board_rel][tid]
+            entry["events"] += 1
+            entry["obs"] = obs
+            if ev.get("relation") in DISPUTE_RELATIONS or ev.get("kind") in DISPUTE_KINDS:
+                entry["dispute"] = True
+            ext_lbl = (ev.get("extension_label") or "").strip()
+            if ext_lbl and ext_lbl not in entry["exts"]:
+                entry["exts"].append(ext_lbl)
+            ev_day = _event_day_iso(ev)
+            if ev_day > entry["latest"]:
+                entry["latest"] = ev_day
+
+    manifest_path = inside(vault, BACKLINKS_MANIFEST)
+    try:
+        old_manifest_bytes = source_bytes(manifest_path)
+        manifest = json.loads(old_manifest_bytes)
+        if not isinstance(manifest, dict):
+            manifest = {}
+    except (FileNotFoundError, ValueError, OSError, RequestError):
+        old_manifest_bytes = None
+        manifest = {}
+
+    if selected is None:
+        targets = sorted(set(by_board) | set(manifest))
+    else:
+        targets = sorted(touched_boards)
+
+    protected = []
+    new_manifest = dict(manifest)
+    for board_rel in targets:
+        try:
+            board_path = inside(vault, board_rel)
+        except RequestError:
+            protected.append(board_rel)
+            continue
+        if not board_path.is_file():
+            new_manifest.pop(board_rel, None)
+            continue
+        try:
+            raw = source_bytes(board_path)
+            data = json.loads(raw)
+        except (OSError, ValueError, UnicodeError, RequestError):
+            protected.append(board_rel)
+            continue
+        nodes = data.get("nodes")
+        if not isinstance(nodes, list) or not isinstance(data.get("edges"), list):
+            protected.append(board_rel)
+            continue
+
+        existing_idx = next((i for i, n in enumerate(nodes) if isinstance(n, dict) and n.get("id") == BACKLINKS_NODE_ID), None)
+        if existing_idx is not None:
+            saved_sha = (manifest.get(board_rel) or {}).get("node_sha")
+            if not saved_sha or _node_digest(nodes[existing_idx]) != saved_sha:
+                # 用户手工编辑了此关联节点，完整保留。
+                protected.append(board_rel)
+                continue
+
+        other_nodes = [n for i, n in enumerate(nodes) if i != existing_idx]
+        entries = by_board.get(board_rel)
+        if not entries:
+            if existing_idx is not None:
+                updated = {**data, "nodes": other_nodes}
+                _write_projection(board_path, raw, json.dumps(updated, ensure_ascii=False, indent=2).encode("utf-8"))
+            new_manifest.pop(board_rel, None)
+            continue
+
+        ranked = sorted(
+            entries.items(),
+            key=lambda item: (not item[1]["obs"], item[1]["dispute"], item[1]["events"], item[1]["latest"], item[0]),
+            reverse=True,
+        )
+        lines = [f"### 🔗 本文沉淀的知识母题（{len(ranked)} 项）"]
+        item_lines = []
+        for tid, info in ranked[:8]:
+            topic = topics[tid]
+            stitle = plain(short_title(topic, knowledge_mod=knowledge_mod))
+            if info["obs"]:
+                item_lines.append(f"- [[{OBSERVATION_NOTE}|{stitle}]]（观察池 · {info['events']} 条）")
+            else:
+                note_path, topic_canvas = topic_paths(tid, path_map)
+                badges = [f"{info['events']} 条"]
+                if info["dispute"]:
+                    badges.append("⚡分歧/更正")
+                if info["exts"]:
+                    badges.append(f"🌱 {plain(info['exts'][0])}")
+                item_lines.append(
+                    f"- **[[{topic_canvas}|{stitle}]]**（{' · '.join(badges)}）· [[{note_path}|结论页]]"
+                )
+        if len(ranked) > 8:
+            item_lines.append(f"- 另有 {len(ranked) - 8} 项母题关联见 [[{BRIEF_PATH}|知识动态简报]]")
+        lines.append("\n".join(item_lines))
+        text = "\n\n".join(lines)
+
+        min_x = min((n.get("x", 0) for n in other_nodes if isinstance(n, dict)), default=0)
+        min_y = min((n.get("y", 0) for n in other_nodes if isinstance(n, dict)), default=0)
+        width = 760
+        height = max(132, _card_height_for_text(text, width=width) - 24)
+        new_node = {
+            "id": BACKLINKS_NODE_ID,
+            "type": "text",
+            "text": text,
+            "color": ROOT_COLOR,
+            "x": min_x,
+            "y": min_y - height - 42,
+            "width": width,
+            "height": height,
+        }
+        digest_sha = _node_digest(new_node)
+        if existing_idx is not None and _node_digest(nodes[existing_idx]) == digest_sha:
+            new_manifest[board_rel] = {"node_sha": digest_sha}
+            continue
+        updated = {**data, "nodes": [new_node, *other_nodes]}
+        _write_projection(board_path, raw, json.dumps(updated, ensure_ascii=False, indent=2).encode("utf-8"))
+        new_manifest[board_rel] = {"node_sha": digest_sha}
+
+    if new_manifest != manifest or (old_manifest_bytes is None and new_manifest):
+        manifest_path.parent.mkdir(parents=True, exist_ok=True)
+        _write_projection(manifest_path, old_manifest_bytes, knowledge_mod._json_bytes(new_manifest))
+    return protected

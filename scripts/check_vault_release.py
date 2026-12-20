@@ -16,7 +16,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 # 口径沿用发布器的账本命名和 Markdown 转义，其余检查直接读取产物。
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from afr_agent import article_argument_boards as article, knowledge, locations
+from afr_agent import anchor_views, article_argument_boards as article, knowledge, locations
 
 WIKI = re.compile(r"(?<!\\)\[\[([^\[\]\n]+)\]\]")
 OPEN_URI = re.compile(r"obsidian://open\?[^\s<)>\]]+")
@@ -177,8 +177,156 @@ def scan(vault):
     return count, broken
 
 
+def _anchor_knowledge_checks(vault, args, ledger, errors, counts):
+    topics = ledger["topics"]
+    mapping = locations.load(vault.root)
+    names = anchor_views.topic_path_map(topics, knowledge_mod=knowledge)
+    counts["view_mode"] = anchor_views.VIEW_MODE
+    counts["topics"] = len(topics)
+    counts["events"] = sum(len(topic["events"]) for topic in topics.values())
+    if args.expected_topics is not None and counts["topics"] != args.expected_topics:
+        errors.append(f"知识账本应有 {args.expected_topics} 个主题，实际 {counts['topics']}")
+    if args.expected_events is not None and counts["events"] != args.expected_events:
+        errors.append(f"知识账本应有 {args.expected_events} 条事件，实际 {counts['events']}")
+
+    for required in (anchor_views.BRIEF_PATH, anchor_views.BASE_PATH, knowledge.INDEX, knowledge.OVERVIEW):
+        if not (vault.root / required).is_file():
+            errors.append(f"缺少 anchor-tree-v1 核心入口：{required}")
+
+    # 禁止遗留旧版碎论述白板
+    stale_args = sorted(
+        path for path in vault.documents
+        if path.startswith(f"{knowledge.ROOT}/") and PurePosixPath(path).parent.name == "论述" and path.endswith(".canvas")
+    )
+    for path in stale_args:
+        errors.append(f"anchor-tree-v1 不应遗留知识碎论述白板：{path}")
+
+    # 禁止库内残留恢复点或备份目录（污染 Obsidian 搜索与双链）
+    for child in sorted(vault.root.iterdir()):
+        if child.is_dir() and not child.name.startswith(".") and ("恢复点" in child.name or child.name.endswith(".bak")):
+            errors.append(f"Obsidian 库根目录残留备份目录：{child.name}")
+
+    index_text = vault.content(knowledge.INDEX) if (vault.root / knowledge.INDEX).is_file() else ""
+    indexed = set(refs(index_text))
+    categories = {
+        knowledge._category(record)
+        for record in topics.values()
+        if not anchor_views.is_observation(record)
+    }
+    counts["categories"] = len(categories)
+    for category in sorted(categories):
+        cat_md = anchor_views.category_summary_path(category, knowledge_mod=knowledge)
+        cat_canvas = anchor_views.category_canvas_path(category, knowledge_mod=knowledge)
+        if not (vault.root / cat_md).is_file() or cat_md not in indexed:
+            errors.append(f"缺少分类结论总表或未入索引：{cat_md}")
+        if not (vault.root / cat_canvas).is_file():
+            errors.append(f"缺少分类总览白板：{cat_canvas}")
+            continue
+        cat_refs = set(vault.document_refs(cat_canvas))
+        for tid, record in topics.items():
+            if anchor_views.is_observation(record) or knowledge._category(record) != category:
+                continue
+            note_path, board_path = anchor_views.topic_paths(tid, names)
+            if not any(target == board_path for target in cat_refs):
+                errors.append(f"分类总览白板缺母题白板入口：{cat_canvas} -> {board_path}")
+            if note_path not in indexed:
+                errors.append(f"知识总结索引缺母题笔记入口：{tid} · {note_path}")
+
+    arg_dir_cache = {}
+    linked_article_boards = set()
+    for tid, topic in topics.items():
+        if anchor_views.is_observation(topic):
+            obs_path = anchor_views.OBSERVATION_NOTE
+            if not (vault.root / obs_path).is_file():
+                errors.append(f"缺少单篇观察池笔记：{obs_path}")
+                continue
+            obs_blocks, _ = vault.fragments(obs_path)
+            for event in topic["events"]:
+                if event["id"] not in obs_blocks:
+                    errors.append(f"观察池缺事件锚点：{tid} / {event['id']}")
+            continue
+
+        note_path, board_path = anchor_views.topic_paths(tid, names)
+        if not (vault.root / note_path).is_file():
+            errors.append(f"缺少母题笔记：{note_path}")
+            continue
+        note_blocks, _ = vault.fragments(note_path)
+        try:
+            chronology = vault.canvas(board_path)
+        except (OSError, ValueError, KeyError) as exc:
+            errors.append(f"母题脉络白板不可读：{tid} · {board_path} · {exc}")
+            continue
+        nodes_by_id = {node["id"]: node for node in chronology["nodes"]}
+
+        for event in topic["events"]:
+            ev_id = event["id"]
+            label = f"{tid} / {ev_id} ({board_path})"
+            if ev_id not in note_blocks:
+                errors.append(f"母题笔记缺事件块锚点：{note_path}#^{ev_id}")
+            node = nodes_by_id.get(ev_id)
+            if not node:
+                errors.append(f"母题脉络白板缺事件卡：{label}")
+                continue
+            card_text = node.get("text", "")
+            card_blocks = [b.strip() for b in card_text.split("\n\n") if b.strip()]
+            if not card_blocks or not card_blocks[0].startswith("## "):
+                errors.append(f"事件卡缺 H2 主张标题：{label}")
+            elif len(card_blocks) < 3:
+                errors.append(f"事件卡结构不完整（少于 标题+正文/元数据+直连底栏）：{label}")
+            else:
+                h2_match = re.match(r"^## \[\[[^|\]]+\|([^\]]+)\]\]$", card_blocks[0])
+                h2_title = h2_match.group(1) if h2_match else card_blocks[0].removeprefix("## ").strip()
+                h2_clean = re.sub(r"^(?:🔄 (?:更正|撤回)：|⚡ 分歧：|🌱 )", "", h2_title).strip()
+                body_norm = knowledge._normalized(card_blocks[1])
+                if not card_blocks[1].startswith("*") and body_norm and body_norm == knowledge._normalized(h2_clean):
+                    errors.append(f"事件卡正文与标题同句复读：{label}")
+
+            card_refs = set(refs(card_text))
+            art_links = anchor_views._resolve_article_links(
+                vault.root, event, mapping, arg_dir_cache, knowledge_mod=knowledge
+            )
+            source = art_links["source"]
+            _, source_fragment = split_ref(source)
+            if source not in card_refs or not source_fragment.startswith("^") or vault.check(board_path, source):
+                errors.append(f"事件卡未直连固定原文锚点：{label} · {source}")
+            else:
+                counts["knowledge_events_with_source"] += 1
+
+            expected_primary = art_links["primary_link"]
+            if expected_primary and expected_primary not in card_refs:
+                errors.append(f"事件卡未直连原文章论述或完整阅读：{label} · {expected_primary}")
+            else:
+                counts["knowledge_events_with_article_link"] += 1
+
+            if art_links["article_board"]:
+                linked_article_boards.add(art_links["article_board"])
+                if art_links["article_board"] not in card_refs:
+                    errors.append(f"事件卡未直连文章白板：{label} · {art_links['article_board']}")
+
+            note_anchor = f"{note_path}#^{ev_id}"
+            if note_anchor not in card_refs:
+                errors.append(f"事件卡未回链母题笔记锚点：{label} · {note_anchor}")
+
+    # 校验反向母题关联卡（仅核对未被手工保护的文件）
+    backlink_manifest_path = vault.root / anchor_views.BACKLINKS_MANIFEST
+    backlink_manifest = json.loads(backlink_manifest_path.read_bytes()) if backlink_manifest_path.is_file() else {}
+    for ab_rel in sorted(linked_article_boards):
+        try:
+            ab_data = vault.canvas(ab_rel)
+        except (OSError, ValueError, KeyError):
+            continue
+        has_backlink = any(n.get("id") == anchor_views.BACKLINKS_NODE_ID for n in ab_data.get("nodes", []))
+        if has_backlink:
+            counts["article_boards_with_backlinks"] += 1
+        elif ab_rel in backlink_manifest:
+            errors.append(f"文章白板反向母题卡缺失：{ab_rel}")
+
+
 def knowledge_checks(vault, args, errors, counts):
     ledger = json.loads((vault.root / knowledge.STATE / "ledger.json").read_bytes())
+    if anchor_views.is_anchor_mode(ledger):
+        _anchor_knowledge_checks(vault, args, ledger, errors, counts)
+        return
     topics = ledger["topics"]
     mapping = locations.load(vault.root)
     names = knowledge._topic_path_map(topics)

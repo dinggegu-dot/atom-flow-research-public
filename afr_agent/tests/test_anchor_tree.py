@@ -302,6 +302,129 @@ class AnchorTreeAndGlanceViewsTests(unittest.TestCase):
         self.assertIn("知识总结/知识全局看板.base", home_canvas)
         self.assertIn("半导体设备与材料替代.md#^", home_canvas)
 
+        # 7. Verify four-part whiteboard cards, newest-month-first order, direct article links & backlink cards.
+        canvas_data = json.loads(anchor_canvas.read_text(encoding="utf-8"))
+        month_groups = sorted(
+            (n for n in canvas_data["nodes"] if n.get("type") == "group" and n["id"].startswith("month-")),
+            key=lambda n: n["y"],
+        )
+        self.assertGreaterEqual(len(month_groups), 2)
+        self.assertLess(month_groups[0]["y"], month_groups[1]["y"])
+        self.assertGreater(month_groups[0]["label"], month_groups[1]["label"])
+        ev_nodes = [n for n in canvas_data["nodes"] if n["id"].startswith("e-")]
+        self.assertEqual(len(ev_nodes), 2)
+        for en in ev_nodes:
+            self.assertIn("固定原文.md#^e", en["text"])
+            self.assertIn("文章白板.canvas", en["text"])
+            self.assertIn("半导体设备与材料替代.md#^e-", en["text"])
+            self.assertIn("⚠️ **边界与待核**", en["text"])
+
+        # Confirm reverse backlink card exists on the article whiteboard and respects manual edits.
+        state_after = knowledge._state(ledger_path)
+        art_rel = state_after["topics"][anchor_id]["events"][0]["card_path"].partition("#")[0]
+        from pathlib import PurePosixPath
+        ab_rel = (PurePosixPath(art_rel).parent / "文章白板.canvas").as_posix()
+        ab_path = self.vault / ab_rel
+        ab_data = json.loads(ab_path.read_text(encoding="utf-8"))
+        bl_nodes = [n for n in ab_data["nodes"] if n["id"] == anchor_views.BACKLINKS_NODE_ID]
+        self.assertEqual(len(bl_nodes), 1)
+        self.assertIn("半导体设备与材料替代", bl_nodes[0]["text"])
+        self.assertIn("本文沉淀的知识母题", bl_nodes[0]["text"])
+        # Manual edit to backlink node must be preserved on next refresh_views.
+        bl_nodes[0]["text"] += "\n\n手工备注：已核对"
+        ab_path.write_text(json.dumps(ab_data, ensure_ascii=False, indent=2), encoding="utf-8")
+        protected_after = knowledge.refresh_views(self.vault, force=True)
+        self.assertIn(ab_rel, protected_after)
+        self.assertIn("手工备注：已核对", ab_path.read_text(encoding="utf-8"))
+
+    def test_whiteboard_headline_cleanup_and_sentence_clip(self):
+        self.assertEqual(
+            anchor_views._clean_claim_headline("《某行业合成纪要(1)》讲述者称，AI应用流水增长快但买量吞噬利润。", knowledge_mod=knowledge),
+            "AI应用流水增长快但买量吞噬利润",
+        )
+        self.assertEqual(
+            anchor_views._clean_claim_headline("作者认为设备订单先于零部件兑现", knowledge_mod=knowledge),
+            "设备订单先于零部件兑现",
+        )
+        clipped = anchor_views._sentence_clip("第一句话结论清晰。第二句话补充具体数据口径与限制条件。", limit=16)
+        self.assertTrue(clipped.endswith("。"))
+        self.assertEqual(clipped, "第一句话结论清晰。")
+
+    def test_check_vault_release_validates_anchor_mode(self):
+        import subprocess
+        import sys
+        from pathlib import Path
+
+        first, second, third = self._seed_articles()
+        proposal = {
+            "topics": [{
+                "topic_id": "", "object": "半导体设备", "dimension": "国产化",
+                "category": "semiconductors",
+                "main_judgment": "前道设备替代加速推进。",
+                "overview": "跟踪前道半导体设备替代进度。",
+                "follow_up": "跟踪量产交付数据。",
+                "change_summary": "记录刻蚀薄膜替代加速。",
+                "reading_branches": [],
+                "events": [{
+                    "sha256": first, "topic_id": 2, "evidence_number": 2,
+                    "quote": "国内刻蚀与薄膜设备交期拉长背景下国产替代加速推进。",
+                    "origin": "产业调研", "independence": "独立", "stage": "量产",
+                    "date": "2026-11", "kind": "事实",
+                    "claim": "国内刻蚀与薄膜设备交期拉长背景下国产替代加速推进。",
+                    "supersedes": "", "relation": "新增", "related_event": "",
+                    "ref": "", "viewpoint_id": "",
+                    "headline": "前道刻蚀薄膜设备国产替代加速",
+                    "context": "海外交期拉长打开国产导入窗口。",
+                    "estimate": "预计替代份额继续提升。",
+                    "to_verify": "验证核心晶圆厂重复采购比例。",
+                }],
+            }]
+        }
+        knowledge.run(self.vault, [first], self.policy, lambda *_: proposal)
+        ledger_path = self.vault / knowledge.STATE / "ledger.json"
+        state = knowledge._state(ledger_path)
+        state["view_mode"] = anchor_views.VIEW_MODE
+        tid = next(iter(state["topics"]))
+        state["topics"][tid]["short_title"] = "半导体设备国产化"
+        state["topics"][tid]["tier"] = "anchor"
+        state["projections"] = {k: v for k, v in state["projections"].items() if k in (knowledge.INDEX, knowledge.OVERVIEW)}
+        state["markdown_boundaries"] = {k: v for k, v in state.get("markdown_boundaries", {}).items() if k == knowledge.INDEX}
+        knowledge._save(ledger_path, state)
+        import shutil
+        shutil.rmtree(self.vault / "知识总结/半导体与存储", ignore_errors=True)
+        for p in (self.vault / "知识总结").rglob("*.canvas"):
+            if "/论述/" in p.as_posix() or (p.parent.name != "_白板" and p.name != "知识总结总白板.canvas"):
+                p.unlink()
+        knowledge.refresh_views(self.vault, force=True)
+        dashboard.refresh_canvas(self.vault)
+
+        script = Path(__file__).resolve().parents[2] / "scripts" / "check_vault_release.py"
+        proc = subprocess.run(
+            [sys.executable, "-B", str(script), "--vault", str(self.vault), "--expected-topics", "1", "--expected-events", "1"],
+            capture_output=True, text=True, check=False,
+        )
+        report = json.loads(proc.stdout)
+        self.assertEqual(proc.returncode, 0, msg=json.dumps(report, ensure_ascii=False))
+        self.assertEqual(report["checks_failed"], [])
+        self.assertEqual(report["new_link_issues"], [])
+        self.assertEqual(report["counts"]["knowledge_events_with_article_link"], 1)
+        self.assertEqual(report["counts"]["article_boards_with_backlinks"], 1)
+
+        # Remove article board link from event card -> gate MUST fail!
+        board_path = self.vault / "知识总结/半导体与存储/_白板/半导体设备国产化.canvas"
+        bdata = json.loads(board_path.read_text(encoding="utf-8"))
+        for node in bdata["nodes"]:
+            if node["id"].startswith("e-"):
+                node["text"] = node["text"].replace("文章白板.canvas", "missing.canvas")
+        board_path.write_text(json.dumps(bdata, ensure_ascii=False), encoding="utf-8")
+        bad = subprocess.run(
+            [sys.executable, "-B", str(script), "--vault", str(self.vault)],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(bad.returncode, 1)
+        bad_report = json.loads(bad.stdout)
+        self.assertTrue(any("未直连文章白板" in err for err in bad_report["checks_failed"]))
+
     def test_consolidate_lossless_merge_cleanup_and_free_note_migration(self):
         first, second, third = self._seed_articles()
         proposal = {
