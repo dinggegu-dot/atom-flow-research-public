@@ -198,3 +198,7 @@ PYTHONUTF8 = "1"
 - [安装、并行监听、多模型路由与 MCP 手册](afr_agent/README.md) · [本机架构与源码索引](docs/architecture/AFR-LOCAL-AGENT.md)
 - [知识总结设计](docs/research/AFR-KNOWLEDGE-SUMMARY-DESIGN.md) · [配置模板目录](docs/examples/)
 - [文章白板标准](afr_agent/ARTICLE-BOARD-STANDARD.md) · [知识总结标准](afr_agent/KNOWLEDGE-SUMMARY-STANDARD.md) · [Obsidian 白板与引用验收](scripts/check_vault_release.md)
+
+### 安装包回归验证
+
+发布前从仓库根目录运行 `python -m unittest discover -s afr_agent/tests`。将新构建的 wheel 安装到单独的 Python 3.11+ 虚拟环境后，使用该环境的解释器执行 `python -I scripts/check_installed.py`。此检查从安装包读取规范和样式，生成一份含段落与表格的 Word 样例并核对提取结果。无需真实研报、账号或模型。

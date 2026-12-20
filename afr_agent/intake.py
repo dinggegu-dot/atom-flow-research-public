@@ -528,11 +528,8 @@ def _extract_pptx_parts(data):
 def units(path, data, sha, db):
     rep = frozen(db, sha)
     if not rep and path.suffix.lower() == ".docx":
-        backend_dir = str(Path(__file__).resolve().parents[1] / "backend")
-        if backend_dir not in sys.path:
-            sys.path.insert(0, backend_dir)
-        from app.document_representation.adapters.native_docx import NativeDocxAdapter
-        from app.document_representation.domain import ParserInput, ParseOptions
+        from ._docx.document_representation.adapters.native_docx import NativeDocxAdapter
+        from ._docx.document_representation.domain import ParserInput, ParseOptions
         source = ParserInput(sha, sha, "docx", "application/vnd.openxmlformats-officedocument.wordprocessingml.document", path.name, "", data)
         rep = NativeDocxAdapter().parse(source, ParseOptions()).model_dump()
         # 新文档定位由固定原件和原序确定，崩溃后的重新提取应产生相同引用。
