@@ -80,6 +80,9 @@ def main():
     dashboard = actions.add_parser("dashboard", help="更新 Obsidian 阅读首页")
     views = actions.add_parser("refresh-views", help="从本机知识记录重绘知识白板和时间线")
     views.add_argument("--topic", action="append", help="仅重绘指定知识主题和相关导航，可重复")
+    consolidate_cmd = actions.add_parser("consolidate", help="按归并蓝图无损收敛存量研究问题为产业链母题底座（anchor-tree-v1）")
+    consolidate_cmd.add_argument("--plan", type=Path, required=True, help="归并蓝图 JSON 路径")
+    consolidate_cmd.add_argument("--skip-outputs", action="store_true", help="跳过 FTS5 与出箱重建")
     outputs_cmd = actions.add_parser("refresh-outputs", help="增量刷新 FTS5 索引与产业/轮动/可核验主张四路出箱")
     retry = actions.add_parser("retry", help="重排待处理版本（支持后台监听运行时热重排、批量重排与定向手术修复）")
     retry.add_argument("--sha256", default=None, help="单个待重排文章的原件 SHA-256")
@@ -96,7 +99,7 @@ def main():
     adopt = actions.add_parser("adopt-candidate", help="采纳已校读的跨篇候选研究问题")
     adopt.add_argument("--batch", required=True)
     adopt.add_argument("--position", required=True, type=int)
-    for cmd in (read, search, scan, evidence, publish, process, watch, curate, baseline, rebind, status, dashboard, views, outputs_cmd, retry, human_reviews, approve_human, adopt):
+    for cmd in (read, search, scan, evidence, publish, process, watch, curate, baseline, rebind, status, dashboard, views, consolidate_cmd, outputs_cmd, retry, human_reviews, approve_human, adopt):
         cmd.add_argument("--vault", type=Path, required=True)
     try:
         args = parser.parse_args()
@@ -212,6 +215,10 @@ def main():
             protected = refresh_views(vault, force=True, selected=args.topic)
             data = {"state": "no_knowledge" if protected is None else "protected" if protected else "refreshed",
                     "protected_paths": protected or []}
+        elif args.action == "consolidate":
+            from . import consolidate
+            plan_data = json.loads(args.plan.expanduser().resolve().read_text(encoding="utf-8"))
+            data = consolidate.run(vault, plan_data, rebuild_outputs=not args.skip_outputs)
         elif args.action == "refresh-outputs":
             from . import fast_index, legacy_mcp
             legacy = legacy_mcp.load(vault)

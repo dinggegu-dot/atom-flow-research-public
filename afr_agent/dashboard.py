@@ -8,7 +8,7 @@ import re
 import time
 from zoneinfo import ZoneInfo
 
-from . import knowledge, locations, reading_canvas, semantic, workflow
+from . import anchor_views, knowledge, locations, reading_canvas, semantic, workflow
 from .intake import digest, inside, plain, source_bytes
 from .library import RequestError
 from .questions import _write_projection
@@ -150,22 +150,29 @@ def _phase(row, moments, active, now, *, vault=None):
     return "排队中"
 
 
-def _changes(vault, result, topics, mapping, protected, topic_paths, as_canvas=False):
+def _changes(vault, result, topics, mapping, protected, topic_paths, as_canvas=False, *, state=None):
     recorded_ids = result.get("event_ids")
     sources = result.get("new_versions", ())
     proofs = result.get("evidence_links", ())
-    for identifier in result.get("topic_ids", ()):
+    anchor_mode = anchor_views.is_anchor_mode(state)
+    merged_map = (state or {}).get("merged_into", {}) if isinstance(state, dict) else {}
+    seen_topics = set()
+    for raw_id in result.get("topic_ids", ()):
+        identifier = merged_map.get(raw_id, raw_id)
+        if identifier in seen_topics:
+            continue
+        seen_topics.add(identifier)
         topic = topics.get(identifier)
         if not topic:
             continue
-        note, canvas = knowledge._topic_paths(identifier, topic_paths)
+        note, canvas = knowledge._topic_paths(identifier, topic_paths, state=state)
         if note in protected:
             continue
         try:
             contents = source_bytes(inside(vault, note)).decode("utf-8")
         except (FileNotFoundError, UnicodeError, RequestError):
             continue
-        detail_paths = knowledge._argument_paths(canvas, topic["events"]) if as_canvas else {}
+        detail_paths = {} if anchor_mode else (knowledge._argument_paths(canvas, topic["events"]) if as_canvas else {})
         anchors = list(re.finditer(r"(?m)(?:^|[ \t])\^(e-[0-9a-f]{24})[ \t]*$", contents))
         sections = {anchor.group(1): contents[start:anchor.start()]
                     for start, anchor in zip([0, *(item.end() for item in anchors)], anchors)}
@@ -173,10 +180,10 @@ def _changes(vault, result, topics, mapping, protected, topic_paths, as_canvas=F
             event_id = event["id"]
             if event_id not in sections:
                 continue
-            title = plain(knowledge._title(topic))
-            if as_canvas:
-                detail = detail_paths[event_id]
-                if not inside(vault, detail).is_file():
+            title = plain(anchor_views.short_title(topic, knowledge_mod=knowledge) if anchor_mode else knowledge._title(topic))
+            if as_canvas and not anchor_mode:
+                detail = detail_paths.get(event_id, "")
+                if not detail or not inside(vault, detail).is_file():
                     continue
                 target = f"[[{detail}|{_alias(knowledge._headline(event))}]]"
             else:
@@ -209,18 +216,22 @@ def _published_evidence(identifier, event, proofs, section, mapping):
 
 
 def _protected_entries(vault, result, ledger, mapping, topic_paths):
-    legacy = knowledge._legacy_projection_moves(ledger)
+    anchor_mode = anchor_views.is_anchor_mode(ledger)
+    legacy = {} if anchor_mode else knowledge._legacy_projection_moves(ledger)
     protected = {legacy.get(relative, relative) for relative in result.get("protected_paths", ())
                  if relative in ledger["projections"] or relative in legacy}
     projected = ledger["projections"]
-    for identifier in result.get("topic_ids", ()):
+    merged_map = ledger.get("merged_into", {}) if isinstance(ledger, dict) else {}
+    for raw_id in result.get("topic_ids", ()):
+        identifier = merged_map.get(raw_id, raw_id)
         topic = ledger["topics"].get(identifier)
         if not topic:
             continue
-        note, canvas = knowledge._topic_paths(identifier, topic_paths)
-        stem = knowledge._topic_details_folder(canvas)
-        paths = [note, canvas]
-        paths.extend(path for path in projected if path.startswith(f"{stem}/") and path.endswith(".canvas"))
+        note, canvas = knowledge._topic_paths(identifier, topic_paths, state=ledger)
+        paths = [note] if note == canvas else [note, canvas]
+        if not anchor_mode:
+            stem = knowledge._topic_details_folder(canvas)
+            paths.extend(path for path in projected if path.startswith(f"{stem}/") and path.endswith(".canvas"))
         rendered = None
         for relative in paths:
             expected = projected.get(relative)
@@ -240,7 +251,11 @@ def _protected_entries(vault, result, ledger, mapping, topic_paths):
             if relative != note:
                 # Obsidian 的序列化或节点次序变化保留为等价白板。
                 if rendered is None:
-                    rendered = knowledge._render_topic(identifier, topic, mapping, topic_paths, vault=vault)
+                    rendered = (
+                        anchor_views.render_anchor_topic(identifier, topic, ledger["topics"], topic_paths, mapping, knowledge_mod=knowledge)
+                        if anchor_mode
+                        else knowledge._render_topic(identifier, topic, mapping, topic_paths, vault=vault)
+                    )
                 existing = knowledge._canvas_by_id(actual)
                 if existing is not None and existing == knowledge._canvas_by_id(rendered.get(relative, b"")):
                     continue
@@ -315,10 +330,11 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         articles = [row for row in articles if row["admitted"] >= last - 120]
 
     ledger = knowledge._state(inside(vault, f"{knowledge.STATE}/ledger.json"))
+    anchor_mode = anchor_views.is_anchor_mode(ledger)
     mapping = locations.load(vault)
-    topic_paths = knowledge._topic_path_map(ledger["topics"])
+    topic_paths = knowledge._topic_path_map(ledger["topics"], state=ledger)
     protected = _protected_entries(vault, result, ledger, mapping, topic_paths)
-    published = list(_changes(vault, result, ledger["topics"], mapping, protected, topic_paths, as_canvas)) if completed else []
+    published = list(_changes(vault, result, ledger["topics"], mapping, protected, topic_paths, as_canvas, state=ledger)) if completed else []
     topic_links = [line for line, _, _ in published]
     visible_events = sum(events for _, events, _ in published)
     visible_evidence = sum(evidence for _, _, evidence in published)
@@ -446,6 +462,13 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
     archive = "资料档案/资料索引.md"
     checks = "资料档案/读取核验/读取核验.md"
     links = [f"[[{archive}|按领域读文章]]", f"[[{knowledge.OVERVIEW}|按分类看知识]]"]
+    if anchor_mode:
+        links = [
+            f"[[{anchor_views.BRIEF_PATH}|每日知识动态]]",
+            f"[[{anchor_views.BASE_PATH}|全局看板]]",
+            f"[[{knowledge.INDEX}|母题总览]]",
+            *links,
+        ]
     if inside(vault, checks).is_file():
         links.append(f"[[{checks}|读取核验]]")
     lines = ["# AFR 阅读首页", "", " · ".join(links), "",
@@ -474,7 +497,7 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
             ("逐篇进度与批次耗时", progress_detail),
         ]
         return reading_canvas.home_page(sections, knowledge._text_node, knowledge._json_bytes,
-                                        knowledge._card_height)
+                                        knowledge._card_height, anchor_mode=anchor_mode)
     lines += ["", f"## {recent}", "", *recent_lines]
     if protected:
         lines += ["", "### 保留手改的入口", ""]

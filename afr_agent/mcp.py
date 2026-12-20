@@ -26,6 +26,7 @@ ARTICLE_SEARCH_SCOPE = {"type": "string", "enum": ["all", "viewpoints", "cards",
 TEXT = {"type": "string", "minLength": 1}
 REVISION = {"type": "integer", "minimum": 1, "maximum": (1 << 63) - 1}
 LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
+TOPIC_LIST_LIMIT = {"type": "integer", "minimum": 1, "maximum": 500}
 OFFSET = {"type": "integer", "minimum": 0}
 BOOL = {"type": "boolean"}
 ARTICLE_TEXT_BYTES = 12_000
@@ -66,7 +67,7 @@ TOOLS = {
              {"article_sha": SHA, "topic_id": REVISION, "offset": OFFSET, "citation_start": REVISION},
              ["article_sha", "topic_id"]),
         tool("list_knowledge_topics", "列出当前会话获准来源覆盖的知识总结主题及分类。",
-             {"category": CATEGORY, "limit": LIMIT}, []),
+             {"category": CATEGORY, "limit": TOPIC_LIST_LIMIT}, []),
         tool("search_knowledge", "按关键词与中英文实体别名检索当前会话获准来源的知识总结主题与时间线事件。",
              {"query": TEXT, "limit": LIMIT, "category": CATEGORY}, ["query", "limit"]),
         tool("read_knowledge_topic", "分页读取知识总结主题的已授权时间线事件、出处、关系与固定原文定位。",
@@ -418,11 +419,25 @@ class ResearchTools:
             "approved_events": len(approved_events),
             "partial_scope": not all_approved,
         }
+        if topic.get("short_title"):
+            result["short_title"] = topic["short_title"]
+        if topic.get("tier"):
+            result["tier"] = topic["tier"]
+        if topic.get("parent_topic_id"):
+            result["parent_topic_id"] = topic["parent_topic_id"]
+        if topic.get("chain_nodes"):
+            result["chain_nodes"] = list(topic["chain_nodes"])
         # 仅当该主题的全部历史来源均获本会话授权时，才暴露跨事件综合文案，防止间接泄漏未授权材料。
         if all_approved:
             for field in ("main_judgment", "overview", "follow_up", "change_summary"):
                 if topic.get(field):
                     result[field] = topic[field]
+            if topic.get("extensions"):
+                result["extensions"] = [
+                    {"label": e.get("label", ""), "summary": e.get("summary", "")}
+                    for e in topic["extensions"]
+                    if isinstance(e, dict) and e.get("label")
+                ]
         return result
 
     def list_knowledge_topics(self, versions, *, category=None, limit=50):
@@ -456,9 +471,15 @@ class ResearchTools:
             approved, all_approved = self._authorized_topic_events(topic, versions, mapping)
             if not approved:
                 continue
-            header = f"{topic['object']} {topic['dimension']}"
+            header = f"{topic.get('short_title', '')} {topic['object']} {topic['dimension']} " + " ".join(
+                str(x) for x in (topic.get("chain_nodes") or ())
+            )
             if all_approved:
-                header += " " + " ".join(topic.get(field, "") for field in ("main_judgment", "overview"))
+                ext_text = " ".join(
+                    f"{e.get('label', '')} {e.get('summary', '')}"
+                    for e in (topic.get("extensions") or ()) if isinstance(e, dict)
+                )
+                header += " " + " ".join(topic.get(field, "") for field in ("main_judgment", "overview")) + " " + ext_text
             header_folded = header.casefold()
             matched_events = []
             for event in approved:
@@ -483,7 +504,14 @@ class ResearchTools:
 
     def read_knowledge_topic(self, versions, topic_id, *, offset=0, limit=20):
         ledger = self._knowledge_ledger()
+        resolved_from = None
         topic = ledger.get("topics", {}).get(topic_id)
+        if topic is None:
+            merged_into = (ledger.get("merged_into") or {}).get(topic_id)
+            if merged_into and merged_into in ledger.get("topics", {}):
+                resolved_from = topic_id
+                topic_id = merged_into
+                topic = ledger["topics"][topic_id]
         if topic is None:
             raise RequestError("not_found")
         mapping = locations.load(self.vault)
@@ -505,6 +533,8 @@ class ResearchTools:
             remaining -= size
             index += 1
         result = self._knowledge_topic_summary(topic_id, topic, approved, all_approved)
+        if resolved_from:
+            result["resolved_from"] = resolved_from
         result["events"] = page_events
         result["total_approved_events"] = len(approved)
         result["next"] = {"offset": index} if index < len(approved) else None

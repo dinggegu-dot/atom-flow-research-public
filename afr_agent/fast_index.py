@@ -693,10 +693,16 @@ def _rebuild_articles_and_topics(
             events = sorted(topic.get("events", ()), key=knowledge._source_order)
             packed_events = []
             tok_parts = [
+                str(topic.get("short_title", "")),
                 str(topic.get("object", "")),
                 str(topic.get("dimension", "")),
                 str(topic.get("main_judgment", "")),
                 str(topic.get("overview", "")),
+                *(str(n) for n in (topic.get("chain_nodes") or ())),
+                *(
+                    f"{e.get('label', '')} {e.get('summary', '')}"
+                    for e in (topic.get("extensions") or ()) if isinstance(e, dict)
+                ),
             ]
             for ev in events:
                 resolved_path = locations.resolve(ev["source_path"], mapping)
@@ -725,7 +731,10 @@ def _rebuild_articles_and_topics(
                         "article_title": ev.get("article_title", ""),
                     }
                 )
-                tok_parts.extend((knowledge._headline(ev), ev["claim"], ev.get("origin", ""), ev["quote"]))
+                tok_parts.extend((
+                    knowledge._headline(ev), ev["claim"], ev.get("origin", ""), ev["quote"],
+                    str(ev.get("extension_label", "")),
+                ))
             conn.execute(
                 """INSERT INTO topics_cache
                    (topic_id, object_name, dimension, category, category_label,

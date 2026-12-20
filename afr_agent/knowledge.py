@@ -9,9 +9,10 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import unicodedata
 
-from . import knowledge_hierarchy, locations, reading_canvas, runtime, semantic, storage
+from . import anchor_views, knowledge_hierarchy, locations, reading_canvas, runtime, semantic, storage
 from .board_style import ROOT_COLOR, branch_color
 from .codex import measured, run_structured
 from .intake import digest, exclusive_json, inside, plain, source_bytes, source_day
@@ -43,7 +44,9 @@ EVENT_RELATION_FIELDS = {"relation", "related_event", "ref", "viewpoint_id"}
 STRING = {"type": "string"}
 INTEGER = {"type": "integer"}
 EVENT_CARD_FIELDS = {"headline": 100, "context": 260, "estimate": 260, "to_verify": 180}
+EVENT_EXTENSION_FIELDS = {"extension_label": 80}
 TOPIC_CARD_FIELDS = {"main_judgment": 120, "overview": 180, "follow_up": 160, "change_summary": 180}
+TOPIC_ANCHOR_FIELDS = {"short_title": 40, "tier": 20, "parent_topic_id": 26, "extension_label": 80}
 
 DOMAINS = (
     ("technology", "科技与产业", "#8faec5", (
@@ -478,7 +481,7 @@ def _normalize_event_fields(event):
         return event
     cleaned = dict(event)
     for key in ("origin", "claim", "date", "supersedes", "related_event", "ref", "viewpoint_id",
-                *EVENT_CARD_FIELDS):
+                *EVENT_CARD_FIELDS, *EVENT_EXTENSION_FIELDS):
         if key in cleaned and isinstance(cleaned[key], str):
             cleaned[key] = _clean_single_line(cleaned[key])
     return cleaned
@@ -488,7 +491,7 @@ def _normalize_topic_fields(topic):
     if not isinstance(topic, dict):
         return topic
     cleaned = dict(topic)
-    for key in ("topic_id", "object", "dimension", *TOPIC_CARD_FIELDS):
+    for key in ("topic_id", "object", "dimension", *TOPIC_CARD_FIELDS, *TOPIC_ANCHOR_FIELDS):
         if key in cleaned and isinstance(cleaned[key], str):
             cleaned[key] = _clean_single_line(cleaned[key])
     if isinstance(cleaned.get("reading_branches"), list):
@@ -520,10 +523,11 @@ def _normalize_topic_fields(topic):
 
 def _validated_event_with_reason(event, pointers, prior_events):
     event = _normalize_event_fields(event)
-    fields = set(EVENT["properties"])
-    if not isinstance(event, dict) or not fields - EVENT_CARD_FIELDS.keys() - EVENT_RELATION_FIELDS <= set(event) <= fields:
+    fields = set(EVENT["properties"]) | set(EVENT_EXTENSION_FIELDS)
+    required_min = set(EVENT["properties"]) - EVENT_CARD_FIELDS.keys() - EVENT_RELATION_FIELDS
+    if not isinstance(event, dict) or not required_min <= set(event) <= fields:
         return None, "invalid_event_schema"
-    for key, size in EVENT_CARD_FIELDS.items():
+    for key, size in (*EVENT_CARD_FIELDS.items(), *EVENT_EXTENSION_FIELDS.items()):
         if not _bounded_string(event.get(key, ""), size, empty=True):
             return None, f"event_field_invalid:{key}"
     if (not isinstance(event["sha256"], str) or type(event["topic_id"]) is not int
@@ -738,10 +742,11 @@ def _inspect_topic_updates(result, pointers, known, catalog, new_sources, *, rev
     updates = {}
     deferred = 0
     diagnostics = []
-    fields = set(TOPIC["properties"])
+    fields = set(TOPIC["properties"]) | set(TOPIC_ANCHOR_FIELDS)
+    required_min = set(TOPIC["properties"]) - TOPIC_CARD_FIELDS.keys() - {"category", "reading_branches"}
     for topic_index, raw_topic in enumerate(result["topics"], 1):
         topic = _normalize_topic_fields(raw_topic)
-        if not isinstance(topic, dict) or not fields - TOPIC_CARD_FIELDS.keys() - {"category", "reading_branches"} <= set(topic) <= fields:
+        if not isinstance(topic, dict) or not required_min <= set(topic) <= fields:
             deferred += 1
             diagnostics.append({"topic_index": topic_index, "reason": "invalid_topic_schema"})
             continue
@@ -749,11 +754,15 @@ def _inspect_topic_updates(result, pointers, known, catalog, new_sources, *, rev
             deferred += 1
             diagnostics.append({"topic_index": topic_index, "reason": "invalid_category"})
             continue
-        bad_card = next((key for key, size in TOPIC_CARD_FIELDS.items()
+        bad_card = next((key for key, size in (*TOPIC_CARD_FIELDS.items(), *TOPIC_ANCHOR_FIELDS.items())
                          if not _bounded_string(topic.get(key, ""), size, empty=True)), None)
         if bad_card is not None:
             deferred += 1
             diagnostics.append({"topic_index": topic_index, "reason": f"topic_field_invalid:{bad_card}"})
+            continue
+        if topic.get("tier") and topic["tier"] not in anchor_views.TIER_LABELS:
+            deferred += 1
+            diagnostics.append({"topic_index": topic_index, "reason": "invalid_tier"})
             continue
         if (not _bounded_string(topic["topic_id"], 26, empty=True)
                 or not _bounded_string(topic["object"], 100)
@@ -795,7 +804,8 @@ def _inspect_topic_updates(result, pointers, known, catalog, new_sources, *, rev
                                "category": _category(topic),
                                "events": events, "permitted_event_ids": set(permitted),
                                "reading_branches": knowledge_hierarchy.candidate(branches, events, _normalized),
-                               **{key: topic[key] for key in TOPIC_CARD_FIELDS if topic.get(key)}}
+                               **{key: topic[key] for key in TOPIC_CARD_FIELDS if topic.get(key)},
+                               **{key: topic[key] for key in TOPIC_ANCHOR_FIELDS if topic.get(key)}}
     return updates, deferred, diagnostics
 
 
@@ -995,6 +1005,53 @@ def _apply(vault, state, updates, new_sources):
             record = {key: value for key, value in record.items() if key not in refreshed}
             topic = {**record, "events": history, "category": category, "native_reading": True,
                      **{key: item[key] for key in TOPIC_CARD_FIELDS if key in item}}
+            if item.get("short_title") and not prior:
+                topic["short_title"] = item["short_title"]
+            elif item.get("short_title") and not topic.get("short_title"):
+                topic["short_title"] = item["short_title"]
+            if item.get("tier") and (not prior or topic.get("tier") == "observation"):
+                topic["tier"] = item["tier"]
+            elif not prior and anchor_views.is_anchor_mode(state) and not topic.get("tier"):
+                topic["tier"] = "anchor"
+            if item.get("parent_topic_id") and not topic.get("parent_topic_id"):
+                topic["parent_topic_id"] = item["parent_topic_id"]
+            topic_ext = (item.get("extension_label") or "").strip()
+            new_set = set(new_records)
+            if topic_ext and new_set:
+                for ev in topic["events"]:
+                    if ev["id"] in new_set and not (ev.get("extension_label") or "").strip():
+                        ev["extension_label"] = topic_ext
+            new_ext_labels = defaultdict(list)
+            for ev in topic["events"]:
+                if ev["id"] in new_set and (ev.get("extension_label") or "").strip():
+                    new_ext_labels[ev["extension_label"].strip()].append(ev)
+            if new_ext_labels:
+                existing_exts = list(topic.get("extensions") or ())
+                by_label = {e.get("label"): e for e in existing_exts if isinstance(e, dict) and e.get("label")}
+                for ext_lbl, ext_evs in new_ext_labels.items():
+                    newest_ev = ext_evs[-1]
+                    summary_txt = _headline(newest_ev)
+                    day_txt = anchor_views._event_day_iso(newest_ev)
+                    if ext_lbl in by_label:
+                        cur = dict(by_label[ext_lbl])
+                        cur_ids = list(cur.get("event_ids") or ())
+                        for ev in ext_evs:
+                            if ev["id"] not in cur_ids:
+                                cur_ids.append(ev["id"])
+                        cur["event_ids"] = cur_ids
+                        cur["summary"] = summary_txt
+                        if day_txt:
+                            cur["updated_at"] = day_txt
+                        by_label[ext_lbl] = cur
+                    else:
+                        by_label[ext_lbl] = {
+                            "id": "ext-" + semantic.fingerprint([identifier, ext_lbl])[:12],
+                            "label": ext_lbl,
+                            "summary": summary_txt,
+                            "event_ids": [ev["id"] for ev in ext_evs],
+                            "updated_at": day_txt,
+                        }
+                topic["extensions"] = list(by_label.values())
             hierarchy = knowledge_hierarchy.admitted(
                 _title(topic), _topic_overview(topic), item.get("reading_branches", []), history, new_records,
                 _normalized, prior=(prior or {}).get("reading_hierarchy"))
@@ -1115,12 +1172,16 @@ def _topic_stems(topics):
     return stems
 
 
-def _topic_path_map(topics):
+def _topic_path_map(topics, *, state=None):
+    if anchor_views.is_anchor_mode(state):
+        return anchor_views.topic_path_map(topics, knowledge_mod=sys.modules[__name__])
     return {identifier: f"{CATEGORIES[_category(topics[identifier])]}/{stem}"
             for identifier, stem in _topic_stems(topics).items()}
 
 
-def _topic_paths(identifier, topic_paths=None):
+def _topic_paths(identifier, topic_paths=None, *, state=None):
+    if anchor_views.is_anchor_mode(state) and topic_paths is not None:
+        return anchor_views.topic_paths(identifier, topic_paths)
     folder = identifier if topic_paths is None else topic_paths[identifier]
     title = folder.rsplit("/", 1)[-1]
     stem = f"{ROOT}/{folder}/{title}" if "/" in folder else f"{ROOT}/{folder}"
@@ -1472,7 +1533,9 @@ def _text_node(identifier, text, color, x, y, width, height):
             "x": x, "y": y, "width": width, "height": height}
 
 
-def _projections(vault, topics, selected=None, categories=()):
+def _projections(vault, topics, selected=None, categories=(), *, state=None):
+    if anchor_views.is_anchor_mode(state):
+        return anchor_views.projections(vault, state, selected, categories, knowledge_mod=sys.modules[__name__])
     if not topics or selected is not None and not selected:
         return {}
     mapping = locations.load(vault)
@@ -1543,7 +1606,13 @@ def _generated_markdown(original):
 
 
 def _markdown_boundary(content):
-    return {"bytes": len(content), "opening": content.split(b"\n", 1)[0].decode("utf-8") + "\n"}
+    lines = content.split(b"\n")
+    if lines and lines[0] == b"---" and len(lines) >= 3:
+        # 带 YAML Frontmatter 的笔记前两/三行组合在全文唯一，避免与结束分隔线 `---` 碰撞。
+        opening = b"\n".join(lines[:3]).decode("utf-8") + "\n"
+    else:
+        opening = lines[0].decode("utf-8") + "\n"
+    return {"bytes": len(content), "opening": opening}
 
 
 def _checked_markdown(original, ledger, relative):
@@ -1781,7 +1850,8 @@ def _migrate_topic_paths(vault, path, state, moves):
 
 def _publish(vault, path, state, previous=None, *, selected=None, categories=()):
     previous = previous or {}
-    moves = _legacy_projection_moves(state)
+    anchor_mode = anchor_views.is_anchor_mode(state)
+    moves = {} if anchor_mode else _legacy_projection_moves(state)
     protected = _migrate_topic_paths(vault, path, state, moves)
     if protected:
         return protected
@@ -1790,12 +1860,12 @@ def _publish(vault, path, state, previous=None, *, selected=None, categories=())
     topics = state["topics"]
     affected = topics if selected is None else {key: topics[key] for key in selected if key in topics}
     _sync_source_times(vault, affected)
-    projections = _projections(vault, topics, selected, categories)
-    live_categories = {_category(topic) for topic in topics.values()}
+    projections = _projections(vault, topics, selected, categories, state=state)
+    live_categories = {_category(topic) for topic in topics.values() if not (anchor_mode and anchor_views.is_observation(topic))}
     for key, label in CATEGORIES.items():
         if key in live_categories or selected is not None and key not in categories:
             continue
-        relative = _category_path(key)
+        relative = anchor_views.category_canvas_path(key, knowledge_mod=sys.modules[__name__]) if anchor_mode else _category_path(key)
         if relative in state["projections"] and relative not in projections:
             projections[relative] = _json_bytes({"nodes": [
                 _text_node("root", f"# {label}\n\n暂无主题 · [[{OVERVIEW}|返回知识总结总白板]]",
@@ -1876,10 +1946,10 @@ def refresh_views(vault, *, source_dates_changed=False, force=False, selected=No
             if not selected or not selected.issubset(topics):
                 raise RequestError("unknown_knowledge_topic")
         affected = topics if selected is None else {key: topics[key] for key in selected}
-        previous = _projections(vault, topics, selected) if source_dates_changed else None
+        previous = _projections(vault, topics, selected, state=state) if source_dates_changed else None
         updated_times = source_dates_changed and _sync_source_times(vault, affected)
         pending_markdown = any("pending" in entry for entry in state.get("markdown_boundaries", {}).values())
-        display_pending = state.get("topic_view_pending") or _legacy_projection_moves(state)
+        display_pending = state.get("topic_view_pending") or (False if anchor_views.is_anchor_mode(state) else _legacy_projection_moves(state))
         if (state.get("view_revision") == VIEW_REVISION and not updated_times
                 and not force and not pending_markdown and not display_pending):
             return
@@ -2186,7 +2256,7 @@ def run(vault, version_ids, approvals, runner=None, *, new_version_ids=None, run
             authorized()
             categories = {_category(item) for item in updates.values()}
             categories.update(_category(state["topics"][key]) for key in updates if key in state["topics"])
-            previous = _projections(vault, state["topics"], set(updates), categories)
+            previous = _projections(vault, state["topics"], set(updates), categories, state=state)
             _remember_equivalent_canvases(vault, state, previous)
             identifiers, added, event_ids, evidence_links = _apply(vault, state, updates, new_sources)
             added_evidence_links = len(evidence_links)

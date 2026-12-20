@@ -138,8 +138,17 @@ def archive_pages(vault, categories, node, dump, height, *, signed_boards=None):
     return pages
 
 
-def home_page(sections, node, dump, height):
-    links = f"[[{ARCHIVE}|资料档案]]　·　[[知识总结/知识总结总白板.canvas|知识总结]]"
+def home_page(sections, node, dump, height, *, anchor_mode=False):
+    if anchor_mode:
+        links = (
+            "[[00_知识动态简报.md|每日知识动态]]　·　"
+            "[[知识总结/知识全局看板.base|全局看板]]　·　"
+            "[[知识总结/知识总结索引.md|母题总览]]　·　"
+            "[[知识总结/知识总结总白板.canvas|总白板]]　·　"
+            f"[[{ARCHIVE}|资料档案]]"
+        )
+    else:
+        links = f"[[{ARCHIVE}|资料档案]]　·　[[知识总结/知识总结总白板.canvas|知识总结]]"
     cards = [node("root", f"# AFR 阅读首页\n\n{links}", ROOT_COLOR, 0, 0, 1080, 152)]
     y = 194
     for index, (title, lines) in enumerate(sections):
