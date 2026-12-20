@@ -64,3 +64,6 @@ build/
 
 # Sanitized audit evidence intentionally versioned
 !/docs/audit/2026-11-12/*.log
+
+# Local wheel builds
+*.egg-info/

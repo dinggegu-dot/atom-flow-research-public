@@ -1,5 +1,4 @@
 """python-docx preserves real paragraphs/cells; no DOCX layout engine."""
-from io import BytesIO
 from importlib.metadata import version
 from ..domain import DocumentRepresentation,DocumentCoverage,identity
 from .native import element
@@ -10,7 +9,6 @@ class NativeDocxAdapter:
     parser_version=version('python-docx')+'+note-coverage-v1'
     def supports(self,source):return source.source_type=='docx'
     def parse(self,source,options):
-        from docx import Document
         from docx.table import Table
         from ...source_blocks import table_markdown
         from ...docx_adapter import open_docx

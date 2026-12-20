@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "atom-flow-research"
-version = "5.0.1"
+version = "5.0.2"
 description = "Local-first research report ingestion, Obsidian Canvas synthesis, and 19-tool MCP knowledge engine."
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -29,3 +29,7 @@ afr-mcp = "afr_agent.mcp:main"
 
 [tool.setuptools.packages.find]
 include = ["afr_agent*"]
+exclude = ["afr_agent.tests*"]
+
+[tool.setuptools.package-data]
+afr_agent = ["*.css", "*-STANDARD.md"]
