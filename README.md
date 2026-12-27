@@ -96,6 +96,7 @@ AFR 将研究拆分为两类职责清晰、严格受控的 Agent，之间通过�
 | **收录与解析** | [intake.py](afr_agent/intake.py) · [entities.py](afr_agent/entities.py) · [storage.py](afr_agent/storage.py) | PDF 矢量表格转 Markdown 与双栏序恢复、SHA-256 去重、中英文实体别名归一、SQLite WAL 并发存储与原子写盘 |
 | **单篇引擎** | [semantic.py](afr_agent/semantic.py) · [presentation.py](afr_agent/presentation.py) · [board_style.py](afr_agent/board_style.py) | 一次深度萃取、长文提纲并行分区、引文自动纠偏、锁卡局部复核、柔和浅色文章白板与分章完整阅读渲染 |
 | **知识策展** | [curator.py](afr_agent/curator.py) · [knowledge.py](afr_agent/knowledge.py) · [dashboard.py](afr_agent/dashboard.py) | 首轮 Top-3 预装、受控只读工具回路、`v-id` 确定性继承、差量校读、乐观短锁提交、分类总览与首页实时进度 |
+| **本机阅读台** | [columns.py](afr_agent/columns.py) · [workbench.py](afr_agent/workbench.py) · [reality.py](afr_agent/reality.py) | 五栏增量编排、读后变化、原文底账、悬念深翻、待兑现日历 |
 | **调度与多运行时** | [workflow.py](afr_agent/workflow.py) · [runtime.py](afr_agent/runtime.py) · [antigravity.py](afr_agent/antigravity.py) · [codex.py](afr_agent/codex.py) | `--workers 1–12` 与 `--knowledge-workers 1–4` 并行调度、4 角色模型路由、macOS Seatbelt 沙箱与 Keychain 无界面认证 |
 | **MCP 与部署** | [mcp.py](afr_agent/mcp.py) · [library.py](afr_agent/library.py) · [install_afr_watch.py](scripts/install_afr_watch.py) | Antigravity / Codex 双端 MCP 检索服务、双重门锁授权（`--allow-signed` / `--new-articles`）、macOS LaunchAgent 一键部署 |
 
@@ -135,6 +136,20 @@ python3 scripts/install_afr_watch.py --apply \
   --knowledge-mode curator --workers 6 --knowledge-workers 3 \
   --new-articles --rename-generic
 ```
+
+### 3. 读五栏、追踪分歧与查原文
+
+下面的命令用虚构机柜试验建立临时库。进入阅读台后，选择第一栏，展开段下纵深，再点证据查看固定原文。整个示例不调用真实模型。
+
+```sh
+sample=$(mktemp -d)
+python3.11 -B scripts/make_synthetic_vault.py --output "$sample/run"
+export AFR_SHARED_TAXONOMY_PATH="$sample/run/synthetic-taxonomy.json"
+python3.11 -m afr_agent columns-sync --vault "$sample/run/vault"
+python3.11 -m afr_agent workbench --vault "$sample/run/vault" --port 18766
+```
+
+在本机打开 [阅读台](http://127.0.0.1:18766)，按 ⌘K 或 Ctrl+K 检索。用 Ctrl+C 退出。已有 v2 书稿时，在首次同步前先用 `columns-import`，详见[迁移、许可、性能与回退](docs/architecture/AFR-LIVING-COLUMNS.md)。
 
 ### 双端 MCP 即时检索
 

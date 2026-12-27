@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light" data-font="editorial">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AFR 专属投研阅读台 · 五大核心专栏</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="mobile-bar" role="banner">
+    <button type="button" class="mobile-menu-btn" id="mobileMenuBtn" aria-label="打开专栏目录" aria-expanded="false">
+      ☰ 目录
+    </button>
+    <span class="mobile-title" id="mobileActiveTitle">近期增量总编刊</span>
+    <button type="button" class="mobile-search-btn" id="mobileSearchBtn" aria-label="检索全库">检索</button>
+  </header>
+
+  <div class="app-shell" id="appShell">
+    <aside class="nav-rail" id="navRail" aria-label="专栏导航">
+      <div class="rail-head">
+        <div class="rail-brand">
+          <span class="brand-seal" aria-hidden="true">AFR</span>
+          <div class="brand-meta-group">
+            <div class="brand-name">专属投研阅读台</div>
+            <div class="brand-sub" id="vaultMetaLine">本机阅读</div>
+          </div>
+        </div>
+        <button type="button" class="search-trigger" id="openSearchBtn" title="检索全库专栏、原母题与底账 (⌘K)">
+          <span class="search-trigger-label">检索全库正文与底账…</span>
+          <kbd class="kbd-cap">⌘K</kbd>
+        </button>
+      </div>
+
+      <nav class="rail-scroll" aria-label="核心专栏列表">
+        <div class="rail-group">
+          <button type="button" class="rail-daily-btn is-active" id="navDailyBtn" data-route="daily">
+            <span class="daily-dot" aria-hidden="true"></span>
+            <span class="rail-item-main">
+              <span class="rail-item-title">近期增量总编刊</span>
+              <span class="rail-item-sub">跨栏更新</span>
+            </span>
+          </button>
+        </div>
+
+        <div class="rail-divider"><span>五大核心专栏</span></div>
+
+        <div class="rail-columns" id="railColumnsList"></div>
+      </nav>
+
+      <div class="rail-foot">
+        <button type="button" class="rail-tool-btn" id="openRadarBtn" aria-expanded="false" aria-controls="radarPopover">
+          <span>悬念本</span>
+        </button>
+        <button type="button" class="rail-tool-btn" id="calendarBtn"><span>待兑现</span></button>
+        <button type="button" class="rail-tool-btn" id="fontToggleBtn" title="切换正文字体风格">
+          <span id="fontToggleLabel">宋体</span>
+        </button>
+        <button type="button" class="rail-tool-btn" id="themeToggleBtn" title="切换纸白 / 夜读外观">
+          <span id="themeToggleLabel">夜读</span>
+        </button>
+      </div>
+    </aside>
+    <main class="reading-stage" id="readingStage" tabindex="-1">
+      <article class="reading-sheet" id="readingSheet"></article>
+    </main>
+    <aside class="evidence-sheet" id="evidenceSheet" aria-label="原位底账与固定原文核验" hidden>
+      <div class="sheet-head">
+        <div class="sheet-head-text">
+          <button type="button" id="drawerBack" class="quiet-link" hidden>← 返回</button>
+          <div class="sheet-eyebrow" id="drawerEyebrow">原位底账溯源</div>
+          <h2 class="sheet-title" id="drawerTitle">支撑底账与固定原文</h2>
+        </div>
+        <button type="button" class="sheet-close" id="closeDrawerBtn" title="收回底账边栏 (Esc)" aria-label="收回底账边栏">✕</button>
+      </div>
+      <div class="sheet-body" id="drawerBody"></div>
+    </aside>
+  </div>
+  <section class="radar-popover" id="radarPopover" hidden aria-label="我的在盯悬念与随手批注">
+    <div class="radar-head">
+      <div>
+        <h3>我的悬念本与随手批注</h3>
+        <p>新材料命中在盯的关键词时，总编刊会把它列在最前面。</p>
+      </div>
+      <button type="button" class="sheet-close" id="closeRadarBtn" aria-label="关闭悬念本">✕</button>
+    </div>
+    <div class="radar-list" id="radarList"></div>
+  </section>
+  <div class="search-modal" id="searchModal" hidden role="dialog" aria-modal="true" aria-label="全库瞬时检索">
+    <div class="search-panel">
+      <div class="search-input-row">
+        <input type="search" id="globalSearchInput" class="search-input" maxlength="200" aria-label="检索全库" placeholder="检索专栏、母题、观点与原文" autocomplete="off" />
+        <button type="button" class="sheet-close" id="closeSearchBtn" aria-label="关闭检索">Esc</button>
+      </div>
+      <div class="search-results" id="globalSearchResults"></div>
+    </div>
+  </div>
+  <div class="scrim" id="scrim" hidden></div>
+
+  <div class="return-pill" id="returnPill" hidden></div>
+  <div class="status-line" id="statusLine" role="status" hidden></div>
+  <script src="/app.js"></script>
+</body>
+</html>

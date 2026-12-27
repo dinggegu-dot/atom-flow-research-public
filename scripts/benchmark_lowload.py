@@ -596,6 +596,7 @@ def main():
     parser.add_argument("--rounds", type=int, default=20, help="无探针计时轮数")
     parser.add_argument("--probe-rounds", type=int, default=3, help="单独记录 I/O 的空闲轮数")
     parser.add_argument("--inbox-layout", choices=("retained", "empty"), default="retained")
+    parser.add_argument("--check", action="store_true", help="任一空闲轮达到 5 ms、出现归档扫盘、写页或额外 JSON 读取则失败")
     args = parser.parse_args()
     if min(args.articles, args.rounds, args.probe_rounds) < 1:
         parser.error("文章数和轮数必须为正整数")
@@ -617,6 +618,15 @@ def main():
         "json": "探针副本在签发前预热索引。计数成功以读方式打开的 Vault JSON，记录去重文件、重复打开、SHA 与调用链。",
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    if args.check:
+        idle = report["idle"]
+        reads = report["delta"]["io"]["json_reads"]
+        if (idle["latency"]["max_ms"] >= 5 or any(idle["sqlite_file_changes_per_probe_round"])
+                or idle["io_total"]["archive_filesystem_calls_with_paths"] or idle["io_total"]["sqlite_trace"]
+                or reads["new_article"]["successful_read_opens"] != 1
+                or any(reads[name]["successful_read_opens"] for name in
+                       ("historical_article", "global_ledger", "global_other"))):
+            raise SystemExit(1)
 
 
 if __name__ == "__main__":

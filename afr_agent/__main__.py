@@ -58,7 +58,24 @@ def main():
     curate = actions.add_parser("curate", help="对 1–3 篇已签发文章手动执行工具驱动增量知识策展")
     curate.add_argument("--sha256", action="append", required=True, help="已签发文章的原件 SHA-256（可重复，最多 3 篇）")
     curate.add_argument("--approvals", type=Path)
-    for cmd in (process, watch, curate):
+    desk = actions.add_parser("workbench", help="只在本机环回地址提供阅读台，默认无模型调用")
+    desk.add_argument("--port", type=int, default=18765)
+    sync = actions.add_parser("columns-sync", help="根据已审账本增量编排五栏")
+    sync.add_argument("--revise", action="store_true", help="按供应商许可尝试局部修订，默认仅在本机挂接")
+    sync.add_argument("--export-markdown", type=Path, help="同步后向库外空目录写出六份 Markdown")
+    load_book = actions.add_parser("columns-import", help="将本机 v2 资料包作为首版导入")
+    load_book.add_argument("--bundle", type=Path, required=True)
+    for cmd in (sync, load_book):
+        cmd.add_argument("--dry-run", action="store_true", help="只在内存中预演，零模型、零持久化")
+    for cmd in (desk, sync):
+        cmd.add_argument("--approvals", type=Path, help="0600 目的地许可文件，阅读台使用受限会话")
+        cmd.add_argument("--allow-signed", action="store_true", help="配合许可文件允许已签发文章")
+        cmd.add_argument("--new-articles", action="store_true", help="配合许可文件允许基线后的新文章")
+    export = actions.add_parser("columns-export", help="向库外空目录导出五栏和总编刊")
+    export.add_argument("--out", type=Path, required=True)
+    snapshot = actions.add_parser("reality-import", help="只导入本地指标快照，不请求行情")
+    snapshot.add_argument("--json", type=Path, required=True)
+    for cmd in (process, watch, curate, sync, desk):
         cmd.add_argument("--runtime", choices=("codex", "antigravity"), default=None,
                          help="选择执行运行时（默认 codex；可选 antigravity）")
         cmd.add_argument("--model", default=None, help="覆盖默认运行时的模型名称")
@@ -99,7 +116,9 @@ def main():
     adopt = actions.add_parser("adopt-candidate", help="采纳已校读的跨篇候选研究问题")
     adopt.add_argument("--batch", required=True)
     adopt.add_argument("--position", required=True, type=int)
-    for cmd in (read, search, scan, evidence, publish, process, watch, curate, baseline, rebind, status, dashboard, views, consolidate_cmd, outputs_cmd, retry, human_reviews, approve_human, adopt):
+    for cmd in (read, search, scan, evidence, publish, process, watch, curate, baseline, rebind, status,
+                dashboard, views, consolidate_cmd, outputs_cmd, retry, human_reviews, approve_human, adopt,
+                load_book, sync, export, snapshot, desk):
         cmd.add_argument("--vault", type=Path, required=True)
     try:
         args = parser.parse_args()
@@ -110,7 +129,32 @@ def main():
             print(json.dumps(result, ensure_ascii=False))
             return 0
         vault = args.vault.expanduser().resolve()
-        if args.action == "search":
+        if args.action in ("workbench", "columns-sync"):
+            from . import columns, runtime, workbench
+            if (args.allow_signed or args.new_articles or getattr(args, "revise", False)) and not args.approvals:
+                raise library.RequestError("approvals_required")
+            config = runtime.load(args.model_config, runtime=args.runtime, model=args.model,
+                                  effort=args.effort, vault=vault) if args.approvals else None
+            options = dict(allow_new=args.new_articles, allow_signed=args.allow_signed, runtime_config=config)
+            approval_file = args.approvals.expanduser() if args.approvals else None
+            if args.action == "workbench":
+                workbench.serve(vault, args.port, approvals=approval_file, **options)
+                return 0
+            if args.dry_run and (args.revise or args.export_markdown):
+                raise library.RequestError("incompatible_dry_run")
+            data = columns.sync_columns(vault, approval_file if args.revise else None, dry_run=args.dry_run, **options)
+            if args.export_markdown:
+                data.update(columns.export_markdown(vault, args.export_markdown.expanduser()))
+        elif args.action == "columns-import":
+            from . import columns
+            data = columns.import_bundle(vault, args.bundle.expanduser(), dry_run=args.dry_run)
+        elif args.action == "columns-export":
+            from . import columns
+            data = columns.export_markdown(vault, args.out.expanduser())
+        elif args.action == "reality-import":
+            from . import reality
+            data = reality.import_snapshot(vault, args.json.expanduser())
+        elif args.action == "search":
             data = library.search(vault, args.query, args.limit, args.scope)
         elif args.action == "scan":
             from .intake import scan as collect

@@ -538,4 +538,3 @@ class AnchorTreeAndGlanceViewsTests(unittest.TestCase):
         self.assertIn("上游材料延伸：甲材料公司电镀液", txt)
         self.assertEqual(knowledge.refresh_views(self.vault, force=True), [])
         self.assertIn("手写记录：重点核对年报氧化铈自给率。", new_md.read_text(encoding="utf-8"))
-

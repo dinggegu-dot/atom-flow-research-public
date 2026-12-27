@@ -1,0 +1,203 @@
+"use strict";
+
+// 由 check_workbench_ui.py 分配端口。禁止访问非本次测试地址或复用个人浏览器资料。
+const {chromium} = require("playwright");
+const assert = require("node:assert/strict");
+const ports = JSON.parse(process.argv[2]);
+for (const host of Object.values(ports)) assert.match(host, /^http:\/\/127\.0\.0\.1:\d+$/);
+
+async function checks(p, context) {
+  p.setDefaultTimeout(6000);
+  const go = async (key, hash = "") => {
+    await p.goto(ports[key] + "/" + hash);
+    await p.waitForSelector("h1");
+  };
+  const click = s => p.locator(s).first().click();
+  const wait = s => p.locator(s).first().waitFor();
+  const byText = label => p.getByText(label, {exact: true}).first().click();
+  const resize = (width, height) => p.setViewportSize({width, height});
+  const noOverflow = async label => {
+    const excess = await p.evaluate(() => {
+      const candidates = document.querySelectorAll(".reading-stage,.entry-prose,.lens-strip,.rail-foot,.sheet-head");
+      return [document.documentElement, ...candidates].filter(el => el.clientWidth &&
+        el.scrollWidth > el.clientWidth + 1).map(el => el.className || el.tagName);
+    });
+    assert.deepEqual(excess, [], label);
+  };
+
+  // 单独测量万篇投影。仅报告页面 JS 堆，与浏览器和渲染进程 RSS 区分。
+  await go("many", "#col1");
+  await wait(".depth-toggle");
+  const cdp = await context.newCDPSession(p);
+  const heap = async label => {
+    const h = await cdp.send("Runtime.getHeapUsage");
+    console.log(label, {jsHeapBytes: h.usedSize, embedderHeapBytes: h.embedderHeapUsedSize});
+    assert(h.usedSize < 50000000);
+  };
+  const bs = await p.evaluate(async () => {
+    const body = await (await fetch("/api/bootstrap")).text();
+    return {articles: JSON.parse(body).coverage.articles, bytes: new TextEncoder().encode(body).length};
+  });
+  console.log("bootstrap", bs);
+  assert.equal(bs.articles, 10000);
+  assert(bs.bytes < 200000);
+  await heap("大库首屏");
+  await click(".depth-toggle");
+  await wait(".timeline-row");
+  for (let i = 0; i < 5; i++) {
+    await byText("下一页 →");
+    await p.getByText("第 " + (i + 2) + " 页", {exact: true}).waitFor();
+  }
+  await noOverflow("万篇");
+  await heap("连续分页");
+  await p.keyboard.press("Meta+k");
+  await wait(".search-input");
+  await p.locator(".search-input").fill("试验机柜");
+  await wait(".search-hit");
+  await heap("大库检索");
+  await p.keyboard.press("Escape");
+  await cdp.detach();
+
+  await go("empty");
+  assert.equal(await p.locator(".rail-col-btn:disabled").count(), 5);
+  await noOverflow("空库");
+  await go("single", "#col1");
+  await click(".cite-mark");
+  await wait(".passage-line.is-anchor");
+  assert.equal(await p.locator(".passage-line").count(), 5);
+  await byText("第 5 段");
+  await p.waitForFunction(() => document.querySelector(".passage-line.is-anchor")?.innerText.includes("¶ 5"));
+  await p.keyboard.press("Escape");
+  await wait(".passage-line.is-anchor");
+  await p.keyboard.press("Escape");
+  await click(".mark-read");
+  await wait(".mark-read:disabled");
+  await click("[data-lens=changes]");
+  await wait("#emptyLens:not([hidden])");
+  await click("[data-lens=all]");
+  await p.keyboard.press("Meta+k");
+  await wait(".search-input");
+  await p.locator(".search-input").fill("无关词");
+  await p.locator(".search-input").fill("云沚");
+  await click(".search-hit");
+
+  await go("v2", "#col1");
+  assert.equal(await p.locator(".entry-prose img").count(), 0);
+  assert.match(await p.locator(".entry-prose").first().innerText(), /onerror/);
+  assert.equal(await p.locator(".book-table").count(), 2);
+  await click(".topics-map-btn[aria-controls=topicsPanel]");
+  await wait(".topic-map-row");
+  assert.doesNotMatch(await p.locator(".topic-map-row").first().innerText(), /undefined/);
+  await click("[data-route=col3]");
+  await p.waitForFunction(() => document.querySelector(".entry-prose")?.textContent.startsWith("AAAA"));
+  for (const width of [320, 1024]) {
+    await resize(width, 640);
+    await noOverflow("长词 " + width);
+  }
+
+  await go("rich", "#col1");
+  for (let i = 0; i < 3; i++) {
+    await click(".depth-toggle");
+    await click(".depth-toggle");
+  }
+  await click(".depth-toggle");
+  await wait(".timeline-row");
+  assert.equal(await p.locator(".timeline-row").count(), 30);
+  await byText("下一页 →");
+  await p.waitForFunction(() => document.querySelectorAll(".timeline-row").length === 22);
+  await noOverflow("第二页");
+  await click(".cross-link");
+  await click(".return-link");
+  await wait(".timeline-row");
+  assert.equal(await p.locator(".timeline-row").count(), 22);
+  await byText("← 上一页");
+  await p.waitForFunction(() => document.querySelectorAll(".timeline-row").length === 30);
+  await click(".depth-toggle");
+
+  await go("contrast", "#col1");
+  await click("[data-lens=changes]");
+  await byText("对照旧版");
+  assert.equal(await p.locator(".entry-prose del").first().textContent(), "18");
+  assert.match(await p.locator(".entry-prose ins").first().textContent(), /12/);
+  await click(".depth-toggle");
+  await wait(".timeline-row");
+  await click(".cross-link");
+  await wait(".return-pill");
+  assert(p.url().endsWith("#col4"));
+  await click(".return-link");
+  await wait(".timeline-row");
+  assert.equal(await p.locator("[data-lens=changes]").getAttribute("aria-pressed"), "true");
+  assert(await p.locator("ins").count() > 0);
+  await click(".cite-mark");
+  await wait(".obsidian-link");
+  await noOverflow("原文抽屉");
+  await p.keyboard.press("Escape");
+  await byText("批注");
+  const noteText = "合成批注 <img src=x onerror=alert(1)>";
+  await p.locator(".note-editor textarea").fill(noteText);
+  await click(".note-editor .btn-primary-sm");
+  await p.getByText(noteText).first().waitFor();
+  assert.equal(await p.locator(".inline-notes img").count(), 0);
+  await resize(390, 844);
+  await noOverflow("窄屏");
+  await click("#mobileMenuBtn");
+  await click("#themeToggleBtn");
+  await click("#fontToggleBtn");
+  await p.keyboard.press("Escape");
+  await noOverflow("夜读");
+  assert.equal(await p.locator("html").getAttribute("data-theme"), "dark");
+  await click("#mobileMenuBtn");
+  await click("#calendarBtn");
+  await wait(".calendar-month");
+  assert.match(await p.locator(".sheet-list").innerText(), /轮动观察/);
+  await byText("查原文 ↗");
+  await wait(".passage-line");
+  await p.keyboard.press("Escape");
+  await wait(".calendar-month");
+  await p.keyboard.press("Escape");
+  await p.emulateMedia({reducedMotion: "reduce"});
+  await click("#mobileMenuBtn");
+  await click("#openRadarBtn");
+  await wait(".radar-card");
+  await byText("翻遍全库答这一题");
+  await wait(".sheet-list");
+  await noOverflow("特刊");
+  await click(".search-hit");
+  await wait(".passage-line");
+  await p.keyboard.press("Escape");
+  await wait(".search-hit");
+  await p.keyboard.press("Escape");
+  await resize(1365, 820);
+  await click("[data-route=col2]");
+  await click("[data-route=col3]");
+  await click("[data-route=col4]");
+  await p.waitForFunction(() => document.querySelector("h1")?.innerText === "企业经营与资本");
+}
+
+async function main() {
+  const server = await chromium.launchServer({channel: "chrome", headless: true, chromiumSandbox: true,
+    args: ["--disable-background-networking", "--no-default-browser-check"]});
+  const pid = server.process().pid;
+  console.log("Chrome", pid);
+  try {
+    const browser = await chromium.connect(server.wsEndpoint());
+    const context = await browser.newContext({viewport: {width: 1440, height: 940}, locale: "zh-CN"});
+    const p = await context.newPage();
+    const errors = [];
+    p.on("pageerror", error => errors.push(String(error)));
+    p.on("console", msg => { if (msg.type() === "error") errors.push(msg.text()); });
+    p.on("response", r => { if (r.status() >= 400) errors.push(String(r.status())); });
+    await context.route("**/*", route => Object.values(ports).some(u => route.request().url().startsWith(u + "/"))
+      ? route.continue() : route.abort());
+    await checks(p, context);
+    await context.close();
+    await browser.close();
+    assert.deepEqual(errors, []);
+    console.log("阅读台交互通过，零 JS 错误。");
+  } finally {
+    await server.close();
+    console.log("已关闭测试 Chrome", pid);
+  }
+}
+
+main().catch(error => { console.error(error); process.exitCode = 1; });
