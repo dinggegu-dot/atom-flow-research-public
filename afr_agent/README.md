@@ -14,11 +14,11 @@ python3 -m afr_agent read --vault "$vault" --ref "$ref" --revision "$revision"
 
 ## 文件夹到白板
 
-使用仓库 backend/.venv/bin/python 或同等 Python 3.11 环境，DOCX 和 PDF 复用本地 python-docx、PyMuPDF。scan 为短任务，适合由 Autoloop 在投放事件及恢复补扫时调用。JSON 输出中的 pending 是待整理的固定字节版本。重复扫描和同字节副本可重放。input 与 vault 使用两个独立目录。
+使用仓库 .venv/bin/python 或同等 Python 3.11 环境，DOCX 和 PDF 复用本地 python-docx、PyMuPDF。scan 为短任务，适合由 Autoloop 在投放事件及恢复补扫时调用。JSON 输出中的 pending 是待整理的固定字节版本。重复扫描和同字节副本可重放。input 与 vault 使用两个独立目录。
 
 ```sh
-backend/.venv/bin/python -m afr_agent scan --inbox "$inbox" --vault "$vault"
-backend/.venv/bin/python -m afr_agent process --vault "$vault" --sha256 "$sha" --approvals "$approvals"
+.venv/bin/python -m afr_agent scan --inbox "$inbox" --vault "$vault"
+.venv/bin/python -m afr_agent process --vault "$vault" --sha256 "$sha" --approvals "$approvals"
 ```
 
 scan 先保存可点击的原件及带锚点的固定原文。既有知识库按原件哈希复用，旧版导入可指定只读 --legacy-db。process 通过已登录的 Codex 对固定原文归纳，独立复核后发表「完整阅读.md」和一张「文章白板.canvas」。首次处理须通过私有许可文件显式列出原件 SHA-256，示例材料也适用。白板按档案版式从左上入口横向分主题，长主题用同色续列。Autoloop 使用 scan 返回的 sha256 派工；同一版本并发返回 in_progress，已发表可重放，超时及模型失败保留初读与可重试状态。新文件持续由扫描触发。扫描结果的 errors 须纳入验收。扫描文件和发布完成的时间只反映落盘，另在 Obsidian 验收真实打开和阅读的耗时。

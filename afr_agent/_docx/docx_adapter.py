@@ -6,10 +6,9 @@ from xml.etree import ElementTree
 
 from docx import Document
 
-from app.source_blocks import IngestionError
+from .source_blocks import IngestionError
 
 
-DOCX_MIME = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
 MAX_DOCX_BYTES = 20 * 1024 * 1024
 MAX_EXPANDED_BYTES = 50 * 1024 * 1024
 
@@ -48,7 +47,6 @@ def open_docx(payload: bytes):
                for part in (section.header, section.footer, section.first_page_header, section.first_page_footer,
                             section.even_page_header, section.even_page_footer)):
             unsupported.append("header_footer")
-        shape_count = len(document.element.xpath(".//wp:inline | .//wp:anchor | .//w:pict"))
         unsupported.extend(unsupported_parts)
         return document, {"embedded_image_count":image_count,"unsupported_structures":unsupported}
     except IngestionError:
