@@ -10,7 +10,7 @@ import sys
 from urllib.parse import quote
 
 from . import entities, fast_index, knowledge, legacy_mcp, locations, questions, runtime, semantic, storage
-from .intake import inside
+from .intake import check_inbox_identity, inside
 from .library import RequestError
 from .presentation import evidence_for
 from .semantic import approved_versions, reviewed_plan
@@ -168,6 +168,7 @@ class ResearchTools:
                     from . import workflow as wf
                     state, historical = wf.read_baseline(inside(self.vault, ".afr/automatic-baseline.json"))
                     inbox_path, _, inbox_inode = state["inbox"]
+                    check_inbox_identity(Path(inbox_path), state["inbox"])
                     for (sha,) in db.execute(
                         "SELECT sha256 FROM automatic_admission WHERE inbox_path=? AND inbox_inode=?",
                         (inbox_path, inbox_inode),
@@ -362,18 +363,26 @@ class ResearchTools:
 
     @staticmethod
     def _authorized_topic_events(topic, versions, mapping):
+        from .column_sources import quote_only
+
         ordered = sorted(topic.get("events", ()), key=knowledge._source_order)
         approved = [event for event in ordered if event.get("sha256") in versions]
         approved_ids = {event["id"] for event in approved}
+        complete = len(approved) == len(ordered) and all(
+            link.get("sha256") in versions for event in ordered for link in event.get("evidence_links", ())
+        )
         sanitized = []
         for event in approved:
+            raw = event
+            if not complete:
+                event = quote_only(event)
             item = {
                 "id": event["id"],
                 "sha256": event["sha256"],
                 "topic_id": event["topic_id"],
                 "evidence_number": event["evidence_number"],
                 "date": event.get("date", ""),
-                "source_date": knowledge._source_label(event),
+                "source_date": knowledge._source_label(raw),
                 "stage": event.get("stage", ""),
                 "kind": event.get("kind", ""),
                 "origin": event.get("origin", ""),
@@ -395,19 +404,16 @@ class ResearchTools:
                 {
                     "sha256": link["sha256"],
                     "relation": link["relation"],
-                    "origin": link.get("origin", ""),
+                    "origin": link.get("origin", "") if complete else "",
                     "quote": link["quote"],
                     "source_path": locations.resolve(link["source_path"], mapping),
                 }
-                for link in event.get("evidence_links", ())
+                for link in raw.get("evidence_links", ())
                 if link.get("sha256") in versions
             ]
             if links:
                 item["evidence_links"] = links
             sanitized.append(item)
-        complete = len(approved) == len(ordered) and all(
-            link.get("sha256") in versions for event in ordered for link in event.get("evidence_links", ())
-        )
         return sanitized, complete
 
     @staticmethod

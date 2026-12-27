@@ -80,6 +80,16 @@ def searchable(data):
         "stage", "extension_label", "relation"))
 
 
+
+def quote_only(event):
+    """来源范围不完整时，只保留已经逐字校验的原文摘引与定位信息。"""
+    fields = ("id", "sha256", "topic_id", "evidence_number", "date", "source_date", "source_path",
+              "article_title", "viewpoint_id", "kind", "stage", "relation", "related_event", "supersedes")
+    data = {k: event[k] for k in fields if k in event}
+    quote = event.get("quote", "")
+    return dict(data, quote=quote, claim=quote, headline=quote, origin="")
+
+
 def _previous(db, ev, tid, fallback):
     ref = ev.get("related_event") or ev.get("supersedes")
     if ref:
@@ -91,6 +101,26 @@ def _previous(db, ev, tid, fallback):
     row = db.execute("""SELECT s.data_json FROM clause_event_links l JOIN source_items s ON s.source_id=l.event_id
         WHERE l.topic_id=? ORDER BY s.sort_key DESC LIMIT 1""", (tid,)).fetchone()
     return json.loads(row[0]) if row else None
+
+
+
+def _same_proof(a, b):
+    return (a["sha256"], a["evidence_number"], knowledge._normalized(a["quote"]),
+            knowledge._normalized(a.get("origin", ""))) == (
+            b["sha256"], b["evidence_number"], knowledge._normalized(b["quote"]),
+            knowledge._normalized(b.get("origin", "")))
+
+
+def _proof_owners(primary, old):
+    parents, contents = defaultdict(set), {}
+    for rows in primary.values():
+        for raw in rows:
+            for proof in raw.get("evidence_links", ()):
+                sid = proof["id"]
+                require(_same_proof(proof, contents.setdefault(sid, proof)), "duplicate_source")
+                parents[sid].add(raw["id"])
+    return {sid: min(ids, key=lambda eid: (sid not in old or old[sid]["event_id"] != eid, eid))
+            for sid, ids in parents.items()}
 
 
 def _grouped(topics, mapping, refs, links):
@@ -117,11 +147,36 @@ def _grouped(topics, mapping, refs, links):
             require(all(original.get(k) == raw.get(k) for k in ("sha256", "evidence_number", "claim", "quote")),
                     "duplicate_event")
             for child in raw.get("evidence_links", ()):
-                require(attached.setdefault(child["id"], child) == child, "duplicate_source")
+                require(_same_proof(attached.setdefault(child["id"], child), child), "duplicate_source")
             if other != tid:
                 extras[eid].append((other, mapping[other]["clause_id"], _item(raw)))
         primary[tid].append(dict(original, evidence_links=list(attached.values())))
     return primary, extras
+
+
+
+def _sync_proof_contexts(db, before, secondary, owners, cited, changes, *, complete):
+    affected = {sid for sid, _ in before}
+    for key, (clause, item) in secondary.items():
+        sid, eid = key
+        affected.add(sid)
+        old = before.pop(key, None)
+        data = encode(item)
+        if not old or (old["clause_id"], old["data_json"]) != (clause, data):
+            db.execute("INSERT OR REPLACE INTO proof_contexts VALUES (?,?,?,?)", (sid, eid, clause, data))
+            changes[clause].append(("corroborate", item))
+    if complete:
+        db.executemany("DELETE FROM proof_contexts WHERE source_id=? AND event_id=?", before)
+        for (sid, eid), row in before.items():
+            if sid in owners and owners[sid] != eid:
+                item = json.loads(row["data_json"])
+                changes[row["clause_id"]].append(("falsify", dict(item, headline="已从当前账本移除", removed=True)))
+    for sid in affected:
+        old = {cid for (cid,) in db.execute("SELECT clause_id FROM citations WHERE source_id=?", (sid,))}
+        current = cited[sid]
+        if complete:
+            db.executemany("DELETE FROM citations WHERE clause_id=? AND source_id=?", ((cid, sid) for cid in old - current))
+        db.executemany("INSERT INTO citations VALUES (?,?)", ((cid, sid) for cid in current - old))
 
 
 def ingest(db, topics, mapping, clauses, refs, *, initial, complete):
@@ -130,6 +185,9 @@ def ingest(db, topics, mapping, clauses, refs, *, initial, complete):
         "SELECT rowid,source_id,event_id,clause_id,fingerprint FROM source_items")}
     links = {r["event_id"]: r for r in db.execute("SELECT * FROM clause_event_links")}
     primary, extra = _grouped(topics, mapping, refs, links)
+    proof_owners = _proof_owners(primary, old)
+    previous_proofs = {(r["source_id"], r["event_id"]): r for r in db.execute("SELECT * FROM proof_contexts")}
+    secondary_proofs, proof_citations = {}, defaultdict(set)
     contexts = {(r["event_id"], r["topic_id"]): r for r in db.execute("SELECT * FROM event_contexts")}
     present, main, touched = set(), set(), set()
     changes = defaultdict(list)
@@ -164,6 +222,7 @@ def ingest(db, topics, mapping, clauses, refs, *, initial, complete):
                     topic_id=excluded.topic_id,column_id=excluded.column_id,chapter_id=excluded.chapter_id,
                     clause_id=excluded.clause_id,tier=excluded.tier""", record)
             all_items = [ev, *(_item(link) for link in raw.get("evidence_links", ()))]
+            scope_clauses = set(refs.get(eid, ())) | {clause}
             for other, dest, item in extra.get(eid, ()):
                 prev = contexts.pop((eid, other), None)
                 context = (eid, other, dest, encode(item))
@@ -176,11 +235,17 @@ def ingest(db, topics, mapping, clauses, refs, *, initial, complete):
                     db.execute("INSERT OR IGNORE INTO clause_scope VALUES (?,?)", (dest, source["sha256"]))
             for source in all_items:
                 sid = source["id"]
-                require(sid not in present, "duplicate_source")
-                present.add(sid)
                 is_link = sid != eid
                 if is_link:
                     source.setdefault("relation", "佐证")
+                    proof_citations[sid].update(scope_clauses)
+                    if proof_owners[sid] != eid:
+                        secondary_proofs[sid, eid] = clause, source
+                        db.executemany("INSERT OR IGNORE INTO clause_scope VALUES (?,?)",
+                                       ((target, source["sha256"]) for target in scope_clauses))
+                        continue
+                require(sid not in present, "duplicate_source")
+                present.add(sid)
                 before = None
                 if not initial and sid in old:
                     # 老段的旧值只在发生实际变化时需要，下面先比指纹。
@@ -199,10 +264,11 @@ def ingest(db, topics, mapping, clauses, refs, *, initial, complete):
                 if changed:
                     changes[clause].append((kind, source))
                 # 历史授权范围只增不减。即使证据后续改归属，也不能借此放行旧正文。
-                for target in set(refs.get(eid, ())) | {clause}:
+                for target in scope_clauses:
                     db.execute("INSERT OR IGNORE INTO clause_scope VALUES (?,?)", (target, source["sha256"]))
                     if (tier == "L1" or is_link or (not initial and kind == "corroborate")):
                         db.execute("INSERT OR IGNORE INTO citations VALUES (?,?)", (target, sid))
+    _sync_proof_contexts(db, previous_proofs, secondary_proofs, proof_owners, proof_citations, changes, complete=complete)
     if complete:
         db.executemany("DELETE FROM event_contexts WHERE event_id=? AND topic_id=?", contexts)
         for sid in old.keys() - present:

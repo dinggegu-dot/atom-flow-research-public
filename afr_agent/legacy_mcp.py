@@ -36,6 +36,8 @@ def _fixed_note(vault, path):
         for name in path.parts[:-1]:
             fd = os.open(name, DIRECTORY, dir_fd=fd)
             stack.callback(os.close, fd)
+        if os.stat(path.name, dir_fd=fd, follow_symlinks=False).st_nlink != 1:
+            raise RequestError("invalid_path")
         return source_bytes(path.name, dir_fd=fd)
 
 
@@ -44,14 +46,14 @@ def _source_path(relative):
         return None
     path = PurePosixPath(relative)
     if (path.as_posix() != relative or path.name != SOURCE_NAME
-            or not path.parts or path.parts[0] != locations.ARCHIVE_ROOT
+            or not path.parts or path.parts[0] != locations.ARCHIVE_ROOT or re.search(r"[\\#\x00-\x1f]", relative)
             or any(part in (".", "..") for part in path.parts)):
         return None
     return path if locations._folder(path.parent.as_posix()) is not None else None
 
 
-def load(vault):
-    """只读访问清单中的固定版本，标识绑定证据字节并可跨归档移动。"""
+def records(vault):
+    """先核对身份与迁移关系。阅读台只需读取命中路径的固定原文。"""
     manifest = vault / MANIFEST
     if manifest.parent.is_symlink():
         return {}
@@ -73,29 +75,40 @@ def load(vault):
         # 重复的固定版本身份无法唯一指向来源，忽略这些条目以避免靠清单顺序取舍。
         records[identifiers] = None if identifiers in records else row
 
-    articles = {}
+    resolved = {}
     for identifiers, row in records.items():
         if row is None:
             continue
         original = _source_path(row.get("source"))
         if original is None:
             continue
-        try:
-            path = _source_path(locations.resolve(original.as_posix(), mapping))
-            if path is None:
-                continue
-            raw = _fixed_note(vault, path)
-            text = raw.decode("utf-8").replace("\r\n", "\n")
-        except (OSError, ValueError, RequestError):
-            continue
-        blocks = list(PARAGRAPHS.finditer(text))
-        anchors = ANCHOR.findall(text)
-        if (not blocks or len(anchors) != len(blocks)
-                or any((block[1] or block[2]) != str(index) or block[4] != str(index)
-                       for index, block in enumerate(blocks, 1))
-                or any(anchor != str(index) for index, anchor in enumerate(anchors, 1))):
-            continue
-        sha = digest(("afr-legacy\0" + "\0".join(identifiers) + "\0").encode("ascii") + raw)
-        parts = tuple(block[3].strip("\n") for block in blocks)
-        articles[sha] = Article(sha, row["title"], path.as_posix(), parts)
-    return articles
+        path = _source_path(locations.resolve(original.as_posix(), mapping))
+        if path is not None:
+            name = path.as_posix()
+            resolved[name] = None if name in resolved else (identifiers, row["title"], path)
+    return {name: entry for name, entry in resolved.items() if entry}
+
+
+def read_record(vault, entry):
+    identifiers, title, path = entry
+    try:
+        raw = _fixed_note(vault, path)
+        text = raw.decode("utf-8").replace("\r\n", "\n")
+    except (OSError, ValueError, RequestError):
+        return None
+    blocks = list(PARAGRAPHS.finditer(text))
+    anchors = ANCHOR.findall(text)
+    if (not blocks or len(anchors) != len(blocks)
+            or any((block[1] or block[2]) != str(index) or block[4] != str(index)
+                   for index, block in enumerate(blocks, 1))
+            or any(anchor != str(index) for index, anchor in enumerate(anchors, 1))):
+        return None
+    sha = digest(("afr-legacy\0" + "\0".join(identifiers) + "\0").encode("ascii") + raw)
+    parts = tuple(block[3].strip("\n") for block in blocks)
+    return Article(sha, title, path.as_posix(), parts)
+
+
+def load(vault):
+    """只读访问清单中的固定版本，标识绑定证据字节并可跨归档移动。"""
+    return {article.sha: article for entry in records(vault).values()
+            if (article := read_record(vault, entry)) is not None}

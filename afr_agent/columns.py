@@ -35,7 +35,7 @@ def coverage(db):
             "pending_clauses": db.execute("SELECT count(DISTINCT clause_id) FROM pending_revisions").fetchone()[0],
             "articles": db.execute("SELECT count(*) FROM indexed_versions").fetchone()[0],
             "bundle_events": declared.get("bundle_events", 0), "declared_events": declared.get("events", 0),
-            "unavailable": max(0, declared.get("events", 0) - events),
+            "unavailable": max(0, declared.get("events", 0) - events) if get(db, "partial_import") else 0,
             "global_rev": get(db, "revision", 0)}
 
 
@@ -128,16 +128,19 @@ def _publish(db, stamp, receipt, changes, hits, daily=None):
     sections = list(daily.get("sections", []))
     if not sections:
         rows = sorted(((sources.SEVERITY.index(k), cid, k, e) for cid, events in changes.items()
-                       for k, e in events if not e.get("removed")),
+                       for k, e in events),
                       key=lambda x: (x[0], x[3].get("date", "")), reverse=True)
         used, paragraphs = set(), []
         for _, cid, kind, ev in rows:
             if cid in used or len(paragraphs) >= 12:
                 continue
             used.add(cid)
-            paragraphs.append({"num": len(paragraphs) + 1, "clause_id": cid, "evidence_ids": [ev["id"]],
+            removed = ev.get("removed", False)
+            paragraphs.append({"num": len(paragraphs) + 1, "clause_id": cid,
+                               "evidence_ids": [] if removed else [ev["id"]],
                                "has_dispute": kind in ("dispute", "falsify"),
-                               "text": ev.get("claim") or ev.get("headline"), "action": kind})
+                               "text": "撤回 · 原文证据已从当前账本移除。" if removed else
+                               (ev.get("claim") or ev.get("headline")), "action": kind})
         if paragraphs:
             sections.append({"id": "updates", "roman": "II" if hits else "I",
                              "heading": "本期新增与修订", "paragraphs": paragraphs})
@@ -159,6 +162,11 @@ def _patch(db, vault, cid, row, events, permission, preparing, patches):
     if get(db, "partial_import", False):
         return None, "incomplete_scope"
     scoped = {r[0] for r in db.execute("SELECT sha256 FROM clause_scope WHERE clause_id=?", (cid,))}
+    if row["created_rev"] == 1 and get(db, "bundle_digest"):
+        # 旧书稿的角标只标代表性原文，整套导入的来源范围才覆盖未单列出处的编辑正文。
+        scoped.update(get(db, "bundle_scope") or _known_versions(db))
+        if len(scoped) < get(db, "declared", {}).get("articles", 0):
+            return None, "incomplete_scope"
     # 跨事件综合判断可能引用该段相关母题的其余来源，不能只查角标。
     scoped.update(r[0] for r in db.execute("""SELECT DISTINCT s.sha256 FROM source_items s
         JOIN clause_event_links l USING(event_id) WHERE l.topic_id IN
@@ -216,6 +224,10 @@ def _resume_pending(db, vault, stamp, rev, permission, preparing, patches):
     return dict(coverage(db), changed=bool(counts), actions=dict(counts), model=dict(models), hits=0)
 
 
+def _known_versions(db):
+    return {sha for (sha,) in db.execute("SELECT sha256 FROM clause_scope UNION SELECT sha256 FROM indexed_versions")}
+
+
 def _apply(db, vault, *, bundle=None, signature, permission=None, patches=None, preparing=False):
     stamp = now()
     rev = get(db, "revision", 0)
@@ -236,7 +248,9 @@ def _apply(db, vault, *, bundle=None, signature, permission=None, patches=None, 
                 refs[eid].append(cid)
     ledger = inside(vault, f"{knowledge.STATE}/ledger.json")
     topics = knowledge._state(ledger)["topics"]
-    ledger_ids = {e["id"] for t in topics.values() for e in t.get("events", ())}
+    ledger_sources = {e["id"]: [e["sha256"], e["evidence_number"]]
+                      for t in topics.values() for e in t.get("events", ())}
+    ledger_ids = ledger_sources.keys()
     if bundle:
         declared = bundle.get("meta", {})
         supplied = layout.bundle_topics(bundle, refs, manual)
@@ -255,10 +269,25 @@ def _apply(db, vault, *, bundle=None, signature, permission=None, patches=None, 
                     require(original["sha256"] == ev["sha256"] and original["evidence_number"] == ev["evidence_number"],
                             "bundle_source_mismatch")
         put(db, "bundle_digest", hashlib.sha256(encode(bundle).encode()).hexdigest())
+        put(db, "bundle_inventory", {eid: [e["sha256"], e["evidence_number"]]
+                                    for eid, e in bundle["evidence_store"].items()})
     declared = get(db, "declared", {})
-    partial = bool(declared and (not ledger_ids or len(ledger_ids) < declared["events"]))
+    imported_before = get(db, "partial_import")
+    reconciled = get(db, "bundle_reconciled", bool(declared and imported_before is False))
+    if declared and not reconciled and ledger.exists():
+        inventory = get(db, "bundle_inventory")
+        if inventory is None:
+            # 兼容已运行旧版本的导入账本。此前记录的 L1 基线来源必须全部对齐。
+            inventory = {sid: [sha, anchor] for sid, sha, anchor in db.execute("""SELECT DISTINCT
+                s.source_id,s.sha256,s.anchor FROM source_items s JOIN citations c USING(source_id)
+                JOIN clauses p ON p.clause_id=c.clause_id WHERE p.created_rev=1 AND s.source_id=s.event_id""")}
+        reconciled = (len(ledger_ids) >= declared["events"] and
+                      all(ledger_sources.get(eid) == identity for eid, identity in inventory.items()))
+        if reconciled:
+            put(db, "bundle_reconciled", True)
+    partial = bool(declared and not reconciled)
     complete = ledger.exists() and not partial
-    if not first and not ledger.exists() and not declared and db.execute("SELECT 1 FROM source_items LIMIT 1").fetchone():
+    if not first and not ledger.exists() and not partial and db.execute("SELECT 1 FROM source_items LIMIT 1").fetchone():
         raise RequestError("missing_knowledge_ledger")
     if get(db, "partial_import") != partial:
         put(db, "partial_import", partial)
@@ -268,6 +297,8 @@ def _apply(db, vault, *, bundle=None, signature, permission=None, patches=None, 
     changes, touched, main = sources.ingest(db, topics, mapping, clauses, refs, initial=first, complete=complete)
     watching = _watching(vault)
     fresh = sources.enrich(db, vault, touched, observe=bool(watching))
+    if complete and declared and not get(db, "bundle_scope"):
+        put(db, "bundle_scope", sorted(_known_versions(db)))
     if complete:
         obsolete = set(mapping) - topics.keys()
         db.executemany("DELETE FROM topic_column_map WHERE topic_id=?", ((k,) for k in obsolete))

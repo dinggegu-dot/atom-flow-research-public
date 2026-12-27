@@ -3,7 +3,9 @@ from contextlib import closing
 from itertools import islice
 import json
 
-from . import column_sources, entities, fast_index
+from . import column_sources, column_views, entities, fast_index
+from .column_schema import get
+from .reading_legacy import History
 from .reading_store import BOOKS, INDEX, reader, require, signed_articles, signed_versions, tables
 
 
@@ -66,18 +68,27 @@ def references(vault, query, versions=None):
         return any(term in folded for term in terms)
 
     with reader(vault, BOOKS) as db:
-        if "fts_evidence" in tables(db):
+        if "fts_evidence" in tables(db) and (versions is None or not get(db, "partial_import")):
+            allowed = column_views.visible(db, versions) if versions is not None else None
             extra = {}
-            for row in db.execute("SELECT event_id,data_json FROM event_contexts"):
+            for row in db.execute("SELECT event_id,clause_id,data_json FROM event_contexts"):
                 ev = json.loads(row["data_json"])
-                if (versions is None or ev["sha256"] in versions) and matches(column_sources.searchable(ev)):
+                if versions is not None:
+                    if ev["sha256"] not in versions:
+                        continue
+                    if row["clause_id"].split(".", 1)[0] not in allowed:
+                        ev = column_sources.quote_only(ev)
+                if matches(column_sources.searchable(ev)):
                     extra[row["event_id"]] = ev["sha256"]
             for row in _rows(db, "source_items", "fts_evidence", "rowid", expression):
                 if versions is not None and row["sha256"] not in versions:
                     continue
                 # 倒排已限定检索字段，命中后仍用连续原词排除分散的二元词误匹配。
                 raw = row["data_json"]
-                if expression and exact_case and all(term.isalnum() for term in terms):
+                mixed = allowed is not None and row["clause_id"].split(".", 1)[0] not in allowed
+                if mixed:
+                    matched = matches(column_sources.searchable(column_sources.quote_only(json.loads(raw))))
+                elif expression and exact_case and all(term.isalnum() for term in terms):
                     matched = matches(raw)
                 else:
                     matched = matches(column_sources.searchable(json.loads(raw)))
@@ -98,10 +109,16 @@ def references(vault, query, versions=None):
                     "speaker", "grounds_json", "conditions_json", "entities_json",
                     "chain_node", "evidence_json", "company_claims_json")):
                 yield ("观点", sha, row["viewpoint_id"])
+        history = History(vault, db) if versions is None else None
         for row in _rows(db, "passages", "fts_passages", "passage_id", expression):
             sha = row["sha256"]
             if sha in articles and not row["is_legacy"] and (matches(row["text"]) or matches(articles[sha])):
                 yield ("原文", sha, row["evidence_number"])
+            elif history and row["is_legacy"]:
+                number = row["evidence_number"]
+                article = history.article(sha, number)
+                if article and (matches(article.parts[number-1]) or matches(article.title)):
+                    yield ("历史原文", sha, number)
 
 
 def materialize(vault, refs, query, versions=None):
@@ -110,18 +127,30 @@ def materialize(vault, refs, query, versions=None):
     result = []
     signed = signed_versions(vault) if any(r[0] in ("观点", "原文") for r in refs) else None
     with reader(vault, BOOKS) as db, reader(vault, INDEX) as index:
+        permitted = versions is not None and db and "column_meta" in tables(db)
+        allow_atomic = not permitted or not get(db, "partial_import")
+        allowed = column_views.visible(db, versions) if permitted and allow_atomic else None
+        history = History(vault, index) if index and versions is None else None
         for kind, sha, key in refs:
             require(versions is None or sha in versions, "forbidden")
             item = {"type": kind, "sha256": sha, "title": "这条凭据已不在当前索引", "text": "请重新深翻。"}
-            if kind in ("事件", "佐证") and db:
+            if kind in ("事件", "佐证") and db and allow_atomic:
                 row = db.execute("SELECT * FROM source_items WHERE source_id=? AND sha256=?", (key, sha)).fetchone()
                 if row:
                     ev = json.loads(row["data_json"])
+                    if allowed is not None and row["clause_id"].split(".", 1)[0] not in allowed:
+                        ev = column_sources.quote_only(ev)
                     item.update(id=key, title=ev.get("headline") or ev.get("article_title"),
                                 text=ev.get("claim") or ev.get("quote"), origin=ev.get("origin", ""),
                                 date=row["sort_key"], relation=ev.get("relation"), kind=ev.get("kind"),
                                 to_verify=ev.get("to_verify", ""), estimate=ev.get("estimate", ""),
                                 clause_id=row["clause_id"] if versions is None else "")
+            elif kind == "历史原文":
+                require(versions is None, "forbidden")
+                article = history.article(sha, key) if history else None
+                if article:
+                    item.update(id=f"a-{sha}-{key}", title=article.title,
+                                text=fast_index._snippet_around(article.parts[key-1], groups))
             elif signed is not None and sha not in signed:
                 pass
             elif kind == "观点" and index:

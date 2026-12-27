@@ -118,7 +118,10 @@ def dossier(vault, nid, *, versions=None, offset=0):
         require(row and row[0], "not_found")
         data = json.loads(row[0])
         hashes = data.pop("source_sha256", [])
-        require(versions is None or set(hashes) <= versions, "forbidden")
+        scope_checked = data.pop("summary_scope_checked", False)
+        has_summary = any(data.get(field) for field in ("topics", "counterpoints", "companies"))
+        require(versions is None or (set(hashes) <= versions and (scope_checked or not has_summary)
+                                    and not data.get("counts", {}).get("历史原文")), "forbidden")
         page = db.execute("SELECT items_json FROM dossier_pages WHERE note_id=? AND page=?",
                           (nid, offset // PAGE_SIZE)).fetchone()
         refs = json.loads(page[0]) if page else []
@@ -174,12 +177,15 @@ def deep_dive(vault, nid, *, versions=None, synthesize=False, permission=None):
                 selected.sort(key=lambda item: (column_sources.SEVERITY.index(column_sources.action(item)),
                                                  item.get("date") or ""), reverse=True)
                 del selected[8:]
-        summary.update(total=sum(counts.values()), articles=len(hashes), counts=dict(counts), source_sha256=sorted(hashes))
+        # 研究包可能仅命中综合摘要，没有进入原子匹配页。仍记录用于摘要的签发来源范围。
+        summary_scope = signed if any(summary[field] for field in ("topics", "counterpoints", "companies")) else set()
+        summary.update(total=sum(counts.values()), articles=len(hashes), counts=dict(counts),
+                       source_sha256=sorted(hashes | summary_scope), summary_scope_checked=True)
         original = encode(summary)
         updated = db.execute("UPDATE notes SET dossier_json=? WHERE note_id=? AND updated_at=?",
                              (original, nid, note["updated_at"]))
         require(updated.rowcount == 1, "note_changed")
-    if selected:
+    if selected and not counts["历史原文"]:
         # 在事务外等模型。旧请求不能覆盖用户的后续编辑或更新的特刊。
         required = _scope(vault, ids, hashes)
         events = [dict(id=i["id"], claim=i["text"][:500], relation=i.get("relation"), date=i.get("date"),
@@ -187,7 +193,8 @@ def deep_dive(vault, nid, *, versions=None, synthesize=False, permission=None):
         patch, status = permission.revise(vault, required, "", [], events, question=note["title"])
         if patch and not required <= permission.versions(vault):
             patch, status = None, "not_permitted"
-        summary.update(synthesis=patch, model=status, source_sha256=sorted(required if patch else hashes))
+        summary.update(synthesis=patch, model=status,
+                       source_sha256=sorted(required | summary_scope if patch else hashes | summary_scope))
         with writer(vault, NOTES, schema) as db:
             updated = db.execute("UPDATE notes SET dossier_json=? WHERE note_id=? AND updated_at=? AND dossier_json=?",
                                  (encode(summary), nid, note["updated_at"], original))

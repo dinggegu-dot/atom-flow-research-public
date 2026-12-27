@@ -886,6 +886,8 @@ def build_research_pack(
     readonly: bool = False,
 ) -> dict:
     """一次调用完成跨知识库 + 签发观点 + 全文 + 可选金融验证反馈与行情快照的毫秒级综合研究包组装。"""
+    from .column_sources import quote_only
+
     t0 = time.perf_counter()
     groups = entities.query_groups(query)
     if not groups:
@@ -981,6 +983,7 @@ def build_research_pack(
                 )
                 if not all_approved:
                     obj_name = dim = ""
+                    approved_events = [quote_only(event) for event in approved_events]
                 approved_ids = {ev["id"] for ev in approved_events}
 
                 header_parts = [obj_name, dim]

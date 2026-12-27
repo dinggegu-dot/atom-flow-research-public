@@ -4,9 +4,10 @@ import json
 from pathlib import Path
 import re
 
-from . import column_layout, columns, fast_index, locations, reality
+from . import column_layout, column_sources, columns, fast_index, locations, reality
 from .column_schema import get, schema
 from .intake import inside, source_bytes
+from .reading_legacy import History
 from .reading_store import BOOKS, INDEX, encode, now, reader, require, signed_versions, tables, writer
 
 
@@ -155,6 +156,10 @@ def column(vault, cid, versions=None):
                     for r in db.execute("SELECT * FROM chapters WHERE column_id=? ORDER BY step", (cid,))}
         result["chapters"] = list(chapters.values())
         warnings = reality.reminders(vault, db, cid, versions=versions)
+        proof_counts = {}
+        if "proof_contexts" in tables(db):
+            proof_counts = dict(db.execute("""SELECT p.clause_id,count(*) FROM proof_contexts p
+                                         JOIN clauses c USING(clause_id) WHERE c.column_id=? GROUP BY p.clause_id""", (cid,)))
         for row in db.execute("SELECT * FROM clauses WHERE column_id=? ORDER BY order_num", (cid,)):
             key = row["clause_id"]
             count, l2, companies, cited, shared = db.execute("""SELECT
@@ -163,6 +168,7 @@ def column(vault, cid, versions=None):
                 (SELECT count(DISTINCT company) FROM companies WHERE clause_id=?1),
                 (SELECT count(*) FROM citations WHERE clause_id=?1),
                 (SELECT count(*) FROM event_contexts WHERE clause_id=?1)""", (key,)).fetchone()
+            shared += proof_counts.get(key, 0)
             links = [link for link in json.loads(row["cross_links_json"])
                      if link["target_clause_id"].split(".")[0] in allowed]
             chapters[row["chapter_id"]]["paragraphs"].append({
@@ -195,16 +201,21 @@ def depth(vault, key, *, offset=0, limit=30, versions=None):
     with books(vault) as db:
         check_clause(db, key, versions)
         events, companies = [], []
-        for row in db.execute("""SELECT s.data_json,l.tier,s.event_id,s.source_id,s.sort_key,'' AS context_topic
+        more_proofs = """UNION ALL SELECT p.data_json,'L2',p.event_id,s.source_id,s.sort_key,''
+                         FROM proof_contexts p JOIN source_items s USING(source_id) WHERE p.clause_id=?1"""
+        if "proof_contexts" not in tables(db):
+            more_proofs = ""
+        for row in db.execute(f"""SELECT s.data_json,l.tier,s.event_id AS parent_id,s.source_id,s.sort_key,'' AS context_topic
                 FROM source_items s JOIN clause_event_links l ON s.event_id=l.event_id
                 WHERE s.clause_id=?1
                 UNION ALL SELECT e.data_json,'L2',e.event_id,s.source_id,s.sort_key,e.topic_id
                 FROM event_contexts e JOIN source_items s ON e.event_id=s.source_id WHERE e.clause_id=?1
-                ORDER BY sort_key DESC,source_id,context_topic LIMIT ?2 OFFSET ?3""", (key, limit + 1, offset)):
+                {more_proofs}
+                ORDER BY sort_key DESC,source_id,context_topic,parent_id LIMIT ?2 OFFSET ?3""", (key, limit + 1, offset)):
             item = json.loads(row["data_json"])
             item.pop("passage_window", None)
             item.pop("source_path", None)
-            item.update(tier=row["tier"] if row["event_id"] == row["source_id"] else "L2", parent=row["event_id"])
+            item.update(tier=row["tier"] if row["parent_id"] == row["source_id"] else "L2", parent=row["parent_id"])
             if row["context_topic"]:
                 item["context_topic"] = row["context_topic"]
             events.append(item)
@@ -234,7 +245,7 @@ def _safe_path(vault, value, number, sha, mapping):
     return file, path
 
 
-def _origin(vault, index, item, mapping):
+def _origin(vault, index, item, mapping, history=None):
     number, sha = item["evidence_number"], item["sha256"]
     window = []
     src = item.get("source_path", "")
@@ -246,6 +257,17 @@ def _origin(vault, index, item, mapping):
                 src = row[2]
             window.append({"number": row[0], "text": row[1], "is_anchor": row[0] == number})
     safe = _safe_path(vault, src, number, sha, mapping)
+    if history and not safe and not window and src:
+        article = history.event(item, locations.resolve(src, mapping))
+        if article:
+            path = f"{article.path}#^e{number}"
+            window = [{"number": n, "text": article.parts[n-1], "is_anchor": n == number}
+                      for n in range(max(1, number - 2), min(len(article.parts), number + 2) + 1)]
+            also = [{"number": n, "id": f"a-{article.sha}-{n}"} for n in item.get("support_numbers", ())
+                    if 1 <= n <= len(article.parts)]
+            item.update(legacy=True, passage_window=window, source_path=path, also=also,
+                        obsidian_uri=fast_index._obsidian_uri(vault, path))
+            return
     if safe and not any(w["is_anchor"] for w in window):
         raw = source_bytes(safe[0]).decode("utf-8")
         window = [{"number": int(n), "text": text.strip(), "is_anchor": int(n) == number}
@@ -279,29 +301,43 @@ def evidence(vault, ids=(), *, clause=None, offset=0, limit=8, versions=None):
             if len(ids) > limit:
                 ids, more = ids[:limit], offset + limit
         mapping = locations.load(Path(vault))
+        history = History(vault, index) if index and versions is None else None
         signed = signed_versions(vault) if any(s.startswith("a-") for s in ids) else None
         for sid in dict.fromkeys(ids):
             anchor = re.fullmatch(r"a-([a-f0-9]{64})-([1-9]\d{0,8})", sid)
             if anchor and index:
                 sha, number = anchor.groups()
-                require((versions is None or sha in versions) and (signed is None or sha in signed), "forbidden")
-                row = index.execute("""SELECT a.title,p.text,p.source_path FROM articles a JOIN passages p USING(sha256)
-                    WHERE a.sha256=? AND p.evidence_number=? AND a.is_legacy=0 AND a.state='reviewed'""",
+                require(versions is None or sha in versions, "forbidden")
+                row = index.execute("""SELECT a.title,p.text,p.source_path,a.is_legacy
+                    FROM articles a JOIN passages p USING(sha256)
+                    WHERE a.sha256=? AND p.evidence_number=? AND p.is_legacy=a.is_legacy
+                    AND ((a.is_legacy=0 AND a.state='reviewed') OR (a.is_legacy=1 AND a.state='legacy'))""",
                                     (sha, int(number))).fetchone()
                 if not row:
                     continue
+                if row[3]:
+                    require(history, "forbidden")
+                    article = history.article(sha, int(number))
+                    if not article:
+                        continue
+                    row = (article.title, article.parts[int(number)-1], f"{article.path}#^e{number}")
+                else:
+                    require(signed is None or sha in signed, "forbidden")
                 item = {"id": sid, "sha256": sha, "evidence_number": int(number), "article_title": row[0],
                         "quote": row[1], "source_path": row[2]}
             elif db:
-                row = db.execute("SELECT sha256,data_json FROM source_items WHERE source_id=?", (sid,)).fetchone()
-                require(row and (versions is None or row[0] in versions), "not_found")
+                row = db.execute("""SELECT s.sha256,s.data_json,c.column_id FROM source_items s
+                                   JOIN clauses c USING(clause_id) WHERE s.source_id=?""", (sid,)).fetchone()
+                require(row and (versions is None or (not get(db, "partial_import") and row[0] in versions)), "not_found")
                 item = json.loads(row[1])
                 if versions is not None:
+                    if row["column_id"] not in visible(db, versions):
+                        item = column_sources.quote_only(item)
                     item.pop("related_event", None)
                     item.pop("supersedes", None)
             else:
                 continue
-            _origin(Path(vault), index, item, mapping)
+            _origin(Path(vault), index, item, mapping, history)
             items.append(item)
     if versions is None:
         scores = reality.scorecards(vault, {i.get("origin") for i in items})

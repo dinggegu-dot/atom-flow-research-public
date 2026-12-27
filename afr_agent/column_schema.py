@@ -57,6 +57,13 @@ def schema(db):
             clause_id TEXT REFERENCES clauses, source_id TEXT REFERENCES source_items ON DELETE CASCADE,
             PRIMARY KEY(clause_id,source_id)
         );
+        CREATE TABLE IF NOT EXISTS proof_contexts(
+            source_id TEXT NOT NULL REFERENCES source_items ON DELETE CASCADE,
+            event_id TEXT NOT NULL REFERENCES clause_event_links ON DELETE CASCADE,
+            clause_id TEXT NOT NULL REFERENCES clauses, data_json TEXT NOT NULL,
+            PRIMARY KEY(source_id,event_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_proof_contexts_clause ON proof_contexts(clause_id,event_id);
         CREATE TABLE IF NOT EXISTS clause_scope(
             clause_id TEXT NOT NULL REFERENCES clauses, sha256 TEXT NOT NULL,
             PRIMARY KEY(clause_id,sha256)

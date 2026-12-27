@@ -85,6 +85,17 @@ def _anchor(sha, number):
     return f"a-{sha}-{number}" if SHA.fullmatch(sha or "") and type(number) is int and number > 0 else ""
 
 
+
+def _rotation_due(row, days):
+    expires = row.get("expires_at") or ""
+    try:
+        if expires:
+            return date.fromisoformat(expires).isoformat()
+        return (date.fromisoformat(row["asof_date"]) + timedelta(days=days)).isoformat()
+    except (TypeError, ValueError, OverflowError):
+        return ""
+
+
 def calendar(vault, *, today=None, offset=0, limit=40, versions=None):
     today = today or date.today()
     scores = _scored(vault) if versions is None else {}
@@ -112,11 +123,12 @@ def calendar(vault, *, today=None, offset=0, limit=40, versions=None):
             if versions is not None and sha not in versions:
                 continue
             days = row.get("half_life_days") or 14
-            due = row.get("expires_at") or (date.fromisoformat(row["asof_date"]) + timedelta(days=days)).isoformat()
+            due = _rotation_due(row, days)
+            status = ("已过观察期" if due < today.isoformat() else "观察中") if due else "日期待核"
             items.append({"type": "market_rotation", "id": row["signal_id"], "month": due[:7], "due_date": due,
                           "source_org": row.get("speaker"), "thesis": row["market_stance"],
                           "verify_metric": " · ".join(json.loads(row.get("invalidations_json") or "[]")),
-                          "status": "已过观察期" if due < today.isoformat() else "观察中", "half_life_days": days,
+                          "status": status, "half_life_days": days,
                           "evidence_id": _anchor(sha, 1), "note": row.get("position_bias")})
     items.sort(key=lambda i: (i["due_date"] or "9999", i["id"]))
     metrics = []
