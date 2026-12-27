@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 import contextlib
 from datetime import date, datetime, timedelta, timezone
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -30,6 +31,7 @@ EVENTS_OUTBOX_PATH = ".afr/events-outbox.sqlite"
 FEEDBACK_DB_PATH = ".afr/finance-feedback.sqlite"
 OUTPUTS_STAMP_PATH = ".afr/outputs-refresh.json"
 INDEX_SCHEMA_VERSION = "afr-fast-index-v3"
+TOPIC_PROVENANCE = "linked-sources-v1"
 
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_TOKEN = re.compile(r"[a-z0-9][a-z0-9._+-]{0,31}")
@@ -410,7 +412,7 @@ def _version_hash(versions):
 def _compute_fingerprint(vault: Path, versions: frozenset[str], legacy_articles: dict | None) -> str:
     legacy_shas = sorted(legacy_articles.keys()) if legacy_articles else []
     payload = {
-        "schema": INDEX_SCHEMA_VERSION,
+        "schema": INDEX_SCHEMA_VERSION, "topic_provenance": TOPIC_PROVENANCE,
         "incremental": 1,
         "workflow": _stat_sig(inside(vault, ".afr/workflow.sqlite")),
         "ledger": _stat_sig(inside(vault, f"{knowledge.STATE}/ledger.json")),
@@ -697,7 +699,7 @@ def _rebuild_articles_and_topics(
 
     # 3. 同步知识主题账本（轻量，通常 < 20ms）
     ledger_path = inside(vault, f"{knowledge.STATE}/ledger.json")
-    topic_sig = _stat_sig(ledger_path) + "|" + _stat_sig(vault / locations.MANIFEST)
+    topic_sig = TOPIC_PROVENANCE + "|" + _stat_sig(ledger_path) + "|" + _stat_sig(vault / locations.MANIFEST)
     if not force_reindex and _read_meta(conn, "topics_input") == topic_sig:
         return
     conn.execute("DELETE FROM topics_cache")
@@ -727,6 +729,7 @@ def _rebuild_articles_and_topics(
                         "id": ev["id"],
                         "sha256": ev["sha256"],
                         "topic_id": ev["topic_id"],
+                        "linked_sources": [link.get("sha256") for link in ev.get("evidence_links", ())],
                         "evidence_number": ev["evidence_number"],
                         "date": ev.get("date", ""),
                         "source_date": knowledge._source_label(ev),
@@ -880,6 +883,7 @@ def build_research_pack(
     include_finance_feedback: bool | None = None,
     include_finance_context: bool = False,
     finance_dir: Path | None = None,
+    readonly: bool = False,
 ) -> dict:
     """一次调用完成跨知识库 + 签发观点 + 全文 + 可选金融验证反馈与行情快照的毫秒级综合研究包组装。"""
     t0 = time.perf_counter()
@@ -916,7 +920,12 @@ def build_research_pack(
     entity_stages: dict[str, set[str]] = defaultdict(set)
     entity_refs: dict[str, list[str]] = defaultdict(list)
 
-    conn, cache_hit = ensure_index(vault, versions, legacy_articles)
+    if readonly:
+        # 阅读台查询不能因为会话范围变窄而改写 watch 共享的索引。
+        from .reading_store import local_path, open_snapshot
+        conn, cache_hit = open_snapshot(local_path(vault, INDEX_PATH)), True
+    else:
+        conn, cache_hit = ensure_index(vault, versions, legacy_articles)
     try:
         articles_meta = {
             row[0]: {
@@ -954,7 +963,7 @@ def build_research_pack(
                            main_judgment, overview, follow_up, change_summary, events_json
                     FROM topics_cache WHERE topic_id IN ({placeholders})""",
                 candidate_tids,
-            ).fetchall()
+            )
             for row in topic_rows:
                 (
                     tid, obj_name, dim, cat, cat_label,
@@ -966,7 +975,12 @@ def build_research_pack(
                 approved_events = [ev for ev in all_events if ev.get("sha256") in allowed_signed]
                 if not approved_events:
                     continue
-                all_approved = len(approved_events) == len(all_events)
+                # 旧缓存无附属凭据的版本清单，按混源处理，待下一次正常同步补齐。
+                all_approved = len(approved_events) == len(all_events) and all(
+                    "linked_sources" in ev and set(ev["linked_sources"]) <= allowed_signed for ev in all_events
+                )
+                if not all_approved:
+                    obj_name = dim = ""
                 approved_ids = {ev["id"] for ev in approved_events}
 
                 header_parts = [obj_name, dim]
@@ -1003,8 +1017,10 @@ def build_research_pack(
                             "overview": overview if all_approved else "",
                             "follow_up": follow_up if all_approved else "",
                             "change_summary": change_sum if all_approved else "",
-                            "events": approved_events,
-                            "approved_ids": approved_ids,
+                            # 排名和总数基于全部证据，展示仅需最后五条及其已许可的前序关系。
+                            "events": approved_events[-5:],
+                            "approved_ids": {ev.get("related_event") for ev in approved_events[-5:]
+                                             if ev.get("related_event") in approved_ids},
                         },
                     )
                 )
@@ -1088,10 +1104,11 @@ def build_research_pack(
         if fts_expr and allowed_signed:
             try:
                 rows = conn.execute(
-                    "SELECT vp_id, sha256 FROM fts_viewpoints WHERE fts_viewpoints MATCH ? ORDER BY bm25(fts_viewpoints) LIMIT 80",
+                    "SELECT vp_id, sha256 FROM fts_viewpoints WHERE fts_viewpoints MATCH ? ORDER BY bm25(fts_viewpoints)",
                     (fts_expr,),
-                ).fetchall()
-                vp_candidates = [row[0] for row in rows if row[1] in allowed_signed]
+                )
+                # 先按本次许可过滤，其他会话建立的缓存不能挤掉获准查看的匹配项。
+                vp_candidates = list(islice((row[0] for row in rows if row[1] in allowed_signed), 80))
             except sqlite3.Error:
                 vp_candidates = []
 
@@ -1204,10 +1221,10 @@ def build_research_pack(
         if fts_expr and allowed_all:
             try:
                 rows = conn.execute(
-                    "SELECT passage_id, sha256 FROM fts_passages WHERE fts_passages MATCH ? ORDER BY bm25(fts_passages) LIMIT 120",
+                    "SELECT passage_id, sha256 FROM fts_passages WHERE fts_passages MATCH ? ORDER BY bm25(fts_passages)",
                     (fts_expr,),
-                ).fetchall()
-                passage_candidates = [row[0] for row in rows if row[1] in allowed_all]
+                )
+                passage_candidates = list(islice((row[0] for row in rows if row[1] in allowed_all), 120))
             except sqlite3.Error:
                 passage_candidates = []
 

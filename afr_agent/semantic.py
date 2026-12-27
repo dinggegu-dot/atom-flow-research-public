@@ -511,7 +511,7 @@ def policy_destinations(policy):
     return frozenset(dests)
 
 
-def read_approval_policy(approvals, *, destination="OpenAI Codex", mode=None):
+def read_approval_policy(approvals, *, destination="OpenAI Codex", mode=0o600):
     if approvals is None:
         return {}
     try:

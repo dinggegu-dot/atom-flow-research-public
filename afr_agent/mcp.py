@@ -146,14 +146,14 @@ class ResearchTools:
 
     def _authorized_versions(self):
         """解析当前 MCP 会话获准访问的版本集合；动态模式需命令行参数与 0600 策略文件双重显式放行。"""
-        versions = set(approved_versions(self.approvals, destination=self.destination))
-        if isinstance(self.approvals, semantic.WatchApprovals) or self.approvals is None:
-            return frozenset(versions)
-        if not self.allow_signed and not self.allow_new:
-            return frozenset(versions)
-        policy = semantic.read_approval_policy(self.approvals, destination=self.destination)
+        if (isinstance(self.approvals, semantic.WatchApprovals) or self.approvals is None
+                or not (self.allow_signed or self.allow_new)):
+            return approved_versions(self.approvals, destination=self.destination)
+        # 显式版本与动态许可必须来自同一次文件读取，避免拼接撤回前后的两个范围。
+        policy = semantic.read_approval_policy(self.approvals, destination=self.destination, mode=0o600)
         if not policy:
             return frozenset()
+        versions = set(semantic.approved_hashes(policy, "sha256"))
         db_path = inside(self.vault, ".afr/workflow.sqlite")
         if not db_path.is_file():
             return frozenset(versions)
@@ -405,20 +405,25 @@ class ResearchTools:
             if links:
                 item["evidence_links"] = links
             sanitized.append(item)
-        return sanitized, len(approved) == len(ordered)
+        complete = len(approved) == len(ordered) and all(
+            link.get("sha256") in versions for event in ordered for link in event.get("evidence_links", ())
+        )
+        return sanitized, complete
 
     @staticmethod
     def _knowledge_topic_summary(identifier, topic, approved_events, all_approved):
         category = knowledge._category(topic)
         result = {
             "topic_id": identifier,
-            "object": topic["object"],
-            "dimension": topic["dimension"],
+            "object": topic["object"] if all_approved else "",
+            "dimension": topic["dimension"] if all_approved else "",
             "category": category,
             "category_label": knowledge.CATEGORIES[category],
             "approved_events": len(approved_events),
             "partial_scope": not all_approved,
         }
+        if not all_approved:
+            return result
         if topic.get("short_title"):
             result["short_title"] = topic["short_title"]
         if topic.get("tier"):
@@ -474,7 +479,9 @@ class ResearchTools:
             header = f"{topic.get('short_title', '')} {topic['object']} {topic['dimension']} " + " ".join(
                 str(x) for x in (topic.get("chain_nodes") or ())
             )
-            if all_approved:
+            if not all_approved:
+                header = ""
+            else:
                 ext_text = " ".join(
                     f"{e.get('label', '')} {e.get('summary', '')}"
                     for e in (topic.get("extensions") or ()) if isinstance(e, dict)

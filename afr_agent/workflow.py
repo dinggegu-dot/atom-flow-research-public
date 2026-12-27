@@ -1296,6 +1296,13 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             if circuit is not None:
                 result["circuit"] = circuit
         _maybe_refresh_fast_outputs(vault, db, result["errors"])
+        if (vault / ".afr" / "columns.sqlite").exists():
+            # 专栏是签发后的本机派生物。失败单独重试，绝不能回滚已签发文章。
+            from . import columns
+            try:
+                columns.sync_if_enabled(vault)
+            except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+                result["errors"].append({"file": "columns", "error": type(exc).__name__})
         wake = _next_work(db, jobs, approvals, runtime_config) if not _busy(jobs) else 0
     result.update(status(vault))
     # 扫描/调度期间若有新文件、热指令或许可变更，不能用本轮旧结果盖过变更。
