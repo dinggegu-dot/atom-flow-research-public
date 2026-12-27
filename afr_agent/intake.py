@@ -820,9 +820,11 @@ def open_inbox(inbox, expected):
         os.close(fd)
 
 
-def open_inbox_files(inbox, fd):
+def open_inbox_files(inbox, fd, *, observations=None):
     # 通过已经验证的目录描述符读取，路径在扫描期间换名也不会切换到新目录。
     for parent, dirs, names, parent_fd in os.fwalk(".", dir_fd=fd):
+        if observations is not None:
+            observations["dirs"][inbox / parent] = _file_stamp(os.fstat(parent_fd))
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for name in sorted(names):
             if name.startswith((".", "~$")):
@@ -908,7 +910,14 @@ def rename_dated(path, target, sha, modified_ns, dir_fd):
     raise RequestError("file_in_progress")
 
 
-def scan(vault,inbox,legacy=None,settle_seconds=0,*,rename_generic=False,expected_inbox=None):
+def _create_schema(conn):
+    conn.execute("CREATE TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY, stamp TEXT, sha TEXT, folder TEXT)")
+    conn.execute("CREATE TABLE IF NOT EXISTS articles (sha TEXT PRIMARY KEY, folder TEXT NOT NULL)")
+    conn.execute("CREATE TABLE IF NOT EXISTS receipts (sha TEXT PRIMARY KEY, payload BLOB NOT NULL, evidence TEXT, reading TEXT, readable INTEGER)")
+    conn.execute("CREATE TABLE IF NOT EXISTS source_times (sha TEXT PRIMARY KEY, modified_ns INTEGER NOT NULL)")
+
+
+def scan(vault,inbox,legacy=None,settle_seconds=0,*,rename_generic=False,expected_inbox=None,observations=None):
     import fcntl
     import time
     if not 0 <= settle_seconds <= 3600:
@@ -922,10 +931,9 @@ def scan(vault,inbox,legacy=None,settle_seconds=0,*,rename_generic=False,expecte
         moved = locations.load(vault)
         with open_inbox(inbox, expected_inbox) as inbox_fd, \
                 contextlib.closing(storage.connect(inside(vault, ".afr/intake.sqlite"))) as conn:
-            conn.execute("CREATE TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY, stamp TEXT, sha TEXT, folder TEXT)")
-            conn.execute("CREATE TABLE IF NOT EXISTS articles (sha TEXT PRIMARY KEY, folder TEXT NOT NULL)")
-            conn.execute("CREATE TABLE IF NOT EXISTS receipts (sha TEXT PRIMARY KEY, payload BLOB NOT NULL, evidence TEXT, reading TEXT, readable INTEGER)")
-            conn.execute("CREATE TABLE IF NOT EXISTS source_times (sha TEXT PRIMARY KEY, modified_ns INTEGER NOT NULL)")
+            storage.initialize(conn, state / "intake.sqlite", _create_schema)
+            if observations is not None:
+                observations.update(dirs={}, files=[])
             dates_recorded = 0
             targets = dated_names(inbox, inbox_fd) if rename_generic else {}
             known = {remember(conn, original) for original in library_originals(vault, moved) if original.is_file()}
@@ -934,7 +942,7 @@ def scan(vault,inbox,legacy=None,settle_seconds=0,*,rename_generic=False,expecte
             present = set()
             settling = 0
             unsupported = []
-            for p, parent_fd in open_inbox_files(inbox, inbox_fd):
+            for p, parent_fd in open_inbox_files(inbox, inbox_fd, observations=observations):
                 name = p.name
                 try:
                     metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -943,6 +951,8 @@ def scan(vault,inbox,legacy=None,settle_seconds=0,*,rename_generic=False,expecte
                     if p.suffix.lower() not in SUPPORTED:
                         unsupported.append(str(p.relative_to(inbox)))
                         continue
+                    if observations is not None:
+                        observations["files"].append((p, _file_stamp(metadata)))
                     if time.time() - max(metadata.st_mtime, metadata.st_ctime) < settle_seconds:
                         settling += 1
                         continue

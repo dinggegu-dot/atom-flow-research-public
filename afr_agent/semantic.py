@@ -1,5 +1,5 @@
 """用已选定的隔离运行时（Codex 或 Antigravity）研读固定证据，一次深度萃取并经独立校读后签发。"""
-from collections import Counter
+from collections import Counter, OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date
 import fcntl
@@ -10,7 +10,7 @@ import re
 from dataclasses import dataclass
 from pathlib import Path
 import tempfile
-from threading import Event
+from threading import Event, Lock
 import time
 
 from . import codex, filing, locations, runtime
@@ -1155,11 +1155,65 @@ def stages(vault, identifier, approvals, items, draft=None, *, preserve_original
     return groups, review_summary
 
 
-def signed_plan(vault, identifier, evidence):
+_handoff = OrderedDict()
+_handoff_lock = Lock()
+
+
+def _receipt_stamp(path):
+    info = path.lstat()
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _verified_read(path, proof):
+    before = _receipt_stamp(path) if proof is not None else None
+    data = read_json(path)
+    if proof is not None:
+        if _receipt_stamp(path) != before:
+            raise RequestError("invalid_review_receipt")
+        proof[path.name] = before
+    return data
+
+
+def handoff_publication(vault, identifier, evidence, plan, proof):
+    """只为紧随签发的本机索引保留一次校验结果；MCP、模型和正式签发始终独立验原回执。"""
+    try:
+        publication = receipt(vault, identifier, "publication")
+        proof[publication.name] = _receipt_stamp(publication)
+        key = (vault.resolve(), identifier)
+        value = (time.monotonic(), fingerprint(evidence), proof, plan)
+        with _handoff_lock:
+            _handoff[key] = value
+            while len(_handoff) > 16:
+                _handoff.popitem(last=False)
+    except (OSError, RequestError):
+        pass  # 交接是可丢弃的优化，不能让已成功签发的文章重试。
+
+
+def take_publication(vault, identifier, folder, evidence):
+    with _handoff_lock:
+        cached = _handoff.pop((vault.resolve(), identifier), None)
+    if cached is None:
+        return None
+    at, evidence_hash, proof, plan = cached
+    if time.monotonic() - at > 120 or fingerprint(evidence) != evidence_hash:
+        return None
+    try:
+        if any(_receipt_stamp(inside(vault, f".afr/analysis/{identifier}/{name}")) != stamp
+               for name, stamp in proof.items()):
+            return None
+        rel = folder.relative_to(vault)
+        if all(inside(vault, rel / name).is_file() for name in ("文章白板.canvas", "完整阅读.md")):
+            return plan
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def signed_plan(vault, identifier, evidence, *, proof=None):
     path = receipt(vault, identifier, "review")
     if not path.is_file():
         raise RequestError("review_required")
-    signed = read_json(path)
+    signed = _verified_read(path, proof)
     plan, reviews = signed.get("plan"), signed.get("reviews")
     if (not isinstance(plan, dict) or not isinstance(reviews, list)
             or signed.get("version") != REVIEW_VERSION or plan.get("sha256") != identifier
@@ -1175,7 +1229,7 @@ def signed_plan(vault, identifier, evidence):
         approval_path = receipt(vault, identifier, "human_approval")
         if not approval_path.is_file():
             raise RequestError("invalid_review_receipt")
-        approval = read_json(approval_path)
+        approval = _verified_read(approval_path, proof)
         if (approval.get("version") != 1 or approval.get("confirmed") is not True
                 or approval.get("sha256") != identifier
                 or approval.get("evidence_sha256") != signed.get("evidence_sha256")
@@ -1206,7 +1260,7 @@ def signed_plan(vault, identifier, evidence):
                 or reviewed.get("groups_sha256") != fingerprint(covered)
                 or reviewed.get("evidence_sha256") != fingerprint(items)):
             raise RequestError("invalid_review_receipt")
-        reviewer = read_json(receipt(vault, identifier, f"{first}-{last}-{contract}-{role}"))
+        reviewer = _verified_read(receipt(vault, identifier, f"{first}-{last}-{contract}-{role}"), proof)
         if (reviewer.get("role") != role or reviewer.get("state") != "completed"
                 or reviewer.get("harness") not in ALLOWED_HARNESSES
                 or reviewer.get("input_sha256") != fingerprint({"evidence": items, "groups": covered})

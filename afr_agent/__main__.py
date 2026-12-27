@@ -169,7 +169,7 @@ def main():
             ) as jobs:
                 view_error = None
                 try:
-                    knowledge.refresh_views(vault)
+                    knowledge.refresh_on_startup(vault)
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     view_error = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
                 last = dashboard_state = None

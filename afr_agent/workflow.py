@@ -10,10 +10,10 @@ import re
 import sqlite3
 import stat
 import tempfile
-from threading import Event
+from threading import Event, local
 import time
 
-from . import entities, locations, runtime, semantic, storage
+from . import entities, intake, locations, runtime, semantic, storage
 from .intake import (SUPPORTED, InboxChanged, check_inbox_identity, check_intake_roots, digest,
                      exclusive_json, inbox_files, inbox_identity, inside, library_originals,
                      private_json, scan, source_bytes)
@@ -86,8 +86,18 @@ def resolve_knowledge_workers(value=None):
 def database(vault):
     state = inside(vault, ".afr")
     state.mkdir(exist_ok=True)
-    db = storage.connect(inside(vault, ".afr/workflow.sqlite"))
-    db.row_factory = sqlite3.Row
+    path = inside(vault, ".afr/workflow.sqlite")
+    db = storage.connect(path)
+    try:
+        db.row_factory = sqlite3.Row
+        storage.initialize(db, path, _create_schema)
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def _create_schema(db):
     db.execute("""CREATE TABLE IF NOT EXISTS workflow (
         sha256 TEXT PRIMARY KEY, folder TEXT NOT NULL, admitted INTEGER NOT NULL,
         phase TEXT NOT NULL DEFAULT 'admitted', error TEXT,
@@ -124,7 +134,6 @@ def database(vault):
     if "detail" not in columns:
         db.execute("ALTER TABLE workflow_events ADD COLUMN detail TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS workflow_events_scope ON workflow_events(kind,scope,id)")
-    return db
 
 
 def status(vault):
@@ -863,14 +872,17 @@ class WatchJobs:
         self._next_retry = None
         self.breaker = RuntimeCircuitBreaker()
         self.stopping = Event()
+        self.idle = None
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
         self.stopping.set()
-        self._article_pool.shutdown(cancel_futures=True)
-        self._knowledge_pool.shutdown(cancel_futures=True)
+        try:
+            self._article_pool.shutdown(cancel_futures=True)
+        finally:
+            self._knowledge_pool.shutdown(cancel_futures=True)
 
     def _active_total(self):
         running_kb = len(self._knowledge_lanes) + (1 if self._knowledge is not None and not self._knowledge.done() else 0)
@@ -984,6 +996,20 @@ class WatchJobs:
                     self._knowledge = None
                 if not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
                     return
+                # 没有获准的新来源和到期批次时，不再不断启动空任务占住监听器。
+                if db is not None and not self.articles:
+                    config = runtime.ensure(runtime_config)
+                    allowed = semantic.approved_versions(
+                        approvals, destination=config.required_destinations(runtime.KNOWLEDGE_ROLES))
+                    pending = db.execute(
+                        "SELECT next_at,error,attempts FROM knowledge_batches WHERE state IN ('working','pending')"
+                    ).fetchall()
+                    due = any(row["attempts"] < retry_limit_for(row["error"]) and row["next_at"] <= now
+                              for row in pending)
+                    if not due and not (allowed and any(sha in allowed for sha, in db.execute(
+                            "SELECT w.sha256 FROM workflow w LEFT JOIN knowledge_sources s USING (sha256) "
+                            "WHERE w.phase='ready' AND s.sha256 IS NULL"))):
+                        return
                 if knowledge_mode != "batch":
                     self._knowledge = self._knowledge_pool.submit(
                         _knowledge_worker, vault, approvals, runtime_config, knowledge_mode,
@@ -1067,6 +1093,9 @@ def _maybe_refresh_fast_outputs(vault, db, errors):
                 prev = json.loads(stamp_path.read_text(encoding="utf-8"))
                 if (prev.get("schema") == "afr50-outputs-v4"
                         and prev.get("signed_articles") == len(ready_shas)
+                        and prev.get("signed_hash") == fast_index._version_hash(ready_shas)
+                        and prev.get("locations_sig") == fast_index._stat_sig(vault / locations.MANIFEST)
+                        and prev.get("taxonomy_sig") == fast_index._stat_sig(entities.shared_taxonomy_path())
                         and prev.get("ledger_sig") == ledger_sig):
                     return None
             except (OSError, ValueError):
@@ -1077,9 +1106,90 @@ def _maybe_refresh_fast_outputs(vault, db, errors):
         return None
 
 
+_last_cycle = local()
+
+
+def _stamp(path):
+    try:
+        return intake._file_stamp(os.stat(path, follow_symlinks=False))
+    except FileNotFoundError:
+        return None
+
+
+def _watch_inputs(vault, approvals, legacy_db):
+    paths = [vault / name for name in (
+        CONTROL_QUEUE_DIR, ".afr/automatic-baseline.json", locations.MANIFEST, ".afr/legacy-import-manifest.json",
+        "资料导入清单.json", ".afr/knowledge-summary/ledger.json", ".afr/knowledge-summary/views.dirty",
+    )]
+    paths.extend(p for p in (approvals, legacy_db, entities.shared_taxonomy_path()) if p is not None)
+    return tuple(_stamp(p) for p in paths)
+
+
+def _watch_outputs(vault):
+    # WAL 存在时数据库主文件时间可以保持不变。外部 retry/补录也必须唤醒。
+    return tuple(_stamp(vault / ".afr" / name) for name in (
+        "workflow.sqlite", "workflow.sqlite-wal", "intake.sqlite", "intake.sqlite-wal",
+        "search-index.sqlite", "outputs-refresh.json", "claims-outbox.sqlite",
+        "rotation-signals.sqlite", "tech-insights.sqlite", "events-outbox.sqlite",
+    ))
+
+
+def _busy(jobs):
+    return jobs is not None and (jobs.articles or jobs._knowledge is not None or jobs._knowledge_lanes
+                                 or jobs.stopping.is_set() or jobs.breaker.snapshot() is not None)
+
+
+def _idle_hit(snapshot, options, inputs, vault):
+    if (not snapshot or snapshot["options"] != options or snapshot["inputs"] != inputs
+            or snapshot["wake"] <= time.time() or snapshot["outputs"] != _watch_outputs(vault)):
+        return False
+    if any(_stamp(path) != stamp for path, stamp in snapshot["dirs"].items()):
+        return False
+    # 原地改写文件未必更新父目录时间。轮转探测投放文件，成本有界，不遍历资料档案。
+    files = snapshot["files"]
+    for _ in range(min(64, len(files))):
+        path, stamp = files[snapshot["cursor"]]
+        snapshot["cursor"] = (snapshot["cursor"] + 1) % len(files)
+        if _stamp(path) != stamp:
+            return False
+    return True
+
+
+def _next_work(db, jobs, approvals, runtime_config):
+    if db.execute("SELECT 1 FROM workflow w WHERE phase='ready' AND NOT EXISTS "
+                  "(SELECT 1 FROM domain_navigation_verified d WHERE d.sha256=w.sha256) LIMIT 1").fetchone():
+        return 0  # 缺失的领域索引可能由用户补回
+    due = [jobs._next_retry] if jobs is not None and jobs._next_retry is not None else []
+    for row in db.execute("SELECT next_at,attempts,error FROM workflow WHERE phase!='ready' "
+                          "UNION ALL SELECT next_at,attempts,error FROM knowledge_batches "
+                          "WHERE state IN ('working','pending')"):
+        if (row["error"] not in ARTICLE_NEEDS_RETRY and row["error"] != "local_only"
+                and row["attempts"] < retry_limit_for(row["error"])):
+            due.append(row["next_at"])
+    if jobs is None:
+        config = runtime.ensure(runtime_config)
+        allowed = semantic.approved_versions(
+            approvals, destination=config.required_destinations(runtime.KNOWLEDGE_ROLES))
+        if allowed and any(sha in allowed for sha, in db.execute(
+                "SELECT w.sha256 FROM workflow w LEFT JOIN knowledge_sources s USING (sha256) "
+                "WHERE phase='ready' AND s.sha256 IS NULL")):
+            return 0
+    return min(due, default=float("inf"))
+
+
 def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=False, new_articles=False,
           legacy_db=None, rename_generic=False, jobs=None, runtime_config=None, knowledge_mode="batch",
           article_workers=None, auto_rebind_device=False):
+    holder = jobs if jobs is not None else _last_cycle
+    options = (vault, inbox, approvals, settle_seconds, preserve_original, new_articles, legacy_db,
+               rename_generic, runtime_config, knowledge_mode, article_workers, auto_rebind_device)
+    inputs = _watch_inputs(vault, approvals, legacy_db)
+    snapshot = getattr(holder, "idle", None)
+    if not _busy(jobs) and _idle_hit(snapshot, options, inputs, vault):
+        return dict(snapshot["result"])
+    holder.idle = None
+    observed = {}
+    started = time.time_ns()
     binding = None
     historical = frozenset()
     warning = None
@@ -1089,7 +1199,7 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
         except BaselineError as exc:
             warning = {"code": str(exc), "mode": "local_intake_only"}
     try:
-        scan_options = dict(legacy=legacy_db, settle_seconds=settle_seconds,
+        scan_options = dict(legacy=legacy_db, settle_seconds=settle_seconds, observations=observed,
                             rename_generic=rename_generic and warning is None, expected_inbox=binding)
         collected = scan(vault, inbox, **scan_options)
         if binding is not None and collected["added"] and collected["settling"]:
@@ -1186,7 +1296,16 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             if circuit is not None:
                 result["circuit"] = circuit
         _maybe_refresh_fast_outputs(vault, db, result["errors"])
-    return {**result, **status(vault)}
+        wake = _next_work(db, jobs, approvals, runtime_config) if not _busy(jobs) else 0
+    result.update(status(vault))
+    # 扫描/调度期间若有新文件、热指令或许可变更，不能用本轮旧结果盖过变更。
+    if (wake > time.time() and not _busy(jobs) and observed.get("dirs") and not result["settling"]
+            and not result["collected"] and not result["renamed"] and not result["errors"]
+            and all(stamp[3] < started for stamp in observed["dirs"].values())
+            and inputs == _watch_inputs(vault, options[2], legacy_db)):
+        holder.idle = dict(observed, options=options, inputs=inputs, outputs=_watch_outputs(vault),
+                           cursor=0, wake=wake, result=dict(result))
+    return result
 
 
 @contextlib.contextmanager

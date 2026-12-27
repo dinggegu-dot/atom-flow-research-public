@@ -1945,7 +1945,36 @@ def _remember_equivalent_canvases(vault, state, previous):
             state["projections"][relative] = digest(current)
 
 
-def refresh_views(vault, *, source_dates_changed=False, force=False, selected=None):
+def refresh_on_startup(vault):
+    """只在完整发布且没有待处理标记时记住签名。异常中断保留重试机会。"""
+    ledger = inside(vault, f"{STATE}/ledger.json")
+    if not ledger.is_file():
+        return
+    marker = inside(vault, f"{STATE}/views.signature")
+    dirty = inside(vault, f"{STATE}/views.dirty")
+    try:
+        previous = source_bytes(marker)
+    except FileNotFoundError:
+        previous = None
+    templates = [Path(__file__), Path(anchor_views.__file__), Path(reading_canvas.__file__)]
+    revision = [VIEW_REVISION, *(digest(p.read_bytes()) for p in templates)]
+
+    def signature():
+        info = ledger.stat()
+        return _json_bytes([revision, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+
+    before = signature()
+    if previous == before and not dirty.exists():
+        return
+    def remember(state):
+        if (not dirty.exists() and not state.get("topic_view_pending") and not state.get("pending_topic_moves")
+                and not any("pending" in x for x in state.get("markdown_boundaries", {}).values())):
+            storage.write_projection(marker, previous, signature())
+
+    return refresh_views(vault, force=True, _on_published=remember)
+
+
+def refresh_views(vault, *, source_dates_changed=False, force=False, selected=None, _on_published=None):
     """启动监听器时用本机证据更新历史展示，保留用户手写内容。"""
     path = inside(vault, f"{STATE}/ledger.json")
     if not path.is_file():
@@ -1985,7 +2014,10 @@ def refresh_views(vault, *, source_dates_changed=False, force=False, selected=No
                 event["published_at"] = publications[sha]
         if selected is None:
             state["view_revision"] = VIEW_REVISION
-        return _publish(vault, path, state, previous, selected=selected)
+        protected = _publish(vault, path, state, previous, selected=selected)
+        if _on_published is not None and not protected:
+            _on_published(state)
+        return protected
 
 
 def _scope(version_ids, new_version_ids):

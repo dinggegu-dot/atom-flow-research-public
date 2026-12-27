@@ -385,7 +385,7 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         else:
             blocked += 1
         start = moments.get("article_started")
-        wait = (_duration(row["admitted"], now) + "（仍在排队）" if status == "排队中"
+        wait = (f"自{_clock(row['admitted'])}起（仍在排队）" if status == "排队中"
                 else _duration(row["admitted"], start))
         preview_note = ""
         if row["phase"] != "ready":
@@ -549,9 +549,7 @@ def refresh(vault, *, active=(), warning=None, circuit=None, unsupported=()):
                 if previous is None:
                     prefix, _, previous_suffix = knowledge._generated_markdown(original)
                     suffix = prefix + previous_suffix
-                    backup = inside(vault, ".afr/reading-home-legacy.md")
-                    if not backup.exists():
-                        _write_projection(backup, None, original)
+                    # 不在库内创建历史副本。旧版正文仅在边界验证成功后合并。
         current = {"bytes": len(content), "sha256": digest(content)}
         prefixes = [current, previous] if previous else [current]
         # 先登记新旧两个可核验版本，写作中断后可从任一版本继续。

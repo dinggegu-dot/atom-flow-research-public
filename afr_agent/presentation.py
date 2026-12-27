@@ -270,7 +270,7 @@ def _archive_columns_board(evidence, groups, preview, *, palette, root_color, es
     return {"nodes": nodes, "edges": edges}
 
 
-def evidence_for(vault, identifier):
+def evidence_for(vault, identifier, *, mapping=None):
     if not re.fullmatch(r"[0-9a-f]{64}",identifier):
         raise RequestError("invalid_request")
     db=inside(vault,".afr/intake.sqlite")
@@ -280,7 +280,7 @@ def evidence_for(vault, identifier):
         row=conn.execute("SELECT a.folder,r.evidence,r.reading FROM articles a JOIN receipts r ON r.sha=a.sha WHERE a.sha=?",(identifier,)).fetchone()
     if not row:
         raise RequestError("not_found")
-    moved = locations.load(vault)
+    moved = locations.load(vault) if mapping is None else mapping
     actual = locations.resolve(row[0], moved)
     path = inside(vault, actual)
     raw = source_bytes(inside(vault, actual + "/证据索引.json"))
@@ -529,10 +529,11 @@ def write_fast_preview(vault, identifier):
 
 
 def _publish_reviewed(vault, identifier):
-    from .semantic import missing_card_bodies, receipt, signed_plan
+    from .semantic import handoff_publication, missing_card_bodies, receipt, signed_plan
 
     folder, evidence = evidence_for(vault, identifier)
-    plan = signed_plan(vault, identifier, evidence)
+    proof = {}
+    plan = signed_plan(vault, identifier, evidence, proof=proof)
     groups = plan["groups"]
     if list(missing_card_bodies(groups)):
         raise RequestError("review_requires_human")
@@ -602,6 +603,7 @@ def _publish_reviewed(vault, identifier):
             _write_projection(canvas, canvas_bytes, json.dumps(content, ensure_ascii=False, indent=2).encode())
         exclusive_json(receipt(vault, identifier, "publication"),
                        {"sha256": identifier, "plan_sha256": plan["plan_sha256"], "state": "published"})
+        handoff_publication(vault, identifier, evidence, plan, proof)
         # 正式签发后原子清理快速预览草稿
         try:
             (folder / PREVIEW_FILENAME).unlink(missing_ok=True)
