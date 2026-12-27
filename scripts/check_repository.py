@@ -25,7 +25,7 @@ ASSETS = {
 }
 FORBIDDEN_FILE = re.compile(
     r"(?:^|/)(?:\.afr|\.obsidian|columns_content|markdown_exports|\.bak)(?:/|$)"
-    r"|(?:^|/)(?:\.env(?:\..*)?|workbench_bundle\.json|user_notes\.json|"
+    r"|(?:^|/)(?:\.env(?:\..*)?|\.git-credentials|\.netrc|id_(?:rsa|dsa|ed25519|ecdsa)|workbench_bundle\.json|user_notes\.json|"
     r"(?:approvals?|mcp-search-policy|model-policy|model-secrets|credentials)(?:[-.].*)?\.json)$"
     r"|\.(?:sqlite3?|db|bak)(?:[-./]|$)|\.(?:pem|p12|key|pdf|docx|pptx|zip|pyc)$", re.I)
 RULES = {
@@ -35,13 +35,18 @@ RULES = {
     "密钥": re.compile(r"gh[pousr]_[a-zA-Z0-9]{20,}|github_pat_[\w-]{22,}|sk-(?:proj-|svcacct-)?[\w-]{16,}"
                      r"|AKIA[A-Z0-9]{16}|AIza[0-9A-Za-z_-]{30,}|-----BEGIN (?:[A-Z0-9]+ )*PRIVATE KEY-----"
                      r"|eyJ[\w-]{12,}\.[\w-]{8,}\.[\w-]{8,}"),
-    "凭据": re.compile(r"""\bbearer +[a-z0-9._~+/-]{13,}|\b(?:set-)?cookie["']?\s*[:=]\s*["']?[\w.-]+="""
+    "凭据": re.compile(r"""\bbearer +[a-z0-9._~+/-]{13,}|\b(?:set-)?cookie["']?\s*[:=]\s*["']?(?:[\w.-]+=|[\w.+/~-]{10,})"""
+                     r"""|\bauthorization["']?\s*[:=]\s*["']?(?:basic|token)\s+[\w./+~-]{8,}"""
                      r"""|(?:^|[\s"'])(?:(?:access|refresh|auth|api|client|github|openai|db|aws)[_-])?"""
                      r"""(?:token|password|api[_-]?key|secret|authorization)["']?\s*[:=]\s*"""
                      r"""["']?[\w./+~-]{10,}|https?://[^\s/:]+:[^/\s]+@""", re.I),
 }
-EXAMPLES = {"docs/examples/approvals-antigravity.example.json",
-            "docs/examples/approvals-multi-provider.example.json", "docs/examples/mcp-search-policy.example.json"}
+EXAMPLES = {
+    "docs/examples/approvals-antigravity.example.json": "40e574fb5784889f8ccc75aa11704df9d6e5652f5ecffcfb950ffc646811142e",
+    "docs/examples/approvals-multi-provider.example.json": "29a48d72f68eb84ce2a0988ad819aaed10b06e136617488de8d2946d439c2584",
+    "docs/examples/mcp-search-policy.example.json": "d8a5d11ff6b4421a46943554f5e9e457c3b022492c6aa11cf3abedb58dfb0821",
+}
+UNICODE_ESCAPE = re.compile(r"\\+(?:u([0-9a-fA-F]{4})|x([0-9a-fA-F]{2}))")
 
 
 def git(*args, data=None):
@@ -52,31 +57,38 @@ def normalize(value):
     return unicodedata.normalize("NFKC", value).casefold()
 
 
-def signatures(bundle, deny_list):
+def signatures(bundle, deny_list, ledger=None):
     """外部私有词表与 v2 基线仅驻内存，不将词、标题、路径或哈希写回仓库。"""
     terms = set()
     if deny_list:
         terms.update(line.strip() for line in Path(deny_list).read_text().splitlines() if line.strip())
+    def collect(value):
+        if isinstance(value, dict):
+            if value.get("article_title"):
+                terms.add(value["article_title"])
+            for child in value.values():
+                collect(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect(child)
+        elif isinstance(value, str) and len(value) >= 24 and re.search(r"[\u4e00-\u9fff]", value):
+            # 段落中间摘抄也要命中，跳过通用的路径、链接前缀。
+            if not value.startswith(("obsidian:", "资料档案/", "知识总结/")):
+                terms.update(value[i:i+24] for i in range(0, len(value)-23, 12))
+                terms.add(value[-24:])
+
     if bundle:
         data = json.loads(Path(bundle).read_bytes())
         terms.add(data["meta"]["vault_name"])
-        for ev in data["evidence_store"].values():
-            if ev.get("article_title"):
-                terms.add(ev["article_title"])
-        def collect(value):
-            if isinstance(value, dict):
-                for child in value.values():
-                    collect(child)
-            elif isinstance(value, list):
-                for child in value:
-                    collect(child)
-            elif isinstance(value, str) and len(value) >= 24 and re.search(r"[\u4e00-\u9fff]", value):
-                # 段落中间摘抄也要命中，跳过通用的路径、链接前缀。
-                if not value.startswith(("obsidian:", "资料档案/", "知识总结/")):
-                    terms.update(value[i:i+24] for i in range(0, len(value)-23, 12))
-                    terms.add(value[-24:])
+        if not isinstance(data["evidence_store"], dict):
+            raise ValueError("invalid bundle")
         for key in ("columns", "daily_edition", "evidence_store"):
             collect(data.get(key))
+    if ledger:
+        topics = json.loads(Path(ledger).read_bytes())["topics"]
+        if not isinstance(topics, dict):
+            raise ValueError("invalid ledger")
+        collect(topics)
     result = defaultdict(set)
     n = min([6, *(len(normalize(s)) for s in terms if s)])
     for term in terms:
@@ -88,7 +100,10 @@ def signatures(bundle, deny_list):
 
 def matches(line, terms):
     n, lookup = terms
-    clean = unquote(line.replace(r"\/", "/"))
+    clean = unquote(line)
+    if "\\" in clean:
+        clean = UNICODE_ESCAPE.sub(lambda m: chr(int(m[1] or m[2], 16)), clean).replace(r"\/", "/")
+    clean = unicodedata.normalize("NFKC", clean)
     for label, pattern in RULES.items():
         if pattern.search(clean):
             yield label
@@ -102,7 +117,8 @@ def matches(line, terms):
 
 def scan(name, data, terms):
     file = Path(name)
-    if name not in EXAMPLES and FORBIDDEN_FILE.search(name):
+    example = name in EXAMPLES and hashlib.sha256(data).hexdigest() == EXAMPLES[name]
+    if not example and FORBIDDEN_FILE.search(unicodedata.normalize("NFKC", name)):
         yield 1, "禁止入库的文件"
     if file.parent == Path("docs/assets") and ASSETS.get(file.name) == hashlib.sha256(data).hexdigest():
         return
@@ -118,7 +134,7 @@ def scan(name, data, terms):
             compile(data, name, "exec", dont_inherit=True)
         except (SyntaxError, ValueError) as error:
             yield getattr(error, "lineno", None) or 1, "Python 语法错误"
-    if file.suffix == ".json" and name not in EXAMPLES:
+    if file.suffix.lower() == ".json" and not example:
         try:
             obj = json.loads(text)
         except ValueError:
@@ -164,10 +180,11 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--history", help="另查提交区间的全部历史快照和提交说明，例如 origin/main..HEAD")
     parser.add_argument("--private-bundle", default=os.getenv("AFR_PRIVACY_BUNDLE"), help="本机 v2 包，仅在内存生成匹配词")
+    parser.add_argument("--private-ledger", default=os.getenv("AFR_PRIVACY_LEDGER"), help="本机知识账本，仅在内存核对标题和正文")
     parser.add_argument("--deny-list", default=os.getenv("AFR_PRIVACY_TERMS"), help="库外补充特征词，每行一条")
     args = parser.parse_args()
     os.chdir(git("rev-parse", "--show-toplevel").decode().strip())
-    terms = signatures(args.private_bundle, args.deny_list)
+    terms = signatures(args.private_bundle, args.deny_list, args.private_ledger)
     failures = set()
     seen = set()
     revisions = []
@@ -191,11 +208,11 @@ def main():
             if (name, mode, oid) in seen:
                 continue
             seen.add((name, mode, oid))
-            if mode not in ("100644", "100755"):
-                failures.add((source, name, 1, "链接或子模块"))
-                continue
             if list(matches(name, terms)):
                 failures.add((source, "<已隐去文件名>", 1, "敏感文件名"))
+                continue
+            if mode not in ("100644", "100755"):
+                failures.add((source, name, 1, "链接或子模块"))
                 continue
             pending[oid].append(name)
         for oid, data in blobs(pending):

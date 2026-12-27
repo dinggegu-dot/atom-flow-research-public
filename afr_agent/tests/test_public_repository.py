@@ -80,3 +80,33 @@ class PublicRepositoryTests(unittest.TestCase):
         self.assertNotIn(title, errors)
         self.save("# 私库示范")
         self.check(False, "--private-bundle", str(bundle))
+
+    def test_encoded_paths_opaque_credentials_and_locked_examples(self):
+        for value in ("／" + "Ｕｓｅｒｓ" + "／demo", r"\u002f" + "home" + r"\u002fdemo",
+                      "Cookie" + ": " + "s" * 30, "Authorization" + ": Basic " + "u"*24):
+            self.save("# " + value)
+            self.assertNotIn(value, self.check(False))
+        self.save("pass\n")
+        path = self.root / "docs/examples/approvals-antigravity.example.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(json.dumps({"destination": "Synthetic", "sha256": ["a"*64]}))
+        self.git("add", "--", str(path))
+        self.assertIn("禁止入库", self.check(False))
+
+    def test_private_ledger_unicode_escapes_and_sensitive_filename(self):
+        ledger = self.root.parent / "ledger.json"
+        title = "仅在本次反向测试内使用的合成归档"
+        quote = "为了确认原文中间的连续片段也能命中，设置一份只供反向测试使用的合成样本。"
+        ledger.write_text(json.dumps({"topics": {"k-fixture": {"events": [{"article_title": title, "quote": quote}]}}}))
+        for value in (json.dumps(title), quote[-24:]):
+            self.save("# " + value)
+            errors = self.check(False, "--private-ledger", str(ledger))
+            self.assertIn("本地私有特征", errors)
+            self.assertNotIn(value, errors)
+        self.save("pass\n")
+        link = self.root / title
+        link.symlink_to(self.path)
+        self.git("add", link.name)
+        errors = self.check(False, "--private-ledger", str(ledger))
+        self.assertIn("敏感文件名", errors)
+        self.assertNotIn(title, errors)
