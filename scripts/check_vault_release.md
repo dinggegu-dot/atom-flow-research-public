@@ -20,4 +20,6 @@ python3.11 -B scripts/check_vault_release.py \
 
 链接扫描遍历可见的 Markdown、Canvas 和 Base，解析 Obsidian 内部链接、相对路径、库内完整路径和 Obsidian 打开链接，检查 Markdown 标题、块 ID、Canvas 节点及 PDF 页码片段格式。它不读取 PDF 页数，也不作 Obsidian 实点验收。旧入口检查同时覆盖已退役文件与 Obsidian 工作区。
 
+普通 Markdown 中指向本地 `.md`、`.canvas`、`.base` 的行内链接及引用式定义也纳入检查。检查器只在所选库内定位目标，不访问外部网址或库外文件。归档原件自带的相对链接可能依赖原来的目录。发现这类问题时保留原件，使用同一版本的检查器对照库外恢复点，区分原有缺链和本次新增缺链。知识账本若留有未完成的归并记录，先按[原方案续跑](../afr_agent/README.md#归并旧主题时遇到手改或中断)，再验收。
+
 JSON 的 `existing_link_issues` 记录在同一文件、同一链接上沿用的缺链，`new_link_issues` 记录此次才出现的缺链，`resolved_link_issues` 记录仍在库内且缺链已消失的历史页面。未提供基线时，当前缺链均计入 `new_link_issues`。有结构检查失败或新的缺链时退出码为 1。

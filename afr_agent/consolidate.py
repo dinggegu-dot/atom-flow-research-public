@@ -2,27 +2,103 @@
 
 from collections import defaultdict
 import fcntl
-import json
 from pathlib import Path
 
-from . import anchor_views, dashboard, fast_index, knowledge, legacy_mcp, semantic
+from . import anchor_views, dashboard, fast_index, knowledge, legacy_mcp, semantic, storage, vault_links
 from .intake import digest, inside, source_bytes
 from .library import RequestError
 
 
-def _extract_free_note(path: Path) -> str:
-    """提取现有知识主题 Markdown 文件中 `## 自由笔记` 后的手写正文。"""
-    if not path.is_file():
-        return ""
-    try:
-        text = path.read_text(encoding="utf-8")
-    except (OSError, UnicodeError):
-        return ""
-    marker = "## 自由笔记"
-    if marker not in text:
-        return ""
-    tail = text.split(marker, 1)[1].strip()
-    return tail
+_FREE_NOTE = "\n## 自由笔记\n".encode()
+
+
+def _projection_path(vault, relative):
+    # 即使旧账本的路径有误，清理范围也不能越出知识总结目录。
+    if relative == anchor_views.BRIEF_PATH:
+        return inside(vault, relative)
+    path = Path(relative)
+    if (not relative.startswith(knowledge.ROOT + "/") or ".." in path.parts
+            or path.as_posix() != relative or path.suffix not in {".md", ".canvas", ".base"}):
+        raise RequestError("invalid_path")
+    return inside(vault, relative)
+
+
+def _plan_migration(vault, state, destinations, topic_notes):
+    """核对整批来源与目标。任一旧文件有无法交接的手改时，连同它引用的旧文件一起保留。"""
+    tracked = state["projections"]
+    ready, notes, protected = {}, {}, []
+    for rel in sorted(set(tracked) | destinations | topic_notes.keys()):
+        if rel not in destinations and not rel.startswith(knowledge.ROOT + "/"):
+            continue
+        try:
+            path = _projection_path(vault, rel)
+            if rel not in tracked:
+                if path.exists():
+                    protected.append(rel)
+                continue
+            try:
+                raw = source_bytes(path)
+            except FileNotFoundError:
+                if rel in destinations:
+                    protected.append(rel)
+                continue
+            actual = digest(raw)
+            if rel.endswith(".md"):
+                prefix, _, suffix = knowledge._checked_markdown(raw, state, rel)
+                if rel not in destinations:
+                    if prefix or (suffix and not suffix.startswith(_FREE_NOTE)):
+                        raise RequestError("user_edit_conflict")
+                    body = suffix[len(_FREE_NOTE):]
+                    if body:
+                        if rel not in topic_notes:
+                            raise RequestError("user_edit_conflict")
+                        notes[rel] = len(body)
+            elif actual != tracked[rel]:
+                # 结构合法并不能证明白板内容、坐标与生成时一致。
+                raise RequestError("user_edit_conflict")
+            if rel not in destinations:
+                ready[rel] = actual
+        except (OSError, RequestError):
+            protected.append(rel)
+    return ready, notes, protected
+
+
+def _referenced_old_paths(vault, candidates, *, previous=None, moves=None):
+    """首遍只查保留的手写区与外部引用。新视图发布后，再按实际文档核验一次。"""
+    if not candidates:
+        return []
+    lookup = vault_links.Vault(vault, cache=False)
+    retiring = {vault_links.normalized(rel): rel for rel in candidates}
+    managed = {vault_links.normalized(rel): rel for rel in previous["projections"]} if previous else {}
+    blocked = set()
+    for rel in lookup.documents:
+        key = vault_links.normalized(rel)
+        try:
+            if key in managed:
+                if not rel.endswith(".md"):
+                    continue
+                prefix, _, suffix = knowledge._checked_markdown(
+                    source_bytes(_projection_path(vault, rel)), previous, managed[key])
+                links = vault_links.refs((prefix + b"\n" + suffix).decode("utf-8"))
+            elif key in retiring:
+                continue
+            else:
+                links = lookup.document_refs(rel)
+            for raw in links:
+                target, _, error = lookup.locate(rel, raw)
+                if error:
+                    continue
+                retiring_path = retiring.get(vault_links.normalized(target))
+                if retiring_path:
+                    blocked.add(retiring_path)
+                elif moves and managed.get(key) in moves:
+                    # 自由笔记原样搬迁后，相对链接仍需指向原件，不能改写用户的链接。
+                    if lookup.locate(moves[managed[key]], raw)[0] != target:
+                        blocked.add(rel)
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            # 文件不可读时无法证明引用安全，不自动移除它可能依赖的旧入口。
+            blocked.add(rel)
+    return sorted(blocked)
 
 
 def _dedupe_events(raw_events):
@@ -195,56 +271,280 @@ def validate_plan(ledger_topics: dict, plan: dict):
 
 
 def _cleanup_old_projections(vault: Path, old_projections: dict, state: dict):
-    """安全移除由 AFR 登记生成的旧版知识投影文件（跳过正文被用户改动的受保护文件），并清理空目录。"""
-    removed = 0
-    skipped = []
-    keep_root_files = {knowledge.INDEX, knowledge.OVERVIEW}
-    knowledge_root = inside(vault, knowledge.ROOT)
-
-    for rel, expected_sha in list(old_projections.items()):
-        if rel in keep_root_files or not rel.startswith(f"{knowledge.ROOT}/"):
-            continue
-        target = inside(vault, rel)
-        if not target.is_file():
+    """仅清理已交接且与预检时逐字节一致的旧文件。先全批复核，移除前再次检查。"""
+    root = inside(vault, knowledge.ROOT)
+    targets, skipped = {}, []
+    for rel, expected in old_projections.items():
+        if rel in (knowledge.INDEX, knowledge.OVERVIEW) or not rel.startswith(knowledge.ROOT + "/"):
             continue
         try:
-            raw = source_bytes(target)
+            target = _projection_path(vault, rel)
+            if rel in state["projections"] or digest(source_bytes(target)) != expected:
+                skipped.append(rel)
+            else:
+                targets[rel] = target
+        except FileNotFoundError:
+            # 上一次清理可能已移走该份，仍需检查剩余文件。
+            continue
+        except (OSError, RequestError):
+            skipped.append(rel)
+    if skipped:
+        return 0, skipped
+
+    removed = 0
+    for rel, target in targets.items():
+        try:
+            if digest(source_bytes(_projection_path(vault, rel))) != old_projections[rel]:
+                skipped.append(rel)
+                continue
+            target.unlink()
+            removed += 1
         except (OSError, RequestError):
             skipped.append(rel)
             continue
-        is_tracked_match = digest(raw) == expected_sha
-        if not is_tracked_match and rel.endswith(".md"):
+        for folder in target.parents:
+            if folder == root:
+                break
             try:
-                knowledge._checked_markdown(raw, state, rel)
-                is_tracked_match = True
-            except RequestError:
-                if not _extract_free_note(target):
-                    is_tracked_match = True
-        elif not is_tracked_match and rel.endswith(".canvas"):
-            if knowledge._canvas_by_id(raw) is not None:
-                is_tracked_match = True
-        if not is_tracked_match:
-            skipped.append(rel)
-            continue
-        try:
-            target.unlink()
-            removed += 1
-        except OSError:
-            skipped.append(rel)
-
-    # 清理知识总结下的空旧文件夹
-    if knowledge_root.is_dir():
-        dirs = sorted((p for p in knowledge_root.rglob("*") if p.is_dir()), key=lambda p: len(p.parts), reverse=True)
-        for d in dirs:
-            try:
-                d.rmdir()
+                folder.rmdir()
             except OSError:
-                pass
+                break
     return removed, skipped
 
 
+def _prepare_consolidation(vault, state, plan):
+    old_topics = state.get("topics") or {}
+    validate_plan(old_topics, plan)
+
+    # 1. 记录原笔记去向，手写区内容在核验正文边界后按字节读取。
+    old_path_map = knowledge._topic_path_map(old_topics, state=state)
+    old_notes = {knowledge._topic_paths(tid, old_path_map, state=state)[0]: tid for tid in old_topics}
+
+    # 2. 按方案构建新的 topics、merged_into、archived_topics。
+    new_topics = {}
+    merged_into = dict(state.get("merged_into") or {})
+    archived_topics = dict(state.get("archived_topics") or {})
+    legacy_by_anchor_key = defaultdict(list)
+
+    for leg in plan.get("legacy_archive") or ():
+        target_key = (leg.get("merge_into_key") or "").strip()
+        if target_key:
+            legacy_by_anchor_key[target_key].append(leg)
+
+    color_cursor = 0
+    for anchor in plan.get("anchors") or ():
+        key = anchor["key"]
+        primary_id = anchor["primary_topic_id"]
+        primary = old_topics[primary_id]
+        member_ids = [primary_id, *(anchor.get("merge_topic_ids") or ())]
+        ext_specs = list(anchor.get("extensions") or ())
+        legacy_legs = legacy_by_anchor_key.get(key, [])
+
+        raw_events = []
+        member_topics = []
+        for tid in member_ids:
+            t = old_topics[tid]
+            member_topics.append(t)
+            raw_events.extend(t.get("events") or ())
+            if tid != primary_id:
+                merged_into[tid] = primary_id
+
+        extensions_meta = []
+        for ext in ext_specs:
+            etid = ext["topic_id"]
+            elabel = ext["label"].strip()
+            et = old_topics[etid]
+            member_topics.append(et)
+            merged_into[etid] = primary_id
+            tagged_evs = []
+            for ev in et.get("events") or ():
+                ev_copy = dict(ev)
+                if not (ev_copy.get("extension_label") or "").strip():
+                    ev_copy["extension_label"] = elabel
+                tagged_evs.append(ev_copy)
+            raw_events.extend(tagged_evs)
+            newest_day = anchor_views.topic_latest_dates(et)[0]
+            ext_summary = (et.get("main_judgment") or "").strip()
+            if not ext_summary and tagged_evs:
+                ext_summary = knowledge._headline(max(tagged_evs, key=anchor_views._event_sort_key_desc))
+            extensions_meta.append({
+                "id": "ext-" + semantic.fingerprint([primary_id, elabel])[:12],
+                "label": elabel,
+                "summary": knowledge._short(ext_summary, 110),
+                "event_ids": [e["id"] for e in tagged_evs],
+                "source_topic_ids": [etid],
+                "updated_at": newest_day,
+            })
+
+        for leg in legacy_legs:
+            ltid = leg["topic_id"]
+            lt = old_topics[ltid]
+            raw_events.extend(lt.get("events") or ())
+            merged_into[ltid] = primary_id
+            archived_topics[ltid] = {
+                "title": knowledge._title(lt),
+                "category": knowledge._category(lt),
+                "event_count": len(lt.get("events") or ()),
+                "merged_into": primary_id,
+                "disposition": leg.get("disposition") or "有效证据并入对应核心母题",
+            }
+
+        deduped_events = _dedupe_events(raw_events)
+        # 清理 extensions_meta 中因去重消失的事件 ID
+        valid_ids = {e["id"] for e in deduped_events}
+        for em in extensions_meta:
+            em["event_ids"] = [eid for eid in em["event_ids"] if eid in valid_ids]
+
+        summary_fields = _pick_summary_fields(member_topics, anchor, deduped_events)
+        new_topic = {
+            "object": anchor["object"].strip(),
+            "dimension": anchor["dimension"].strip(),
+            "short_title": anchor["short_title"].strip(),
+            "category": anchor["category"],
+            "tier": anchor.get("tier") or "anchor",
+            "color_index": color_cursor,
+            "native_reading": True,
+            "events": deduped_events,
+            **summary_fields,
+        }
+        if anchor.get("chain_nodes"):
+            new_topic["chain_nodes"] = list(anchor["chain_nodes"])
+        if extensions_meta:
+            new_topic["extensions"] = extensions_meta
+        if anchor.get("parent_topic_id"):
+            new_topic["parent_topic_id"] = anchor["parent_topic_id"]
+        new_topics[primary_id] = new_topic
+        color_cursor += 1
+
+    # 处理单篇观察池个案
+    for obs in plan.get("observations") or ():
+        otid = obs["topic_id"]
+        ot = dict(old_topics[otid])
+        ot["short_title"] = (obs.get("short_title") or anchor_views.short_title(ot, knowledge_mod=knowledge)).strip()
+        ot["tier"] = "observation"
+        ot["color_index"] = color_cursor
+        ot["events"] = _dedupe_events(ot.get("events") or ())
+        if obs.get("category") in knowledge.CATEGORIES:
+            ot["category"] = obs["category"]
+        new_topics[otid] = ot
+        color_cursor += 1
+
+    # 处理纯归档（无合并目标）的旧版「· 材料进展」壳子
+    for leg in plan.get("legacy_archive") or ():
+        if (leg.get("merge_into_key") or "").strip():
+            continue
+        ltid = leg["topic_id"]
+        lt = old_topics[ltid]
+        archived_topics[ltid] = {
+            "title": knowledge._title(lt),
+            "category": knowledge._category(lt),
+            "event_count": len(lt.get("events") or ()),
+            "merged_into": "",
+            "disposition": leg.get("disposition") or "早期杂糅壳子归档（原件保留在资料档案）",
+        }
+
+    # 传递闭包：确保历史 merged_into 全部指向当前活跃主题 ID
+    for old_id in list(merged_into):
+        cur = merged_into[old_id]
+        visited = {old_id}
+        while cur in merged_into and cur not in visited:
+            visited.add(cur)
+            cur = merged_into[cur]
+        merged_into[old_id] = cur
+
+    # 3. 在内存核对全部新旧去向。共享路径沿用原来的手写区和白板摘要。
+    old_projections = state["projections"]
+    old_bounds = state.get("markdown_boundaries", {})
+    updated = dict(state, view_mode=anchor_views.VIEW_MODE, view_revision=knowledge.VIEW_REVISION,
+                   topics=new_topics, merged_into=merged_into, archived_topics=archived_topics)
+    destinations = set(knowledge._projections(vault, new_topics, state=updated))
+    if old_topics and not destinations:
+        return None, [knowledge.INDEX]
+    destinations.update({knowledge.INDEX, knowledge.OVERVIEW} & old_projections.keys())
+    ready, notes, conflicts = _plan_migration(vault, state, destinations, old_notes)
+
+    new_path_map = knowledge._topic_path_map(new_topics, state=updated)
+    transfers = defaultdict(list)
+    for rel, size in notes.items():
+        tid = old_notes[rel]
+        target_id = merged_into.get(tid, tid)
+        if target_id in new_topics:
+            dest, _ = knowledge._topic_paths(target_id, new_path_map, state=updated)
+        else:
+            dest = anchor_views.LEGACY_ARCHIVE_NOTE
+        if dest not in destinations:
+            conflicts.append(rel)
+        else:
+            transfers[dest].append((rel, knowledge._title(old_topics[tid]), size))
+    moves = {src: dest for dest, entries in transfers.items() for src, _, _ in entries}
+    conflicts = conflicts or _referenced_old_paths(vault, ready, previous=state, moves=moves)
+    if conflicts:
+        return None, conflicts
+
+    # 清理前的检查点只记原件摘要、路径与字节长度，不把手写正文写进知识账本。
+    updated["projections"] = {k: v for k, v in old_projections.items() if k in destinations}
+    updated["markdown_boundaries"] = {k: v for k, v in old_bounds.items() if k in destinations}
+    updated.pop("topic_view_pending", None)
+    updated.pop("pending_topic_moves", None)
+    updated["pending_consolidation"] = {
+        "plan": semantic.fingerprint(plan), "before": len(old_topics), "ready": ready,
+        "destinations": sorted(destinations), "transfers": dict(transfers),
+    }
+    return updated, []
+
+
+def _transfer_notes(vault, state, pending):
+    delivered = {}
+    for rel, entries in pending["transfers"].items():
+        target = _projection_path(vault, rel)
+        current = source_bytes(target)
+        _, _, suffix = knowledge._checked_markdown(current, state, rel)
+        if not suffix.startswith(_FREE_NOTE):
+            return [rel]
+        parts = []
+        for source, title, size in entries:
+            raw = source_bytes(_projection_path(vault, source))
+            if digest(raw) != pending["ready"][source] or not 0 < size <= len(raw):
+                return [source]
+            parts.append(f"\n### 迁移自：{title}\n\n".encode() + raw[-size:] + b"\n")
+        # 原子替换后、确认前中断，重试时复用上次已成功写入的完整片段。
+        extra = b"".join(parts)
+        result = current if extra in suffix else current + extra
+        storage.write_projection(target, current, result)
+        if source_bytes(target) != result:
+            return [rel]
+        delivered[rel] = {"bytes": len(extra), "sha256": digest(extra)}
+    pending["delivered"] = delivered
+    return []
+
+
+def _confirmed(vault, state, rel, receipt):
+    """只核对已交接的手写片段，允许读者在中断后前后续写。"""
+    try:
+        raw = source_bytes(_projection_path(vault, rel))
+        _, _, suffix = knowledge._checked_markdown(raw, state, rel)
+    except (OSError, RequestError):
+        return False
+    marker = "\n### 迁移自：".encode()
+    start = suffix.find(marker)
+    while start >= 0:
+        if digest(suffix[start:start + receipt["bytes"]]) == receipt["sha256"]:
+            return True
+        start = suffix.find(marker, start + len(marker))
+    return False
+
+
+def _protected(before, state, paths, removed=0):
+    pending = state.get("pending_consolidation", {})
+    restored = sum(map(len, pending["transfers"].values())) if "delivered" in pending else 0
+    return {"state": "protected", "before_topics": before, "after_topics": len(state["topics"]),
+            "pending": bool(pending), "removed_old_files": removed,
+            "skipped_old_files": paths, "restored_free_notes": restored, "protected_paths": paths,
+            "dashboard": None, "outputs": None}
+
+
 def run(vault: Path, plan: dict, *, rebuild_outputs: bool = True, refresh_home: bool = True) -> dict:
-    """按校验后的蓝图执行无损账本归并、旧投影清理、新视图重绘与手写自由笔记无损迁移。"""
+    """先核对原件与去向，再发布、复制手写区并清理旧文件。中断后用原方案接续。"""
     vault = Path(vault).resolve()
     ledger_path = inside(vault, f"{knowledge.STATE}/ledger.json")
     lock_path = inside(vault, f"{knowledge.STATE}/lock")
@@ -253,209 +553,40 @@ def run(vault: Path, plan: dict, *, rebuild_outputs: bool = True, refresh_home: 
     with lock_path.open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         state = knowledge._state(ledger_path)
-        old_topics = state.get("topics") or {}
-        validate_plan(old_topics, plan)
+        if "pending_consolidation" not in state:
+            updated, conflicts = _prepare_consolidation(vault, state, plan)
+            if conflicts:
+                return _protected(len(state["topics"]), state, conflicts)
+            state = updated
+            knowledge._save(ledger_path, state)
+        pending = state["pending_consolidation"]
+        if pending["plan"] != semantic.fingerprint(plan):
+            raise RequestError("consolidation_plan_mismatch")
+        before, ready = pending["before"], pending["ready"]
 
-        # 1. 在改动任何文件前，收集所有现有主题 Markdown 的手写「自由笔记」内容。
-        old_path_map = knowledge._topic_path_map(old_topics, state=state)
-        old_free_notes = {}
-        for tid in old_topics:
-            note_rel, _ = knowledge._topic_paths(tid, old_path_map, state=state)
-            note_text = _extract_free_note(inside(vault, note_rel))
-            if note_text:
-                old_free_notes[tid] = (knowledge._title(old_topics[tid]), note_text)
+        # 4. 发布并交接手写区。原件在目标确认前一直保留，允许用原方案续跑。
+        if "delivered" not in pending:
+            protected = knowledge._publish(vault, ledger_path, state)
+            missing = set(pending["destinations"]) - state["projections"].keys()
+            conflicts = sorted(set(protected) | missing) or _transfer_notes(vault, state, pending)
+            if conflicts:
+                return _protected(before, state, conflicts)
+            knowledge._save(ledger_path, state)
 
-        # 2. 按方案构建新的 topics、merged_into、archived_topics。
-        anchor_by_key = {}
-        new_topics = {}
-        merged_into = dict(state.get("merged_into") or {})
-        archived_topics = dict(state.get("archived_topics") or {})
-        legacy_by_anchor_key = defaultdict(list)
-        migrated_free_notes = defaultdict(list)
-
-        for leg in plan.get("legacy_archive") or ():
-            target_key = (leg.get("merge_into_key") or "").strip()
-            if target_key:
-                legacy_by_anchor_key[target_key].append(leg)
-
-        color_cursor = 0
-        for anchor in plan.get("anchors") or ():
-            key = anchor["key"]
-            primary_id = anchor["primary_topic_id"]
-            anchor_by_key[key] = primary_id
-            primary = old_topics[primary_id]
-            member_ids = [primary_id, *(anchor.get("merge_topic_ids") or ())]
-            ext_specs = list(anchor.get("extensions") or ())
-            legacy_legs = legacy_by_anchor_key.get(key, [])
-
-            raw_events = []
-            member_topics = []
-            for tid in member_ids:
-                t = old_topics[tid]
-                member_topics.append(t)
-                raw_events.extend(t.get("events") or ())
-                if tid != primary_id:
-                    merged_into[tid] = primary_id
-                if tid in old_free_notes:
-                    migrated_free_notes[primary_id].append(old_free_notes[tid])
-
-            extensions_meta = []
-            for ext in ext_specs:
-                etid = ext["topic_id"]
-                elabel = ext["label"].strip()
-                et = old_topics[etid]
-                member_topics.append(et)
-                merged_into[etid] = primary_id
-                if etid in old_free_notes:
-                    migrated_free_notes[primary_id].append(old_free_notes[etid])
-                tagged_evs = []
-                for ev in et.get("events") or ():
-                    ev_copy = dict(ev)
-                    if not (ev_copy.get("extension_label") or "").strip():
-                        ev_copy["extension_label"] = elabel
-                    tagged_evs.append(ev_copy)
-                raw_events.extend(tagged_evs)
-                newest_day = anchor_views.topic_latest_dates(et)[0]
-                ext_summary = (et.get("main_judgment") or "").strip()
-                if not ext_summary and tagged_evs:
-                    ext_summary = knowledge._headline(max(tagged_evs, key=anchor_views._event_sort_key_desc))
-                extensions_meta.append({
-                    "id": "ext-" + semantic.fingerprint([primary_id, elabel])[:12],
-                    "label": elabel,
-                    "summary": knowledge._short(ext_summary, 110),
-                    "event_ids": [e["id"] for e in tagged_evs],
-                    "source_topic_ids": [etid],
-                    "updated_at": newest_day,
-                })
-
-            for leg in legacy_legs:
-                ltid = leg["topic_id"]
-                lt = old_topics[ltid]
-                raw_events.extend(lt.get("events") or ())
-                merged_into[ltid] = primary_id
-                if ltid in old_free_notes:
-                    migrated_free_notes[primary_id].append(old_free_notes[ltid])
-                archived_topics[ltid] = {
-                    "title": knowledge._title(lt),
-                    "category": knowledge._category(lt),
-                    "event_count": len(lt.get("events") or ()),
-                    "merged_into": primary_id,
-                    "disposition": leg.get("disposition") or "有效证据并入对应核心母题",
-                }
-
-            deduped_events = _dedupe_events(raw_events)
-            # 清理 extensions_meta 中因去重消失的事件 ID
-            valid_ids = {e["id"] for e in deduped_events}
-            for em in extensions_meta:
-                em["event_ids"] = [eid for eid in em["event_ids"] if eid in valid_ids]
-
-            summary_fields = _pick_summary_fields(member_topics, anchor, deduped_events)
-            new_topic = {
-                "object": anchor["object"].strip(),
-                "dimension": anchor["dimension"].strip(),
-                "short_title": anchor["short_title"].strip(),
-                "category": anchor["category"],
-                "tier": anchor.get("tier") or "anchor",
-                "color_index": color_cursor,
-                "native_reading": True,
-                "events": deduped_events,
-                **summary_fields,
-            }
-            if anchor.get("chain_nodes"):
-                new_topic["chain_nodes"] = list(anchor["chain_nodes"])
-            if extensions_meta:
-                new_topic["extensions"] = extensions_meta
-            if anchor.get("parent_topic_id"):
-                new_topic["parent_topic_id"] = anchor["parent_topic_id"]
-            new_topics[primary_id] = new_topic
-            color_cursor += 1
-
-        # 处理单篇观察池个案
-        for obs in plan.get("observations") or ():
-            otid = obs["topic_id"]
-            ot = dict(old_topics[otid])
-            ot["short_title"] = (obs.get("short_title") or anchor_views.short_title(ot, knowledge_mod=knowledge)).strip()
-            ot["tier"] = "observation"
-            ot["color_index"] = color_cursor
-            ot["events"] = _dedupe_events(ot.get("events") or ())
-            if obs.get("category") in knowledge.CATEGORIES:
-                ot["category"] = obs["category"]
-            new_topics[otid] = ot
-            if otid in old_free_notes:
-                migrated_free_notes["__OBSERVATION__"].append(old_free_notes[otid])
-            color_cursor += 1
-
-        # 处理纯归档（无合并目标）的旧版「· 材料进展」壳子
-        for leg in plan.get("legacy_archive") or ():
-            if (leg.get("merge_into_key") or "").strip():
-                continue
-            ltid = leg["topic_id"]
-            lt = old_topics[ltid]
-            archived_topics[ltid] = {
-                "title": knowledge._title(lt),
-                "category": knowledge._category(lt),
-                "event_count": len(lt.get("events") or ()),
-                "merged_into": "",
-                "disposition": leg.get("disposition") or "早期杂糅壳子归档（原件保留在资料档案）",
-            }
-            if ltid in old_free_notes:
-                migrated_free_notes["__LEGACY__"].append(old_free_notes[ltid])
-
-        # 传递闭包：确保历史 merged_into 全部指向当前活跃主题 ID
-        for old_id in list(merged_into):
-            cur = merged_into[old_id]
-            visited = {old_id}
-            while cur in merged_into and cur not in visited:
-                visited.add(cur)
-                cur = merged_into[cur]
-            merged_into[old_id] = cur
-
-        # 3. 安全清理旧版套娃投影与数千张碎白板，保留 INDEX/OVERVIEW 跟踪以便无缝平滑升级。
-        old_projections = dict(state.get("projections") or {})
-        removed_files, skipped_files = _cleanup_old_projections(vault, old_projections, state)
-
-        state["view_mode"] = anchor_views.VIEW_MODE
-        state["view_revision"] = knowledge.VIEW_REVISION
-        state["topics"] = new_topics
-        state["merged_into"] = merged_into
-        state["archived_topics"] = archived_topics
-        state["projections"] = {
-            k: v for k, v in old_projections.items()
-            if k in (knowledge.INDEX, knowledge.OVERVIEW)
-        }
-        old_bounds = state.get("markdown_boundaries") or {}
-        state["markdown_boundaries"] = {
-            k: v for k, v in old_bounds.items()
-            if k == knowledge.INDEX
-        }
-        state.pop("topic_view_pending", None)
-        state.pop("pending_topic_moves", None)
+        # 5. 按新视图与已确认的目标文件检查所有引用，再逐份核对旧件摘要。
+        conflicts = _referenced_old_paths(vault, ready)
+        for rel, receipt in pending["delivered"].items():
+            if not _confirmed(vault, state, rel, receipt):
+                conflicts.append(rel)
+        if conflicts:
+            return _protected(before, state, conflicts)
+        removed_files, skipped_files = _cleanup_old_projections(vault, ready, state)
+        if skipped_files:
+            return _protected(before, state, skipped_files, removed_files)
+        restored_notes = sum(len(entries) for entries in pending["transfers"].values())
+        del state["pending_consolidation"]
         knowledge._save(ledger_path, state)
-
-        # 4. 全量重绘新视图（母题短名 .md + _白板/*.canvas + 分类总表 + 00_知识动态简报 + .base 看板）。
-        protected = knowledge._publish(vault, ledger_path, state)
-
-        # 5. 无损回填迁移过来的手写自由笔记（写在 `## 自由笔记` 之后，永久受边界保护）。
-        new_path_map = knowledge._topic_path_map(state["topics"], state=state)
-        restored_notes = 0
-        for dest_key, entries in migrated_free_notes.items():
-            if dest_key == "__OBSERVATION__":
-                rel_dest = anchor_views.OBSERVATION_NOTE
-            elif dest_key == "__LEGACY__":
-                rel_dest = anchor_views.LEGACY_ARCHIVE_NOTE
-            else:
-                rel_dest, _ = knowledge._topic_paths(dest_key, new_path_map, state=state)
-            target = inside(vault, rel_dest)
-            if not target.is_file():
-                continue
-            current_txt = target.read_text(encoding="utf-8")
-            appended = []
-            for src_title, body in entries:
-                if body not in current_txt:
-                    appended.append(f"\n### 迁移自：{src_title}\n\n{body}\n")
-            if appended:
-                target.write_text(current_txt.rstrip() + "\n" + "".join(appended), encoding="utf-8")
-                restored_notes += len(appended)
+        new_topics = state["topics"]
 
     # 6. 释放知识锁后，联动刷新阅读首页白板与 FTS5 / 六路金融出箱。
     dashboard_result = None
@@ -477,17 +608,18 @@ def run(vault: Path, plan: dict, *, rebuild_outputs: bool = True, refresh_home: 
     obs_count = sum(1 for t in new_topics.values() if anchor_views.is_observation(t))
     total_events = sum(len(t.get("events", ())) for t in new_topics.values())
     return {
-        "before_topics": len(old_topics),
+        "state": "consolidated",
+        "before_topics": before,
         "after_topics": len(new_topics),
         "anchor_topics": anchor_count,
         "observation_topics": obs_count,
-        "archived_legacy_topics": len(archived_topics),
-        "merged_aliases": len(merged_into),
+        "archived_legacy_topics": len(state["archived_topics"]),
+        "merged_aliases": len(state["merged_into"]),
         "total_events_preserved": total_events,
         "removed_old_files": removed_files,
         "skipped_old_files": skipped_files,
         "restored_free_notes": restored_notes,
-        "protected_paths": protected,
+        "protected_paths": [],
         "dashboard": dashboard_result,
         "outputs": outputs_result,
     }

@@ -263,6 +263,9 @@ def main():
             from . import consolidate
             plan_data = json.loads(args.plan.expanduser().resolve().read_text(encoding="utf-8"))
             data = consolidate.run(vault, plan_data, rebuild_outputs=not args.skip_outputs)
+            if data.get("state") == "protected":
+                print(json.dumps(dict(data, version=1, ok=False, error="user_edit_conflict"), ensure_ascii=False))
+                return 2
         elif args.action == "refresh-outputs":
             from . import fast_index, legacy_mcp
             legacy = legacy_mcp.load(vault)
