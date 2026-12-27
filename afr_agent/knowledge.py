@@ -24,6 +24,7 @@ ROOT = "知识总结"
 INDEX = f"{ROOT}/知识总结索引.md"
 OVERVIEW = f"{ROOT}/知识总结总白板.canvas"
 STATE = ".afr/knowledge-summary"
+VIEWS_DIRTY = f"{STATE}/views.dirty"
 STANDARD = Path(__file__).with_name("KNOWLEDGE-SUMMARY-STANDARD.md")
 CONTRACT = "knowledge-summary-v1"
 APPLICATION_REVISION = "resolve-evidence-card-and-preserve-canvas-v2"
@@ -1860,6 +1861,25 @@ def _migrate_topic_paths(vault, path, state, moves):
 
 
 def _publish(vault, path, state, previous=None, *, selected=None, categories=()):
+    dirty = inside(vault, VIEWS_DIRTY)
+    try:
+        dirty.touch(exist_ok=False)
+    except FileExistsError:
+        # 上一轮可能只发布了一部分，续跑须覆盖所有既有视图。
+        selected = None
+    marker = dirty.stat()
+    protected = _publish_projections(vault, path, state, previous, selected=selected, categories=categories)
+    try:
+        current = dirty.stat()
+        if (current.st_ino, current.st_mtime_ns, current.st_ctime_ns) == (
+                marker.st_ino, marker.st_mtime_ns, marker.st_ctime_ns):
+            dirty.unlink()
+    except FileNotFoundError:
+        pass
+    return protected
+
+
+def _publish_projections(vault, path, state, previous=None, *, selected=None, categories=()):
     previous = previous or {}
     anchor_mode = anchor_views.is_anchor_mode(state)
     moves = {} if anchor_mode else _legacy_projection_moves(state)
@@ -1945,13 +1965,13 @@ def _remember_equivalent_canvases(vault, state, previous):
             state["projections"][relative] = digest(current)
 
 
-def refresh_on_startup(vault):
+def refresh_on_startup(vault, *, nonblocking=False):
     """只在完整发布且没有待处理标记时记住签名。异常中断保留重试机会。"""
     ledger = inside(vault, f"{STATE}/ledger.json")
     if not ledger.is_file():
         return
     marker = inside(vault, f"{STATE}/views.signature")
-    dirty = inside(vault, f"{STATE}/views.dirty")
+    dirty = inside(vault, VIEWS_DIRTY)
     try:
         previous = source_bytes(marker)
     except FileNotFoundError:
@@ -1971,17 +1991,18 @@ def refresh_on_startup(vault):
                 and not any("pending" in x for x in state.get("markdown_boundaries", {}).values())):
             storage.write_projection(marker, previous, signature())
 
-    return refresh_views(vault, force=True, _on_published=remember)
+    return refresh_views(vault, force=True, nonblocking=nonblocking, _on_published=remember)
 
 
-def refresh_views(vault, *, source_dates_changed=False, force=False, selected=None, _on_published=None):
+def refresh_views(vault, *, source_dates_changed=False, force=False, selected=None, nonblocking=False,
+                  _on_published=None):
     """启动监听器时用本机证据更新历史展示，保留用户手写内容。"""
     path = inside(vault, f"{STATE}/ledger.json")
     if not path.is_file():
         return
     with inside(vault, f"{STATE}/lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if source_dates_changed else 0))
+            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if source_dates_changed or nonblocking else 0))
         except BlockingIOError:
             # 正在处理的知识批次发布时也会读取已核验的原件修改时间。
             return

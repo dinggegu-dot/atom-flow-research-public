@@ -1189,20 +1189,22 @@ def handoff_publication(vault, identifier, evidence, plan, proof):
         pass  # 交接是可丢弃的优化，不能让已成功签发的文章重试。
 
 
-def take_publication(vault, identifier, folder, evidence):
+def take_publication(vault, identifier, folder, evidence, *, proof=None):
     with _handoff_lock:
         cached = _handoff.pop((vault.resolve(), identifier), None)
     if cached is None:
         return None
-    at, evidence_hash, proof, plan = cached
+    at, evidence_hash, cached_proof, plan = cached
     if time.monotonic() - at > 120 or fingerprint(evidence) != evidence_hash:
         return None
     try:
         if any(_receipt_stamp(inside(vault, f".afr/analysis/{identifier}/{name}")) != stamp
-               for name, stamp in proof.items()):
+               for name, stamp in cached_proof.items()):
             return None
         rel = folder.relative_to(vault)
         if all(inside(vault, rel / name).is_file() for name in ("文章白板.canvas", "完整阅读.md")):
+            if proof is not None:
+                proof.update(cached_proof)
             return plan
     except (OSError, ValueError):
         pass
@@ -1293,17 +1295,17 @@ def publication_paths(vault, identifier, folder, *, publication=None, mapping=No
     return resolved
 
 
-def reviewed_plan(vault, identifier, *, source=None):
+def reviewed_plan(vault, identifier, *, source=None, proof=None):
     """跨篇使用已完成发表的固定校读版本，避免把手改当成模型签发。"""
     folder, evidence = source if source is not None else evidence_for(vault, identifier)
     path = receipt(vault, identifier, "publication")
     if not path.is_file():
         raise RequestError("review_required")
-    publication = read_json(path)
+    publication = _verified_read(path, proof)
     paths = publication_paths(vault, identifier, evidence["folder"], publication=publication)
     if not all(inside(vault, name).is_file() for name in paths.values()):
         raise RequestError("review_required")
-    plan = signed_plan(vault, identifier, evidence)
+    plan = signed_plan(vault, identifier, evidence, proof=proof)
     actual = {key: value for key, value in publication.items() if key != "paths"}
     if actual != {"sha256": identifier, "plan_sha256": plan["plan_sha256"], "state": "published"}:
         raise RequestError("invalid_review_receipt")
@@ -1396,11 +1398,11 @@ def save_targeted_hints(vault, identifier, hints):
     staged = None
     try:
         with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+            staged = Path(tmp.name)
             os.fchmod(tmp.fileno(), 0o600)
             tmp.write(payload)
             tmp.flush()
             os.fsync(tmp.fileno())
-            staged = Path(tmp.name)
         os.replace(staged, path)
     except OSError:
         if staged is not None:

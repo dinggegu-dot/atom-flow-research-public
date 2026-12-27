@@ -4,9 +4,7 @@ import colorsys
 import contextlib
 import fcntl
 import math
-import os
 import sqlite3
-import tempfile
 import json
 from pathlib import Path
 import re
@@ -513,17 +511,9 @@ def write_fast_preview(vault, identifier):
 
     target = folder / PREVIEW_FILENAME
     content = ("\n".join(lines) + "\n").encode("utf-8")
-    staged = None
     try:
-        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
-            tmp.write(content)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            staged = Path(tmp.name)
-        os.replace(staged, target)
-    except OSError:
-        if staged is not None:
-            staged.unlink(missing_ok=True)
+        storage.write_projection(target, None, content)
+    except (OSError, RequestError):
         return None
     return target.relative_to(Path(vault).resolve()).as_posix()
 
@@ -590,12 +580,7 @@ def _publish_reviewed(vault, identifier):
                 raise RequestError("user_edit_conflict")
         project(vault, canvas, content, {reading.relative_to(vault).as_posix(): text})
         if not reading.exists():
-            with tempfile.NamedTemporaryFile(dir=folder,delete=False) as tmp:
-                tmp.write(text.encode()); tmp.flush(); os.fsync(tmp.fileno())
-            try:
-                os.link(tmp.name,reading)
-            finally:
-                Path(tmp.name).unlink()
+            storage.write_projection(reading, None, text.encode("utf-8"))
         if canvas_bytes is None:
             exclusive_json(canvas,content)
         elif saved_canvas != content:

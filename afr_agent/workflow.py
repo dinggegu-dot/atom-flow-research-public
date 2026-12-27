@@ -1057,13 +1057,15 @@ class WatchJobs:
 
     def wait(self, seconds):
         futures = list(self.articles)
-        if self._knowledge is not None and not self._knowledge.done():
+        if self._knowledge is not None:
             futures.append(self._knowledge)
-        futures.extend(f for f in self._knowledge_lanes if not f.done())
+        futures.extend(self._knowledge_lanes)
         if self.articles or self._knowledge_lanes or self._next_retry is not None:
             seconds = min(seconds, 3)
         if len(self.articles) < self.article_workers and self._next_retry is not None:
             seconds = min(seconds, max(0, self._next_retry - time.time()))
+        if self.idle is not None:
+            seconds = min(seconds, max(0, self.idle["wake"] - time.time()))
         if futures:
             wait(futures, timeout=seconds, return_when=FIRST_COMPLETED)
         else:
@@ -1083,20 +1085,18 @@ def _maybe_refresh_fast_outputs(vault, db, errors):
             return None
         ledger_sig = fast_index._stat_sig(inside(vault, f"{knowledge.STATE}/ledger.json"))
         stamp_path = inside(vault, fast_index.OUTPUTS_STAMP_PATH)
-        if (stamp_path.is_file()
-                and inside(vault, fast_index.INDEX_PATH).is_file()
-                and inside(vault, fast_index.ROTATION_OUTBOX_PATH).is_file()
-                and inside(vault, fast_index.CLAIMS_OUTBOX_PATH).is_file()
-                and inside(vault, fast_index.TECH_OUTBOX_PATH).is_file()
-                and inside(vault, fast_index.EVENTS_OUTBOX_PATH).is_file()):
+        if stamp_path.is_file():
             try:
                 prev = json.loads(stamp_path.read_text(encoding="utf-8"))
-                if (prev.get("schema") == "afr50-outputs-v4"
+                database_sigs = fast_index.output_database_signatures(vault)
+                if (fast_index.OUTPUTS_STAMP_VERSION == prev.get("schema")
                         and prev.get("signed_articles") == len(ready_shas)
                         and prev.get("signed_hash") == fast_index._version_hash(ready_shas)
                         and prev.get("locations_sig") == fast_index._stat_sig(vault / locations.MANIFEST)
                         and prev.get("taxonomy_sig") == fast_index._stat_sig(entities.shared_taxonomy_path())
-                        and prev.get("ledger_sig") == ledger_sig):
+                        and prev.get("ledger_sig") == ledger_sig
+                        and "missing" not in database_sigs.values()
+                        and prev.get("database_sigs") == database_sigs):
                     return None
             except (OSError, ValueError):
                 pass
@@ -1127,11 +1127,11 @@ def _watch_inputs(vault, approvals, legacy_db):
 
 def _watch_outputs(vault):
     # WAL 存在时数据库主文件时间可以保持不变。外部 retry/补录也必须唤醒。
-    return tuple(_stamp(vault / ".afr" / name) for name in (
-        "workflow.sqlite", "workflow.sqlite-wal", "intake.sqlite", "intake.sqlite-wal",
-        "search-index.sqlite", "outputs-refresh.json", "claims-outbox.sqlite",
-        "rotation-signals.sqlite", "tech-insights.sqlite", "events-outbox.sqlite",
-    ))
+    from . import fast_index
+
+    databases = (".afr/workflow.sqlite", ".afr/intake.sqlite", ".afr/columns.sqlite", *fast_index.OUTPUT_DATABASES)
+    return (_stamp(vault / fast_index.OUTPUTS_STAMP_PATH),
+            *(_stamp(vault / (name + suffix)) for name in databases for suffix in ("", "-wal")))
 
 
 def _busy(jobs):
@@ -1238,6 +1238,7 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             except Exception:
                 pass
     now = int(time.time())
+    views_pending = False
     with contextlib.closing(database(vault)) as db:
         with db:
             db.executemany("INSERT OR IGNORE INTO workflow (sha256,folder,admitted) VALUES (?,?,?)",
@@ -1295,6 +1296,17 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
                 circuit = None
             if circuit is not None:
                 result["circuit"] = circuit
+        if not _busy(jobs):
+            from . import knowledge
+
+            dirty = vault / knowledge.VIEWS_DIRTY
+            if _stamp(dirty) and _stamp(vault / knowledge.STATE / "ledger.json"):
+                try:
+                    knowledge.refresh_on_startup(vault, nonblocking=True)
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    code = str(exc) if isinstance(exc, RequestError) else "local_io_failed"
+                    result["errors"].append({"file": knowledge.OVERVIEW, "error": code})
+                views_pending = _stamp(dirty) is not None
         _maybe_refresh_fast_outputs(vault, db, result["errors"])
         if (vault / ".afr" / "columns.sqlite").exists():
             # 专栏是签发后的本机派生物。失败单独重试，绝不能回滚已签发文章。
@@ -1307,7 +1319,7 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     result.update(status(vault))
     # 扫描/调度期间若有新文件、热指令或许可变更，不能用本轮旧结果盖过变更。
     if (wake > time.time() and not _busy(jobs) and observed.get("dirs") and not result["settling"]
-            and not result["collected"] and not result["renamed"] and not result["errors"]
+            and not views_pending and not result["collected"] and not result["renamed"] and not result["errors"]
             and all(stamp[3] < started for stamp in observed["dirs"].values())
             and inputs == _watch_inputs(vault, options[2], legacy_db)):
         holder.idle = dict(observed, options=options, inputs=inputs, outputs=_watch_outputs(vault),
