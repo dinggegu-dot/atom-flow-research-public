@@ -105,6 +105,10 @@ def prepare(root):
     sample = event()
     sample["support_paths"] = [sample["source_path"].replace("^e3", "^e5")]
     index(single, [sample])
+    # 页面展示用合成页码。真实 PDF 的页码提取另由 test_genre_reading 独立验证。
+    with closing(storage.connect(single / fast_index.INDEX_PATH)) as db, db:
+        db.execute("INSERT INTO article_reading VALUES (?,?,?)",
+                   (sample["sha256"], "industrial_report", json.dumps({3: 42, 5: 43})))
     ledger(single, {"k-1": topic(sample)})
     columns.sync_columns(single)
     data = bundle()

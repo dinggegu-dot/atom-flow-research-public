@@ -3,6 +3,7 @@
 // 由 check_workbench_ui.py 分配端口。禁止访问非本次测试地址或复用个人浏览器资料。
 const {chromium} = require("playwright");
 const assert = require("node:assert/strict");
+const {execFileSync} = require("node:child_process");
 const ports = JSON.parse(process.argv[2]);
 for (const host of Object.values(ports)) assert.match(host, /^http:\/\/127\.0\.0\.1:\d+$/);
 
@@ -26,15 +27,28 @@ async function checks(p, context) {
     assert.deepEqual(excess, [], label);
   };
 
-  // 单独测量万篇投影。仅报告页面 JS 堆，与浏览器和渲染进程 RSS 区分。
-  await go("many", "#col1");
-  await wait(".depth-toggle");
+  // 只统计本次独立 Chrome 的渲染进程。浏览器空白页已有的 RSS 和页面堆分开报告。
+  const browserSession = await context.browser().newBrowserCDPSession();
   const cdp = await context.newCDPSession(p);
   const heap = async label => {
     const h = await cdp.send("Runtime.getHeapUsage");
-    console.log(label, {jsHeapBytes: h.usedSize, embedderHeapBytes: h.embedderHeapUsedSize});
-    assert(h.usedSize < 50000000);
+    const {processInfo} = await browserSession.send("SystemInfo.getProcessInfo");
+    const ids = processInfo.filter(r => r.type === "renderer").map(r => r.id);
+    const rendererRssKiB = {};
+    if (ids.length && ["darwin", "linux"].includes(process.platform)) {
+      const rows = execFileSync("ps", ["-o", "pid=,rss=", "-p", ids.join(",")], {encoding: "utf8"});
+      for (const row of rows.trim().split("\n")) {
+        const [pid, rss] = row.trim().split(/\s+/).map(Number);
+        if (ids.includes(pid)) rendererRssKiB[pid] = rss;
+      }
+    }
+    console.log(label, JSON.stringify({jsHeapBytes: h.usedSize, embedderHeapBytes: h.embedderHeapUsedSize,
+      rendererRssKiB, ...await cdp.send("Memory.getDOMCounters")}));
+    assert(h.usedSize + (h.embedderHeapUsedSize || 0) < 50000000);
   };
+  await heap("空白页");
+  await go("many", "#col1");
+  await wait(".depth-toggle");
   const bs = await p.evaluate(async () => {
     const body = await (await fetch("/api/bootstrap")).text();
     return {articles: JSON.parse(body).coverage.articles, bytes: new TextEncoder().encode(body).length};
@@ -57,7 +71,15 @@ async function checks(p, context) {
   await wait(".search-hit");
   await heap("大库检索");
   await p.keyboard.press("Escape");
+  await click(".depth-toggle");
+  await click('[data-route="col3"]');
+  await p.waitForFunction(() => document.querySelector("h1")?.innerText === "宏观与市场");
+  await click('[data-route="col1"]');
+  await p.waitForFunction(() => document.querySelector("h1")?.innerText === "技术与产业落地");
+  await cdp.send("HeapProfiler.collectGarbage");
+  await heap("切栏并回收后");
   await cdp.detach();
+  await browserSession.detach();
 
   await go("empty");
   assert.equal(await p.locator(".rail-col-btn:disabled").count(), 5);
@@ -66,8 +88,10 @@ async function checks(p, context) {
   await click(".cite-mark");
   await wait(".passage-line.is-anchor");
   assert.equal(await p.locator(".passage-line").count(), 5);
+  await p.getByText("固定原文 · 第 3 段 · PDF 第 42 页", {exact: true}).waitFor();
   await byText("第 5 段");
   await p.waitForFunction(() => document.querySelector(".passage-line.is-anchor")?.innerText.includes("¶ 5"));
+  await p.getByText("固定原文 · 第 5 段 · PDF 第 43 页", {exact: true}).waitFor();
   await p.keyboard.press("Escape");
   await wait(".passage-line.is-anchor");
   await p.keyboard.press("Escape");
