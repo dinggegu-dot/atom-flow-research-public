@@ -21,7 +21,8 @@ def books(vault):
 def full_scope(db, versions):
     if versions is None:
         return True
-    if get(db, "partial_import"):
+    baseline = columns.baseline_scope(db)
+    if baseline is None or not baseline <= versions:
         return False
     return all(sha in versions for (sha,) in db.execute(
         "SELECT sha256 FROM clause_scope UNION SELECT sha256 FROM indexed_versions"))

@@ -7,7 +7,7 @@ import json
 import re
 import uuid
 
-from . import column_sources, column_views, fast_index, reading_search
+from . import column_sources, column_views, columns, fast_index, reading_search
 from .reading_store import (BOOKS, ID, INDEX, NOTES, batches, encode, placeholders, reader,
                             require, signed_articles, tables, writer)
 
@@ -135,6 +135,10 @@ def _scope(vault, ids, hashes):
     required = set(hashes)
     with reader(vault, BOOKS) as db:
         if ids and "source_items" in tables(db):
+            baseline = columns.baseline_scope(db)
+            if baseline is None:
+                return None
+            required.update(baseline)
             for group in batches(ids):
                 required.update(r[0] for r in db.execute(f"""SELECT DISTINCT sha256 FROM clause_scope WHERE clause_id IN
                     (SELECT clause_id FROM source_items WHERE source_id IN ({placeholders(group)}))""", group))
@@ -188,6 +192,8 @@ def deep_dive(vault, nid, *, versions=None, synthesize=False, permission=None):
     if selected and not counts["历史原文"]:
         # 在事务外等模型。旧请求不能覆盖用户的后续编辑或更新的特刊。
         required = _scope(vault, ids, hashes)
+        if not required:
+            return dossier(vault, nid, versions=versions)
         events = [dict(id=i["id"], claim=i["text"][:500], relation=i.get("relation"), date=i.get("date"),
                        estimate=i.get("estimate"), to_verify=i.get("to_verify")) for i in selected]
         patch, status = permission.revise(vault, required, "", [], events, question=note["title"])

@@ -52,6 +52,31 @@ class ColumnsAudit(unittest.TestCase):
             self.assertEqual(result["model"], {"revised": 1})
             model.assert_called_once()
 
+    def test_later_article_cannot_fill_a_missing_original_version(self):
+        data = bundle()
+        data["meta"]["authorized_articles"] = 6
+        data["columns"][0]["chapters"][0]["paragraphs"][0]["text"] += PRIVATE
+        topics = self.imported(data)
+        versions = {sha(i) for i in range(1, 7)}
+        self.assertEqual(views.bootstrap(self.vault, versions)["columns"], [])
+        topics["k-1"]["events"].append(self.dissent)
+        ledger(self.vault, topics)
+        with patch("afr_agent.codex.run_structured", return_value=MODEL_PATCH) as model:
+            result = columns.sync_columns(self.vault, policy(self.root, versions))
+            model.assert_not_called()
+            self.assertEqual(result["model"], {"incomplete_scope": 1})
+            self.assertFalse(result["baseline_sources_complete"])
+        self.assertEqual(views.bootstrap(self.vault, versions)["columns"], [])
+        self.assertNotIn(PRIVATE, json.dumps(reading_search.search(self.vault, PRIVATE, versions=versions),
+                                            ensure_ascii=False))
+        self.assertIn(PRIVATE, views.column(self.vault, "col1")["chapters"][0]["paragraphs"][0]["text"])
+        note = reading_notes.save(self.vault, {"title": "云沚"})
+        with patch("afr_agent.codex.run_structured", return_value=MODEL_PATCH) as model:
+            dossier = reading_notes.deep_dive(self.vault, note["note_id"], synthesize=True,
+                                              permission=columns.Permission(policy(self.root, versions)))
+            model.assert_not_called()
+            self.assertEqual(dossier["model"], "not_permitted")
+
     def test_complete_import_can_withdraw_below_original_coverage(self):
         topics = self.imported()
         removed = topics.pop("k-5")["events"][0]

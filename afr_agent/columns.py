@@ -20,6 +20,18 @@ def _fingerprint(vault):
             fast_index._stat_sig(local_path(vault, INDEX))]
 
 
+def baseline_scope(db):
+    """导入时的来源单独核对。新稿、后续撤回或同名替换均不能补足首版的许可缺口。"""
+    if get(db, "partial_import"):
+        return None
+    if not get(db, "bundle_digest"):
+        return set()
+    versions = set(get(db, "bundle_scope") or ())
+    if not versions or len(versions) < get(db, "declared", {}).get("articles", 0):
+        return None
+    return versions
+
+
 def coverage(db):
     """分别核对映射与主归属，不把佐证计作另一条事件。"""
     counts = dict(db.execute("SELECT tier,count(*) FROM clause_event_links GROUP BY tier"))
@@ -34,6 +46,7 @@ def coverage(db):
             "sources": db.execute("SELECT count(*) FROM source_items").fetchone()[0],
             "pending_clauses": db.execute("SELECT count(DISTINCT clause_id) FROM pending_revisions").fetchone()[0],
             "articles": db.execute("SELECT count(*) FROM indexed_versions").fetchone()[0],
+            **({"baseline_sources_complete": baseline_scope(db) is not None} if declared else {}),
             "bundle_events": declared.get("bundle_events", 0), "declared_events": declared.get("events", 0),
             "unavailable": max(0, declared.get("events", 0) - events) if get(db, "partial_import") else 0,
             "global_rev": get(db, "revision", 0)}
@@ -164,9 +177,10 @@ def _patch(db, vault, cid, row, events, permission, preparing, patches):
     scoped = {r[0] for r in db.execute("SELECT sha256 FROM clause_scope WHERE clause_id=?", (cid,))}
     if row["created_rev"] == 1 and get(db, "bundle_digest"):
         # 旧书稿的角标只标代表性原文，整套导入的来源范围才覆盖未单列出处的编辑正文。
-        scoped.update(get(db, "bundle_scope") or _known_versions(db))
-        if len(scoped) < get(db, "declared", {}).get("articles", 0):
+        baseline = baseline_scope(db)
+        if baseline is None:
             return None, "incomplete_scope"
+        scoped.update(baseline)
     # 跨事件综合判断可能引用该段相关母题的其余来源，不能只查角标。
     scoped.update(r[0] for r in db.execute("""SELECT DISTINCT s.sha256 FROM source_items s
         JOIN clause_event_links l USING(event_id) WHERE l.topic_id IN
@@ -297,7 +311,7 @@ def _apply(db, vault, *, bundle=None, signature, permission=None, patches=None, 
     changes, touched, main = sources.ingest(db, topics, mapping, clauses, refs, initial=first, complete=complete)
     watching = _watching(vault)
     fresh = sources.enrich(db, vault, touched, observe=bool(watching))
-    if complete and declared and not get(db, "bundle_scope"):
+    if complete and declared and get(db, "bundle_scope") is None and (first or imported_before is True):
         put(db, "bundle_scope", sorted(_known_versions(db)))
     if complete:
         obsolete = set(mapping) - topics.keys()
