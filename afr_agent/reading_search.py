@@ -101,13 +101,16 @@ def references(vault, query, versions=None):
         if "fts_passages" not in tables(db):
             return
         articles = signed_articles(vault, db, versions)
+        metadata = fast_index.reading_metadata(db)
         for row in _viewpoints(db, expression, terms):
             sha = row["sha256"]
             if sha not in articles:
                 continue
-            if matches(row["judgment"]) or matches(articles[sha]) or any(matches(row[k]) for k in (
-                    "speaker", "grounds_json", "conditions_json", "entities_json",
-                    "chain_node", "evidence_json", "company_claims_json")):
+            matched = matches(row["judgment"]) or matches(articles[sha]) or any(matches(row[k]) for k in (
+                "speaker", "grounds_json", "conditions_json", "entities_json", "evidence_json"))
+            if not matched and (matches(row["chain_node"]) or matches(row["company_claims_json"])):
+                matched = metadata(sha, articles[sha])["genre"] == "industrial_report"
+            if matched:
                 yield ("观点", sha, row["viewpoint_id"])
         history = History(vault, db) if versions is None else None
         for row in _rows(db, "passages", "fts_passages", "passage_id", expression):
@@ -131,6 +134,7 @@ def materialize(vault, refs, query, versions=None):
         allow_atomic = not permitted or not get(db, "partial_import")
         allowed = column_views.visible(db, versions) if permitted and allow_atomic else None
         history = History(vault, index) if index and versions is None else None
+        metadata = fast_index.reading_metadata(index) if index else None
         for kind, sha, key in refs:
             require(versions is None or sha in versions, "forbidden")
             item = {"type": kind, "sha256": sha, "title": "这条凭据已不在当前索引", "text": "请重新深翻。"}
@@ -159,14 +163,17 @@ def materialize(vault, refs, query, versions=None):
                 if row:
                     evidence = json.loads(row["evidence_json"])
                     number = next((e["number"] for e in evidence if isinstance(e, dict) and "number" in e), 1)
+                    profile = metadata(sha, row["title"], number)
                     item.update(id=f"a-{sha}-{number}", viewpoint_id=key, title=row["title"], text=row["judgment"],
                                 origin=row["speaker"], date=row["event_date"], kind=row["kind"], stage=row["stage"],
-                                companies=json.loads(row["company_claims_json"]))
+                                companies=json.loads(row["company_claims_json"])
+                                if profile["genre"] == "industrial_report" else [], **profile)
             elif kind == "原文" and index:
                 row = index.execute("""SELECT a.title,p.text FROM passages p JOIN articles a USING(sha256)
                         WHERE p.sha256=? AND p.evidence_number=? AND p.is_legacy=0 AND a.state='reviewed'""", (sha, key)).fetchone()
                 if row:
-                    item.update(id=f"a-{sha}-{key}", title=row["title"], text=fast_index._snippet_around(row["text"], groups))
+                    item.update(id=f"a-{sha}-{key}", title=row["title"], text=fast_index._snippet_around(row["text"], groups),
+                                **metadata(sha, row["title"], key))
             result.append(item)
     return result
 

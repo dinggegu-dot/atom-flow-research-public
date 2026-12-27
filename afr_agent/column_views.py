@@ -302,6 +302,7 @@ def evidence(vault, ids=(), *, clause=None, offset=0, limit=8, versions=None):
                 ids, more = ids[:limit], offset + limit
         mapping = locations.load(Path(vault))
         history = History(vault, index) if index and versions is None else None
+        metadata = fast_index.reading_metadata(index) if index else None
         signed = signed_versions(vault) if any(s.startswith("a-") for s in ids) else None
         for sid in dict.fromkeys(ids):
             anchor = re.fullmatch(r"a-([a-f0-9]{64})-([1-9]\d{0,8})", sid)
@@ -338,6 +339,8 @@ def evidence(vault, ids=(), *, clause=None, offset=0, limit=8, versions=None):
             else:
                 continue
             _origin(Path(vault), index, item, mapping, history)
+            if metadata and not item.get("legacy") and item.get("passage_window"):
+                item.update(metadata(item["sha256"], item.get("article_title", ""), item["evidence_number"]))
             items.append(item)
     if versions is None:
         scores = reality.scorecards(vault, {i.get("origin") for i in items})

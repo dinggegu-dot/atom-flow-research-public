@@ -6,6 +6,7 @@ from collections import Counter, defaultdict
 import contextlib
 from datetime import date, datetime, timedelta, timezone
 import fcntl
+from functools import lru_cache
 import hashlib
 from itertools import islice
 import json
@@ -34,7 +35,7 @@ OUTPUT_DATABASES = (INDEX_PATH, OUTBOX_PATH, ROTATION_OUTBOX_PATH, CLAIMS_OUTBOX
 FEEDBACK_DB_PATH = ".afr/finance-feedback.sqlite"
 OUTPUTS_STAMP_PATH = ".afr/outputs-refresh.json"
 OUTPUTS_STAMP_VERSION = "afr50-outputs-v4"
-INDEX_SCHEMA_VERSION = "afr-fast-index-v4"
+INDEX_SCHEMA_VERSION = "afr-fast-index-v5"
 TOPIC_PROVENANCE = "linked-sources-v1"
 
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
@@ -413,6 +414,28 @@ def _version_hash(versions):
     return hashlib.sha256(",".join(sorted(versions)).encode("ascii")).hexdigest()[:16]
 
 
+def reading_metadata(index):
+    """同一次读取复用体裁和页码。旧索引可只读分流，不推测缺失的 PDF 页码。"""
+    has_meta = index.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='article_reading'").fetchone()
+
+    @lru_cache(maxsize=64)
+    def profile(sha, title):
+        if has_meta:
+            row = index.execute("SELECT genre,pages_json FROM article_reading WHERE sha256=?", (sha,)).fetchone()
+            if row:
+                return row[0], json.loads(row[1])
+        text = "\n".join(r[0] for r in index.execute(
+            "SELECT text FROM passages WHERE sha256=? ORDER BY evidence_number LIMIT 35", (sha,)))
+        return rotation_genre.detect_document_genre(title or "", text)["genre"], {}
+
+    def lookup(sha, title, number=None):
+        genre, pages = profile(sha, title)
+        page = pages.get(str(number))
+        return {"genre": genre, "page": page} if type(page) is int and page > 0 else {"genre": genre}
+
+    return lookup
+
+
 def output_database_signatures(vault):
     return {name: _stat_sig(inside(vault, name)) for name in OUTPUT_DATABASES}
 
@@ -454,6 +477,9 @@ def _init_index_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS article_inputs (
             sha256 TEXT PRIMARY KEY, original_folder TEXT NOT NULL, viewpoint_count INTEGER NOT NULL,
             receipt_stamps TEXT
+        );
+        CREATE TABLE IF NOT EXISTS article_reading (
+            sha256 TEXT PRIMARY KEY, genre TEXT NOT NULL, pages_json TEXT NOT NULL
         );
         CREATE TABLE IF NOT EXISTS output_dirty (
             seq INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL UNIQUE
@@ -587,7 +613,8 @@ def _rebuild_articles_and_topics(
             folder, evidence = evidence_for(vault, sha, mapping=mapping)
         except (OSError, ValueError, TypeError, KeyError, RequestError):
             if cached and not cached[2] and cached[5]:
-                for table in ("fts_passages", "passages", "fts_viewpoints", "viewpoints", "article_inputs", "articles"):
+                for table in ("fts_passages", "passages", "fts_viewpoints", "viewpoints", "article_inputs",
+                              "article_reading", "articles"):
                     conn.execute(f"DELETE FROM {table} WHERE sha256=?", (sha,))
                 conn.execute("INSERT OR REPLACE INTO output_dirty(sha256) VALUES (?)", (sha,))
             continue
@@ -618,6 +645,12 @@ def _rebuild_articles_and_topics(
         viewpoints = list(semantic.article_viewpoints(plan)) if plan is not None else []
         conn.execute("INSERT OR REPLACE INTO article_inputs VALUES (?,?,?,?)",
                      (sha, evidence["folder"], len(viewpoints), json.dumps(proof) if plan is not None else None))
+        opening = "\n".join(part["text"] for part in evidence["parts"][:35])
+        genre = rotation_genre.detect_document_genre(title, opening)["genre"]
+        industrial = genre == "industrial_report"
+        pages = {n: p for n, part in enumerate(evidence["parts"], 1)
+                 if type(p := part.get("locator", {}).get("page")) is int and p > 0}
+        conn.execute("INSERT OR REPLACE INTO article_reading VALUES (?,?,?)", (sha, genre, json.dumps(pages)))
         conn.execute("INSERT OR REPLACE INTO output_dirty(sha256) VALUES (?)", (sha,))
         conn.execute(
             """INSERT OR REPLACE INTO articles
@@ -643,11 +676,13 @@ def _rebuild_articles_and_topics(
                 conditions = vp.get("conditions") or []
                 ents = vp.get("entities") or []
                 evs = vp.get("evidence") or []
-                stage_lvl = _infer_stage_level(str(vp.get("stage", "")), str(vp.get("judgment", "")))
+                stage_lvl = _infer_stage_level(str(vp.get("stage", "")), str(vp.get("judgment", ""))) if industrial else ""
                 chain_node = str(vp.get("chain_node") or "").strip()
-                if not chain_node:
+                if not industrial:
+                    chain_node = ""
+                elif not chain_node:
                     chain_node = entities.match_chain_node(f"{title} {vp.get('judgment', '')} {' '.join(ents)}")
-                raw_cc = vp.get("company_claims") or []
+                raw_cc = (vp.get("company_claims") or []) if industrial else []
                 company_claims = []
                 seen_cc: set[str] = set()
                 for item in raw_cc:
@@ -665,7 +700,7 @@ def _rebuild_articles_and_topics(
                     if key not in seen_cc:
                         seen_cc.add(key)
                         company_claims.append(enriched)
-                if len(company_claims) < 6:
+                if industrial and len(company_claims) < 6:
                     for auto_item in entities.extract_company_claims(
                         f"{vp.get('judgment', '')} {' '.join(grounds)}",
                         ents,
@@ -996,6 +1031,7 @@ def build_research_pack(
             if row[0] in allowed_all
         }
 
+        metadata = reading_metadata(conn)
         # 1. 检索知识主题（严格执行 partial_scope 授权隔离，绝不泄漏未授权来源的综合文案）
         candidate_tids: list[str] = []
         if fts_expr:
@@ -1134,7 +1170,9 @@ def build_research_pack(
                 # 统计主题对象作为核心实体
                 if tdata["object"]:
                     entity_counter[tdata["object"]] += 1
-                    lvl = _infer_stage_level(ev.get("stage", ""), ev["claim"])
+                    art = articles_meta.get(ev["sha256"])
+                    industrial = art and metadata(ev["sha256"], art["title"])["genre"] == "industrial_report"
+                    lvl = _infer_stage_level(ev.get("stage", ""), ev["claim"]) if industrial else ""
                     if lvl:
                         entity_stages[tdata["object"]].add(lvl)
                     if len(entity_refs[tdata["object"]]) < 3:
@@ -1190,6 +1228,12 @@ def build_research_pack(
                 ents = json.loads(ents_raw)
                 evs = json.loads(evs_raw)
                 company_claims = json.loads(cc_raw)
+                first_num = evs[0]["number"] if evs else 1
+                profile = metadata(sha, art["title"], first_num)
+                industrial = profile["genre"] == "industrial_report"
+                if not industrial:
+                    chain_node = ""
+                    company_claims = []
                 hay = " ".join(
                     (
                         art["title"],
@@ -1212,9 +1256,9 @@ def build_research_pack(
                         score += 3
                     elif track_rec["hit_rate_pct"] < 40.0:
                         score -= 2
-                first_num = evs[0]["number"] if evs else 1
                 ev_path = f"{art['source_path']}#^e{first_num}"
                 vp_payload = {
+                    **profile,
                     "sha256": sha,
                     "article_title": art["title"],
                     "viewpoint_id": vpid,
@@ -1223,8 +1267,8 @@ def build_research_pack(
                     "speaker": speaker,
                     "kind": kind,
                     "stage": stage,
-                    "stage_level": _infer_stage_level(stage, judgment),
-                    "pfboec_stage": _infer_pfboec_stage(stage, f"{judgment} {' '.join(grounds)}"),
+                    "stage_level": _infer_stage_level(stage, judgment) if industrial else "",
+                    "pfboec_stage": _infer_pfboec_stage(stage, f"{judgment} {' '.join(grounds)}") if industrial else "",
                     "event_date": ev_date,
                     "grounds": [knowledge._short(g, 120) for g in grounds[:3]],
                     "conditions": [knowledge._short(c, 120) for c in conditions[:3]],
@@ -1325,6 +1369,7 @@ def build_research_pack(
             if per_art_passages[sha] >= 2:
                 continue
             per_art_passages[sha] += 1
+            p_item.update(metadata(sha, p_item["title"], p_item["evidence_number"]))
             passages_out.append(p_item)
             if sha not in articles_hit and len(articles_hit) < limit_articles:
                 art = articles_meta[sha]
@@ -2092,6 +2137,7 @@ def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = 
             return sync_verifiable_claims(vault, own, changed=changed)
 
     out_path = inside(vault, CLAIMS_OUTBOX_PATH)
+    metadata = reading_metadata(conn_index)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     now_iso = datetime.now(timezone.utc).isoformat()
     admitted_dates = _workflow_admitted_dates(vault, changed)
@@ -2117,6 +2163,9 @@ def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = 
                 if sha not in art_map:
                     continue
                 title, src_path = art_map[sha]
+                genre = metadata(sha, title)["genre"]
+                if genre == "theory_canon":
+                    continue
                 # 屏蔽纯社会/地方治理/历史纪要，避免污染金融 TOPS 记分卡
                 if src_path and any(skip in src_path for skip in ("资料档案/治理与地缘/", "资料档案/社会与劳动/", "资料档案/认知与方法/")):
                     if not _TICKER_PATTERN.search(f"{title} {judgment}"):
@@ -2130,7 +2179,7 @@ def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = 
                 combined = f"{j_norm} {' '.join(conds)}"
                 has_horizon = bool(_TIME_HORIZON_RE.search(combined))
                 has_measurable = any(c in combined for c in _MEASURABLE_CUES)
-                stage_lvl = _infer_stage_level(stage or "", combined)
+                stage_lvl = _infer_stage_level(stage or "", combined) if genre == "industrial_report" else ""
                 # 严苛门槛：必须同时具备可验证量化/阶段特征，且含时间窗或明确的 L2–L5 产业节点，过滤空泛观点
                 if not ((has_horizon and has_measurable) or (stage_lvl in ("L2", "L3", "L4", "L5") and (ents or has_measurable))):
                     continue
@@ -2252,6 +2301,7 @@ def sync_tech_insights(vault: Path, conn_index: sqlite3.Connection | None = None
             return sync_tech_insights(vault, own, changed=changed)
 
     out_path = inside(vault, TECH_OUTBOX_PATH)
+    metadata = reading_metadata(conn_index)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     now_iso = datetime.now(timezone.utc).isoformat()
     admitted_dates = _workflow_admitted_dates(vault, changed)
@@ -2272,6 +2322,8 @@ def sync_tech_insights(vault: Path, conn_index: sqlite3.Connection | None = None
                 if sha not in art_map:
                     continue
                 title, src_path = art_map[sha]
+                if metadata(sha, title)["genre"] == "theory_canon":
+                    continue
                 j_norm = rotation_genre.normalize_text(judgment or "")
                 conds = json.loads(conds_raw or "[]")
                 evs = json.loads(evs_raw or "[]")
@@ -2636,6 +2688,7 @@ def _refresh_outputs(vault, versions, legacy_articles):
 
     stamp = {
         "schema": OUTPUTS_STAMP_VERSION,
+        "index_schema": INDEX_SCHEMA_VERSION,
         "signed_hash": _version_hash(versions),
         "locations_sig": _stat_sig(vault / locations.MANIFEST),
         "taxonomy_sig": _stat_sig(entities.shared_taxonomy_path()),

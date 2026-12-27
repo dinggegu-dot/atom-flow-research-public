@@ -698,7 +698,8 @@ function showEvidence(trigger, query, offset = 0, replace = false) {
       for (const part of ev.passage_window || []) raw.append(node("div",
         "passage-line" + (part.is_anchor ? " is-anchor" : ""), node("span", "passage-num", "¶ " + part.number), part.text));
       if (!raw.childElementCount) raw.append(hint("当前索引里没有这个原文窗口。"), ev.quote || "");
-      const actions = node("div", "ev-actions", node("strong", "ev-note", "固定原文 · 第 " + ev.evidence_number + " 段"));
+      const page = Number.isInteger(ev.page) && ev.page > 0 ? " · PDF 第 " + ev.page + " 页" : "";
+      const actions = node("div", "ev-actions", node("strong", "ev-note", "固定原文 · 第 " + ev.evidence_number + " 段" + page));
       if (/^obsidian:\/\/open\?vault=[^&]+&file=[^&]+%23%5Ee\d+$/.test(ev.obsidian_uri)) {
         const open = node("a", "obsidian-link", "在 Obsidian 打开 ↗");
         open.href = ev.obsidian_uri;

@@ -1090,6 +1090,7 @@ def _maybe_refresh_fast_outputs(vault, db, errors):
                 prev = json.loads(stamp_path.read_text(encoding="utf-8"))
                 database_sigs = fast_index.output_database_signatures(vault)
                 if (fast_index.OUTPUTS_STAMP_VERSION == prev.get("schema")
+                        and prev.get("index_schema") == fast_index.INDEX_SCHEMA_VERSION
                         and prev.get("signed_articles") == len(ready_shas)
                         and prev.get("signed_hash") == fast_index._version_hash(ready_shas)
                         and prev.get("locations_sig") == fast_index._stat_sig(vault / locations.MANIFEST)

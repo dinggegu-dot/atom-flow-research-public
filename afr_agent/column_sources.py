@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 
-from . import fast_index, knowledge, rotation_genre
+from . import fast_index, knowledge
 from .reading_store import ID, INDEX, SHA, batches, encode, placeholders, reader, require, signed_articles, tables
 
 
@@ -286,12 +286,6 @@ def ingest(db, topics, mapping, clauses, refs, *, initial, complete):
     return changes, touched, main
 
 
-def _genre(index, sha, title):
-    text = "\n".join(row[0] for row in index.execute(
-        "SELECT text FROM passages WHERE sha256=? ORDER BY evidence_number LIMIT 35", (sha,)))
-    return rotation_genre.detect_document_genre(title, text)["genre"]
-
-
 def company_items(vp, genre):
     if genre != "industrial_report":
         return []
@@ -316,6 +310,7 @@ def enrich(db, vault, touched, *, observe):
         if "viewpoints" not in tables(index):
             return fresh
         articles = signed_articles(vault, index)
+        metadata = fast_index.reading_metadata(index)
         known = {r[0] for r in db.execute("SELECT sha256 FROM indexed_versions")}
         incoming = articles.keys() - known
         for group in batches(incoming | (touched & articles.keys())):
@@ -324,7 +319,6 @@ def enrich(db, vault, touched, *, observe):
             for row in db.execute(f"SELECT source_id,sha256,anchor,data_json FROM source_items WHERE sha256 IN ({bind})", group):
                 sources[row["sha256"]].append((row["source_id"], row["anchor"],
                                                json.loads(row["data_json"]).get("viewpoint_id")))
-            genres = {}
             db.execute(f"""DELETE FROM companies WHERE source_id IN
                             (SELECT source_id FROM source_items WHERE sha256 IN ({bind}))""", group)
             for vp in index.execute(f"SELECT * FROM viewpoints WHERE sha256 IN ({bind})", group):
@@ -339,12 +333,11 @@ def enrich(db, vault, touched, *, observe):
                                   "evidence_number": min(numbers, default=1)})
                 if vp["company_claims_json"] == "[]" or not sources[sha]:
                     continue
-                if sha not in genres:
-                    genres[sha] = _genre(index, sha, articles[sha])
+                genre = metadata(sha, articles[sha])["genre"]
                 for sid, num, vid in sources[sha]:
                     if (vid and vid != vp["viewpoint_id"]) or (not vid and num not in numbers):
                         continue
-                    for item in company_items(vp, genres[sha]):
+                    for item in company_items(vp, genre):
                         db.execute("""INSERT OR REPLACE INTO companies
                             SELECT source_id,clause_id,?,? FROM source_items WHERE source_id=?""",
                             (item["company"], encode(item), sid))
