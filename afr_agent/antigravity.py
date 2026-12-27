@@ -887,7 +887,7 @@ def _scrub_diagnostic_text(text, *, limit=120):
         cleaned,
         flags=re.I,
     )
-    cleaned = re.sub(r"/Users/[^\s\"',]+", "<home-path>", cleaned)
+    cleaned = re.sub(r"/(?:Users|home)/[^\s\"',]+", "<home-path>", cleaned)
     # 剥离非 ASCII 字符与大段引号内容，仅保留技术错误码和简短英文诊断。
     cleaned = re.sub(r"[^\x20-\x7e]+", " ", cleaned)
     cleaned = " ".join(cleaned.split()).strip()

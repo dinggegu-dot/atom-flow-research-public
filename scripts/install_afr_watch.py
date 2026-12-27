@@ -371,7 +371,7 @@ def parse_args(argv=None):
     parser.add_argument("--python", type=Path, default=Path(sys.executable), help="运行 afr_agent 的 Python 路径")
     parser.add_argument("--workdir", type=Path, default=REPO_ROOT, help="包含 afr_agent 包的仓库根目录")
     parser.add_argument("--inbox", type=Path, help="自动监听的研报投放目录")
-    parser.add_argument("--vault", type=Path, help="Obsidian 研究知识库目录")
+    parser.add_argument("--vault", type=Path, help="本机 Obsidian 库目录")
     parser.add_argument("--approvals", type=Path, help="属主独享（0600）的出站许可文件")
     parser.add_argument("--legacy-db", type=Path, default=None, help="可选旧解析库 sqlite 路径")
     parser.add_argument("--runtime", choices=runtime.RUNTIMES, default=None, help="默认运行时：codex 或 antigravity")

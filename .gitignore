@@ -67,3 +67,14 @@ build/
 
 # Local wheel builds
 *.egg-info/
+
+# Reader state, private imports and recovery files stay outside Git.
+.afr/
+columns_content/
+markdown_exports/
+workbench_bundle.json
+user_notes.json
+*.bak
+*.sqlite-journal
+*.db
+approvals.json
