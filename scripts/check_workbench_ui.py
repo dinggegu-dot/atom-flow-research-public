@@ -26,13 +26,16 @@ def contrast(root, vault):
         folder.mkdir()
         make_synthetic_vault.build(folder, stage)
         shutil.copytree(folder / "vault", vault, dirs_exist_ok=True)
-        topics = knowledge._state(vault / knowledge.STATE / "ledger.json")["topics"]
+        path = vault / knowledge.STATE / "ledger.json"
+        state = knowledge._state(path)
+        topics = state["topics"]
         for t in topics.values():
             if stage == "baseline" and t["category"] == "computing":
                 t["main_judgment"] = "首批24台机柜里，预计18台通过连续负载验收。"
             if t["category"] in {"computing", "business-model"}:
                 t["chain_nodes"] = ["机柜试运行验收"]
-        ledger(vault, topics)
+        # 这份夹具来自原生签发，保留白板模式、投影边界与批次，避免降级为最小测试账本。
+        knowledge._save(path, state)
         if stage == "baseline":
             columns.sync_columns(vault)
             column_views.watermark(vault, None, 1)
@@ -129,6 +132,9 @@ def prepare(root):
                   "k-2": topic(event(54), category="business-model", chain_nodes=["共同环节"])})
     columns.sync_columns(rich)
     contrast(root, vaults["contrast"])
+    subprocess.run([sys.executable, "-B", str(REPO / "scripts" / "check_vault_release.py"),
+                    "--vault", str(vaults["contrast"]), "--expected-topics", "5", "--expected-events", "6"],
+                   check=True)
     large_projection(vaults["many"])
     legacy_projection(vaults["legacy"])
     return vaults
