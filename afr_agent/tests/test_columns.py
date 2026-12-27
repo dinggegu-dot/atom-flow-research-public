@@ -2,6 +2,7 @@ from contextlib import closing
 from datetime import date
 import os
 from pathlib import Path
+import sqlite3
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -388,6 +389,39 @@ class Books(unittest.TestCase):
                 columns.sync_columns(self.vault)
             link.unlink()
             self.assertEqual(other.read_bytes(), b"unchanged")
+
+    def test_empty_wal_cannot_create_shm_and_live_wal_returns_committed_rows(self):
+        feedback = self.vault / fast_index.FEEDBACK_DB_PATH
+        feedback.parent.mkdir()
+        wal, shm = (Path(str(feedback) + suffix) for suffix in ("-wal", "-shm"))
+        with closing(storage.connect(feedback)) as db, db:
+            db.execute("CREATE TABLE sample(value INTEGER)")
+        wal.touch()
+        self.assertFalse(shm.exists())
+
+        def read():
+            with reader(self.vault, fast_index.FEEDBACK_DB_PATH) as db:
+                with self.assertRaises(sqlite3.OperationalError):
+                    db.execute("DELETE FROM sample")
+                return [row[0] for row in db.execute("SELECT value FROM sample")]
+
+        self.assertEqual(read(), [])
+        self.assertFalse(shm.exists())
+        with closing(storage.connect(feedback)) as db:
+            db.execute("PRAGMA wal_autocheckpoint=0")
+            db.execute("INSERT INTO sample VALUES(7)")
+            db.commit()
+            db.execute("INSERT INTO sample VALUES(8)")
+            self.assertGreater(wal.stat().st_size, 0)
+            self.assertEqual(read(), [7])
+            db.rollback()
+            copy = self.vault / fast_index.CLAIMS_OUTBOX_PATH
+            copy.write_bytes(feedback.read_bytes())
+            Path(str(copy) + "-wal").write_bytes(wal.read_bytes())
+            with self.assertRaisesRegex(RequestError, "incomplete_wal_snapshot"):
+                with reader(self.vault, fast_index.CLAIMS_OUTBOX_PATH):
+                    self.fail("缺少共享索引的离线 WAL 不能写回原目录")
+            self.assertFalse(Path(str(copy) + "-shm").exists())
 
     def test_reality_read_only_with_feedback_and_snapshot(self):
         self.prepare()

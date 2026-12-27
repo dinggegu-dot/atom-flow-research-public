@@ -242,7 +242,7 @@ class Handler(BaseHTTPRequestHandler):
             body = encode(data).encode()
         except RequestError as exc:
             status = {"not_found": 404, "columns_not_ready": 409, "forbidden": 403, "invalid_path": 403,
-                      "note_changed": 409, "model_busy": 409}.get(exc.code, 400)
+                      "note_changed": 409, "model_busy": 409, "incomplete_wal_snapshot": 409}.get(exc.code, 400)
             return self._reply(status, encode({"error": exc.code}).encode())
         except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
             return self._reply(400, b'{"error":"invalid_request"}')

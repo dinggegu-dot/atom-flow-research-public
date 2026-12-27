@@ -60,7 +60,17 @@ def _new_file(path):
 
 def open_snapshot(path):
     """只读连接由调用方关闭。静态副本不建旁文件，有活跃 WAL 时必须读到已提交页。"""
-    immutable = not any(Path(str(path) + ext).exists() for ext in ("-wal", "-journal"))
+    def size(ext):
+        try:
+            return Path(str(path) + ext).stat().st_size
+        except FileNotFoundError:
+            return 0
+
+    # 即便 mode=ro，遇到空 WAL 的 SQLite 也可能创建 -shm。孤立的非空 WAL 不能
+    # 直接忽略，否则会返回旧页。让写入方先完成检查点或提供完整的一致性快照。
+    wal = size("-wal")
+    require(not wal or size("-shm"), "incomplete_wal_snapshot")
+    immutable = not (wal or size("-journal"))
     db = storage.connect(path, readonly=True, immutable=immutable)
     try:
         db.execute("PRAGMA query_only=ON")

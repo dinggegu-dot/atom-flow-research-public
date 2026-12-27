@@ -37,6 +37,7 @@ const hint = text => node("p", "small-hint", text);
 function describe(error) {
   return ({forbidden: "当前许可未覆盖这些资料，请在本机核对目的地与版本。",
     not_found: "未找到这条记录。", note_changed: "这条笔记已更新，请重新打开后再保存。",
+    incomplete_wal_snapshot: "数据库快照不完整。请等待写入程序完成，或换用完整副本再打开。",
     model_busy: "另一项合成尚未结束，稍后再试。", invalid_request: "请核对输入的内容与长度。",
     columns_not_ready: "请先导入书稿，或从已审账本同步专栏。"
   })[error.message] || "本机数据暂时无法读取，请检查阅读台服务后重试。";
