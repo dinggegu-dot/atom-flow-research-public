@@ -9,8 +9,9 @@ const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 const ui = {
   boot: null, route: "daily", book: null, lens: "all", seq: 0, anchor: "",
   previews: new Set(), depths: new Map(), drafts: new Map(), notes: [], history: [],
-  drawerSeq: 0, returnTo: null, lastFocus: null, latest: new Map()
+  pendingRoute: "", drawerSeq: 0, drawerParent: null, returnTo: null, lastFocus: null, latest: new Map()
 };
+const evidencePageSize = 8;
 const number = n => String(n).padStart(2, "0");
 const join = (...pieces) => pieces.filter(Boolean).join(" · ");
 const linkLabel = p => p.action === "falsify" ? "更正" : p.has_dispute ? "分歧" : "";
@@ -78,18 +79,29 @@ function state() {
 function routeURL(route) {
   return route === "daily" ? "#daily" : "#" + route;
 }
+function navigationState(pendingRoute = "") {
+  ui.pendingRoute = pendingRoute;
+  if (pendingRoute) paperHead.setAttribute("aria-busy", "true");
+  else paperHead.removeAttribute("aria-busy");
+  paper.inert = Boolean(pendingRoute);
+  rail.querySelectorAll("[data-route]").forEach(b =>
+    b.classList.toggle("is-active", b.dataset.route === (pendingRoute || ui.route)));
+}
+function selectRoute(route) {
+  if (route !== ui.route) return navigate(route);
+  if (!ui.pendingRoute) return route === "daily" ? navigate(route) : jump("readingStage");
+  // 折返仍在眼前的专栏，保留进行中的阅读和浏览器历史。
+  ui.seq++;
+  ui.latest.get("navigation")?.abort();
+  navigationState();
+}
 function navigate(route, options = {}) {
   const saved = options.restore;
-  if (options.start !== true && !saved) {
-    history.replaceState(state(), "", routeURL(ui.route));
-    history.pushState({route}, "", routeURL(route));
-  }
+  const source = !options.start && !saved && route !== ui.route ? state() : null;
   if (!options.keepReturn) clearReturn();
   closeOverlays(false);
   const seq = ++ui.seq;
-  $("readingStage").setAttribute("aria-busy", "true");
-  paper.inert = true;
-  rail.querySelectorAll("[data-route]").forEach(b => b.classList.toggle("is-active", b.dataset.route === route));
+  navigationState(route);
   return (async () => {
     try {
       let book;
@@ -102,6 +114,10 @@ function navigate(route, options = {}) {
         book = await api("columns/" + route, {slot: "navigation"});
       }
       if (seq !== ui.seq) return;
+      if (source) {
+        history.replaceState(source, "", routeURL(source.route));
+        history.pushState({route}, "", routeURL(route));
+      }
       ui.book = book;
       ui.route = route;
       ui.lens = saved?.lens || "all";
@@ -111,8 +127,7 @@ function navigate(route, options = {}) {
       renderRail();
       if (route === "daily") renderDaily(book);
       else renderColumn(book);
-      paper.inert = false;
-      paperHead.removeAttribute("aria-busy");
+      navigationState();
       if (!options.start) paperHead.focus({preventScroll: true});
       if (!saved) window.scrollTo(0, 0);
       if (saved?.expanded) {
@@ -134,10 +149,8 @@ function navigate(route, options = {}) {
       syncChapter();
     } catch (error) {
       if (seq !== ui.seq) return;
-      rail.querySelectorAll("[data-route]").forEach(b => b.classList.toggle("is-active", b.dataset.route === ui.route));
-      paper.inert = false;
-      paperHead.removeAttribute("aria-busy");
-      history.replaceState(state(), "", routeURL(ui.route));
+      navigationState();
+      if (saved) history.replaceState(state(), "", routeURL(ui.route));
       if (error.message === "forbidden") {
         paper.replaceChildren(hint(describe(error)));
         $("railColumnsList").replaceChildren();
@@ -201,7 +214,7 @@ function renderRail() {
       node("span", "col-num", col.code),
       node("span", "col-name-wrap", node("span", "col-short", col.short_name || col.title),
            node("span", "col-stat", join(col.count + " 段", col.changes ? col.changes + " 段未读" : "")))
-    ], () => active ? jump("readingStage") : navigate(col.id));
+    ], () => selectRoute(col.id));
     select.dataset.route = col.id;
     select.disabled = !boot.ready;
     if (active) select.setAttribute("aria-current", "page");
@@ -585,6 +598,7 @@ function openDrawer(trigger, eyebrow, title, replace = false) {
   if (drawer.hidden || !drawer.contains(trigger)) {
     ui.history = [];
     ui.lastFocus = trigger;
+    ui.drawerParent = [searchBox, radar].find(panel => !panel.hidden && panel.contains(trigger));
   } else if (!replace) {
     ui.history.push({nodes: [...$("drawerBody").childNodes], top: $("drawerBody").scrollTop,
       eyebrow: $("drawerEyebrow").textContent, title: $("drawerTitle").textContent, focus: trigger});
@@ -628,15 +642,20 @@ function closeDrawer(restore = true) {
   $("drawerBody").replaceChildren();
   markEntry(null);
   ui.history = [];
+  const parent = ui.drawerParent;
+  ui.drawerParent = null;
+  if (restore && parent === searchBox) searchBox.hidden = false;
+  if (restore && parent === radar) setRadar(true);
   syncOverlay();
-  if (restore) {
-    const target = ui.lastFocus;
-    if (target?.isConnected && target.getClientRects().length && !target.closest("[inert]")) {
-      target.focus({preventScroll: true});
-      const r = target.getBoundingClientRect();
-      if (r.top < 0 || r.bottom > innerHeight) target.scrollIntoView({block: "center"});
-    } else paperHead.focus({preventScroll: true});
-  }
+  if (restore) restoreFocus(ui.lastFocus);
+}
+function restoreFocus(target) {
+  if (small.matches && rail.inert && rail.contains(target)) target = $("mobileMenuBtn");
+  if (target?.isConnected && target.getClientRects().length && !target.closest("[inert]")) {
+    target.focus({preventScroll: true});
+    const r = target.getBoundingClientRect();
+    if (r.top < 0 || r.bottom > innerHeight) target.scrollIntoView({block: "center"});
+  } else paperHead.focus({preventScroll: true});
 }
 async function fillDrawer(seq, task, render, retry) {
   try {
@@ -651,7 +670,10 @@ async function fillDrawer(seq, task, render, retry) {
 }
 function showEvidence(trigger, query, offset = 0, replace = false) {
   const seq = openDrawer(trigger, "原位底账", "证据与固定原文", replace);
-  const params = new URLSearchParams({...query, offset});
+  const ids = query.ids ? [...new Set(query.ids.split(",").filter(Boolean))] : null;
+  const end = offset + evidencePageSize;
+  // 选编可以引用许多条证据，浏览器每次只发当页 ID。
+  const params = new URLSearchParams(ids ? {ids: ids.slice(offset, end).join(",")} : {...query, offset});
   const move = n => showEvidence($("closeDrawerBtn"), query, n, true);
   return fillDrawer(seq, api("evidence?" + params, {slot: "drawer"}), data => {
     const sheet = node("div", "sheet-list");
@@ -662,6 +684,7 @@ function showEvidence(trigger, query, offset = 0, replace = false) {
         status && node("span", "ev-tag" + (["撤回","分歧","更正"].includes(status) ? " is-dispute" : ""), status)),
         node("h3", "ev-headline", ev.headline || ev.article_title));
       if (ev.headline) item.append(hint(ev.article_title));
+      if (ev.legacy) item.append(hint("历史迁移原文 · 按归档题名及段号定位"));
       if (ev.claim) item.append(node("p", "ev-claim", ev.claim));
       if (ev.steps?.length) item.append(node("p", "ev-note", ev.steps.join("　")));
       if (ev.estimate) item.append(node("p", "ev-note", node("strong", "", "测算口径　"), ev.estimate));
@@ -688,7 +711,8 @@ function showEvidence(trigger, query, offset = 0, replace = false) {
       sheet.append(item);
     }
     if (!data.items.length) sheet.append(hint("当前没有可用的原文记录。"));
-    sheet.append(pager(offset, data.next, 8, move));
+    const next = ids ? (end < ids.length ? end : null) : data.next;
+    sheet.append(pager(offset, next, evidencePageSize, move));
     return sheet;
   }, () => move(offset));
 }
@@ -850,8 +874,12 @@ function renderNotes() {
         card.append(node("label", "synthesis-option", synth,
           "将悬念标题和最多 8 条获准的证据摘要发送给 " + ui.boot.destination + " 合成特刊"));
       }
-      actions.append(quiet("翻遍全库答这一题", b => dive(b, n, true, synth.checked)));
-      if (n.has_dossier) actions.append(quiet("读上次特刊", b => dive(b, n, false)));
+      const previous = quiet("读上次特刊", b => dive(b, n, false));
+      previous.hidden = !n.has_dossier;
+      actions.append(quiet("翻遍全库答这一题", async b => {
+        await dive(b, n, true, synth.checked);
+        previous.hidden = !n.has_dossier;
+      }), previous);
     }
     if (n.target_clause_id) actions.append(quiet("回到原段", () => navigate(n.column_id, {target: n.target_clause_id})));
     actions.append(quiet("编辑", () => editNote(n.kind, n.target_clause_id, editor, n)),
@@ -925,8 +953,9 @@ async function dive(trigger, n, refresh, synthesize = false, offset = 0, replace
 }
 let searchTimer;
 function openSearch() {
+  const origin = document.activeElement;
   closeOverlays(false);
-  ui.searchOrigin = document.activeElement;
+  ui.searchOrigin = origin;
   searchBox.hidden = false;
   syncOverlay();
   $("globalSearchInput").focus();
@@ -939,7 +968,7 @@ function closeSearch(focus = true) {
   clearTimeout(searchTimer);
   ui.latest.get("search")?.abort();
   syncOverlay();
-  if (focus) ui.searchOrigin?.focus({preventScroll: true});
+  if (focus) restoreFocus(ui.searchOrigin);
 }
 async function find(offset = 0) {
   const text = $("globalSearchInput").value.trim(), results = $("globalSearchResults");
@@ -982,7 +1011,7 @@ function syncOverlay() {
 function closeOverlays(focus = true) {
   if (!radar.hidden) {
     setRadar(false);
-    if (focus) ui.radarTrigger?.focus({preventScroll: true});
+    if (focus) restoreFocus(ui.radarTrigger);
   }
   if (rail.classList.contains("is-open")) {
     setMenu(false);
@@ -1030,8 +1059,8 @@ function init() {
     if (e.key === "Enter") { clearTimeout(searchTimer); run(() => find()); }
   };
   searchBox.onclick = e => { if (e.target === searchBox) closeSearch(); };
-  $("scrim").onclick = () => closeOverlays();
-  $("navDailyBtn").onclick = () => run(() => navigate("daily"));
+  $("scrim").onclick = () => drawer.hidden ? closeOverlays() : closeDrawer();
+  $("navDailyBtn").onclick = () => run(() => selectRoute("daily"));
   $("themeToggleBtn").onclick = () => togglePref("theme", document.documentElement.dataset.theme === "dark" ? "light" : "dark");
   $("fontToggleBtn").onclick = () => togglePref("font", document.documentElement.dataset.font === "serif" ? "editorial" : "serif");
   $("openRadarBtn").onclick = e => run(() => openNotes(e.target.closest("button")));
@@ -1045,7 +1074,7 @@ function init() {
       e.preventDefault();
       if (searchBox.hidden) openSearch(); else closeSearch();
     } else if (e.key === "Escape") {
-      if (ui.history.length && !drawer.hidden) drawerBack(); else closeOverlays();
+      if (!drawer.hidden) drawerBack(); else closeOverlays();
     } else if (e.key === "Tab" && modal()) {
       const focusable = [...modal().querySelectorAll("button:not(:disabled),input,textarea,a[href],summary,[tabindex='0']")]
         .filter(el => el.getClientRects().length);

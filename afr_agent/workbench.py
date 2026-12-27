@@ -94,7 +94,19 @@ def _get(vault, path, query, versions, permission):
     if path == "/api/evidence":
         ids = [v for v in query.get("ids", "").split(",") if v]
         require(all(re.fullmatch(r"[a-zA-Z0-9_.-]{1,100}", v) for v in ids))
-        return views.evidence(vault, ids, clause=query.get("clause"), versions=versions, **_page(query, 8))
+        page = _page(query, 8)
+        clause = query.get("clause")
+        if clause:
+            return views.evidence(vault, ids, clause=clause, versions=versions, **page)
+        require(0 < len(ids) <= 30)
+        ids = list(dict.fromkeys(ids))
+        start = page["offset"]
+        stop = start + page["limit"]
+        if start >= len(ids):
+            return {"items": [], "next": None}
+        data = views.evidence(vault, ids[start:stop], versions=versions)
+        data["next"] = stop if stop < len(ids) else None
+        return data
     if path == "/api/search":
         return reading_search.search(vault, query.get("q"), versions=versions, **_page(query, 25))
     if path == "/api/calendar":

@@ -11,6 +11,7 @@ async function checks(p, context) {
   const go = async (key, hash = "") => {
     await p.goto(ports[key] + "/" + hash);
     await p.waitForSelector("h1");
+    await p.waitForSelector("#readingStage:not([aria-busy])");
   };
   const click = s => p.locator(s).first().click();
   const wait = s => p.locator(s).first().waitFor();
@@ -119,6 +120,9 @@ async function checks(p, context) {
   await byText("对照旧版");
   assert.equal(await p.locator(".entry-prose del").first().textContent(), "18");
   assert.match(await p.locator(".entry-prose ins").first().textContent(), /12/);
+  await byText("收起对照");
+  assert.equal(await p.locator(".entry-prose del").count(), 0);
+  await byText("对照旧版");
   await click(".depth-toggle");
   await wait(".timeline-row");
   await click(".cross-link");
@@ -141,6 +145,10 @@ async function checks(p, context) {
   await resize(390, 844);
   await noOverflow("窄屏");
   await click("#mobileMenuBtn");
+  await click("#themeToggleBtn");
+  assert.equal(await p.locator("html").getAttribute("data-theme"), "dark");
+  await click("#themeToggleBtn");
+  assert.equal(await p.locator("html").getAttribute("data-theme"), "light");
   await click("#themeToggleBtn");
   await click("#fontToggleBtn");
   await p.keyboard.press("Escape");
@@ -167,11 +175,96 @@ async function checks(p, context) {
   await p.keyboard.press("Escape");
   await wait(".search-hit");
   await p.keyboard.press("Escape");
+  await wait("#radarPopover");
+  await p.keyboard.press("Escape");
   await resize(1365, 820);
   await click("[data-route=col2]");
   await click("[data-route=col3]");
   await click("[data-route=col4]");
   await p.waitForFunction(() => document.querySelector("h1")?.innerText === "企业经营与资本");
+
+  const failures = [];
+  const audit = async (label, fn) => {
+    try {
+      await fn();
+      console.log("反向验收通过", label);
+    } catch (error) {
+      failures.push(label + "\n" + error.message);
+    }
+  };
+  p.setDefaultTimeout(3000);
+  await audit("从检索查原文后返回原结果", async () => {
+    await go("single", "#col1");
+    await p.keyboard.press("Meta+k");
+    await p.locator(".search-input").fill("云沚");
+    const event = p.locator(".search-hit").filter({hasText: "事件"}).first();
+    const text = await event.innerText();
+    await event.click();
+    await wait(".passage-line.is-anchor");
+    await p.keyboard.press("Escape");
+    assert(await p.locator("#searchModal").isVisible());
+    assert.equal(await p.locator(".search-input").inputValue(), "云沚");
+    assert.equal(await p.locator(":focus").innerText(), text);
+    await p.keyboard.press("Escape");
+  });
+  await audit("从悬念特刊返回原操作", async () => {
+    await go("contrast", "#col1");
+    await click("#openRadarBtn");
+    await byText("翻遍全库答这一题");
+    await wait(".search-hit");
+    await p.keyboard.press("Escape");
+    assert(await p.locator("#radarPopover").isVisible());
+    assert.equal(await p.locator(":focus").innerText(), "翻遍全库答这一题");
+    await p.keyboard.press("Escape");
+  });
+  await audit("切栏等待期间可以折返且不留下空历史", async () => {
+    await go("v2", "#col1");
+    const initialLength = await p.evaluate(() => history.length);
+    let release, started;
+    const gate = new Promise(resolve => { release = resolve; });
+    const issued = new Promise(resolve => { started = resolve; });
+    const url = ports.v2 + "/api/columns/col2";
+    await p.route(url, async route => {
+      started();
+      await gate;
+      await route.continue().catch(() => {});
+    });
+    try {
+      await click("[data-route=col2]");
+      await issued;
+      await click("[data-route=col1]");
+      await wait("#readingStage:not([aria-busy])");
+      assert(p.url().endsWith("#col1"));
+      assert.equal(await p.evaluate(() => history.length), initialLength);
+    } finally {
+      release();
+      await p.unroute(url);
+    }
+  });
+  await audit("总编刊 34 条引用可翻至最后一页", async () => {
+    await go("v2");
+    await byText("34证");
+    await wait(".ev-item");
+    assert.equal(await p.locator(".ev-item").count(), 8);
+    for (let n = 2; n <= 5; n++) {
+      await byText("下一页 →");
+      await p.getByText("第 " + n + " 页", {exact: true}).waitFor();
+    }
+    assert.equal(await p.locator(".ev-item").count(), 2);
+    assert.match(await p.locator(".ev-item").last().innerText(), /合成机柜试验63/);
+  });
+  await audit("历史迁移稿检索、底账与 Obsidian 段号一致", async () => {
+    await go("legacy");
+    await p.keyboard.press("Meta+k");
+    await p.locator(".search-input").fill("月桥试验");
+    await p.locator(".search-hit").filter({hasText: "历史原文"}).first().click();
+    await p.getByText("历史迁移原文 · 按归档题名及段号定位").waitFor();
+    assert.match(await p.locator(".passage-line.is-anchor").innerText(), /月桥试验/);
+    const uri = new URL(await p.locator(".obsidian-link").getAttribute("href"));
+    assert.equal(uri.protocol, "obsidian:");
+    assert.equal(uri.searchParams.get("file"), "资料档案/综合研究/合成旧稿 · 01234567/固定原文.md#^e1");
+  });
+  assert.deepEqual(failures, []);
 }
 
 async function main() {

@@ -8,10 +8,11 @@ import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest.mock import patch
+from uuid import UUID
 
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
-from afr_agent import (column_layout, column_views, columns, fast_index, knowledge,
+from afr_agent import (column_layout, column_views, columns, fast_index, knowledge, legacy_mcp,
                        reading_notes, reality, storage, workbench)
 from afr_agent.tests.reading_fixture import bundle, event, index, ledger, policy, topic
 from scripts import make_synthetic_vault
@@ -78,8 +79,26 @@ def large_projection(vault):
         raise RuntimeError("合成规模与预期不符")
 
 
+def legacy_projection(vault):
+    relative = "资料档案/综合研究/合成旧稿 · 01234567/固定原文.md"
+    path = vault / relative
+    path.parent.mkdir(parents=True)
+    path.write_text("# 合成旧稿\n\n## e1\n\n历史样本包含月桥试验。\n\n^e1\n", encoding="utf-8")
+    manifest = vault / legacy_mcp.MANIFEST
+    manifest.parent.mkdir()
+    row = {"title": "合成旧稿", "source": relative}
+    row.update({key: str(UUID(int=i)) for i, key in enumerate(legacy_mcp.IDENTITY_KEYS, 1)})
+    manifest.write_text(json.dumps([row], ensure_ascii=False), encoding="utf-8")
+    manifest.chmod(0o600)
+    articles = legacy_mcp.load(vault)
+    if len(articles) != 1:
+        raise RuntimeError("合成历史归档未加载")
+    db, _ = fast_index.ensure_index(vault, frozenset(), articles)
+    db.close()
+
+
 def prepare(root):
-    vaults = {k: root / k for k in ("empty", "single", "v2", "rich", "contrast", "many")}
+    vaults = {k: root / k for k in ("empty", "single", "v2", "rich", "contrast", "many", "legacy")}
     for vault in vaults.values():
         vault.mkdir()
     single = vaults["single"]
@@ -91,6 +110,13 @@ def prepare(root):
     data = bundle()
     data["columns"][0]["chapters"][0]["paragraphs"][0]["text"] = '测试 <img src=x onerror="alert(137)">。'
     data["columns"][2]["chapters"][0]["paragraphs"][0]["text"] = "A" * 240
+    citations = [event(i) for i in range(30, 64)]
+    for record in citations:
+        data["evidence_store"][record["id"]] = record
+    data["daily_edition"]["sections"] = [{
+        "id": "synthetic-citations", "roman": "I", "heading": "合成引用校验",
+        "paragraphs": [{"num": 1, "text": "总编刊多条引用。", "evidence_ids": [e["id"] for e in citations]}],
+    }]
     columns.import_bundle(vaults["v2"], data)
     rich = vaults["rich"]
     articles = [event(i) for i in range(1, 53)]
@@ -100,6 +126,7 @@ def prepare(root):
     columns.sync_columns(rich)
     contrast(root, vaults["contrast"])
     large_projection(vaults["many"])
+    legacy_projection(vaults["legacy"])
     return vaults
 
 
