@@ -138,9 +138,12 @@ def _create_schema(db):
     db.execute("CREATE INDEX IF NOT EXISTS workflow_events_timeline ON workflow_events(scope,kind,at)")
 
 
-def status(vault):
+def status(vault, *, connection=None):
     """完整状态沿用现有字段。查看空库或旧库时不创建数据库或迁移表。"""
-    with reading_store.reader(vault, ".afr/workflow.sqlite") as db:
+    # 监听线程在自己的事务提交后直接读同一连接，避免与后台线程关闭 WAL 的时点竞争。
+    context = (contextlib.nullcontext(connection) if connection is not None
+               else reading_store.reader(vault, ".afr/workflow.sqlite"))
+    with context as db:
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} if db else set()
         if "workflow" not in tables:
             return {"articles": [], "cross_article_review": None, "knowledge_summary": None}
@@ -522,17 +525,23 @@ def _in_final_review(vault, sha):
     return any(folder.glob("*-reader.json")) or any(folder.glob("*-source_topics.json"))
 
 
-def _claim_knowledge_batch(vault, db, approvals, *, runtime_config=None, knowledge_mode="batch",
-                           active_scopes=frozenset(), excluded_terms=frozenset(),
-                           preferred_avoid_domains=frozenset(), split_unrelated=False):
-    config = runtime.ensure(runtime_config)
-    rows = db.execute("""SELECT w.sha256,w.folder,w.phase,w.error,w.attempts,w.next_at, s.scope,
+def _knowledge_rows(db, allowed, *, unassigned_only=False):
+    if not allowed:
+        return []
+    where = "WHERE s.sha256 IS NULL OR w.phase!='ready'" if unassigned_only else ""
+    rows = db.execute(f"""SELECT w.sha256,w.folder,w.phase,w.error,w.attempts,w.next_at, s.scope,
         COALESCE((SELECT e.at FROM workflow_events e WHERE e.kind='article_signed' AND e.scope=w.sha256
                   ORDER BY e.id DESC LIMIT 1), w.admitted) AS signed_at
-        FROM workflow w LEFT JOIN knowledge_sources s USING(sha256) ORDER BY w.admitted,w.rowid""").fetchall()
-    allowed = semantic.approved_versions(approvals, destination=config.required_destinations(runtime.KNOWLEDGE_ROLES))
-    approved = [row for row in rows if row["sha256"] in allowed]
-    now = time.time()
+        FROM workflow w LEFT JOIN knowledge_sources s USING(sha256) {where} ORDER BY w.admitted,w.rowid""").fetchall()
+    return [row for row in rows if row["sha256"] in allowed]
+
+
+def _new_knowledge_at(vault, approved, knowledge_mode, now):
+    """派发和领取共享一个等待条件。等待凑批时不向线程池反复提交空任务。"""
+    earliest = min((row["signed_at"] for row in approved
+                    if row["phase"] == "ready" and row["scope"] is None), default=None)
+    if earliest is None:
+        return None
     # 失败退避、耗尽重试或需要人工处理的文章不拖住已签发批次，迟签材料在后续批次补入。
     active_pending = [
         row for row in approved
@@ -541,22 +550,29 @@ def _claim_knowledge_batch(vault, db, approvals, *, runtime_config=None, knowled
         and row["attempts"] < retry_limit_for(row["error"])
         and not (row["error"] not in (None, "local_only") and row["next_at"] > now)
     ]
-    pending_articles = bool(active_pending)
-    wait_limit = KNOWLEDGE_CURATOR_WAIT_SECONDS if knowledge_mode == "curator" else KNOWLEDGE_MAX_WAIT_SECONDS
-    cutoff = now - wait_limit
-    unassigned_ready = [row["signed_at"] for row in approved if row["phase"] == "ready" and row["scope"] is None]
-    earliest_ready = min(unassigned_ready, default=None)
-    overdue = earliest_ready is not None and earliest_ready <= cutoff
-    if (overdue and len(active_pending) == 1
-            and _in_final_review(vault, active_pending[0]["sha256"])
-            and earliest_ready > cutoff - KNOWLEDGE_FINAL_REVIEW_GRACE_SECONDS):
-        # 常规等待到期时，若只剩一篇且已进入签发前校读，最多再宽限一次 5 秒。
-        overdue = False
+    if not active_pending:
+        return now
+    ready_at = earliest + (KNOWLEDGE_CURATOR_WAIT_SECONDS if knowledge_mode == "curator"
+                           else KNOWLEDGE_MAX_WAIT_SECONDS)
+    if (ready_at <= now < ready_at + KNOWLEDGE_FINAL_REVIEW_GRACE_SECONDS and len(active_pending) == 1
+            and _in_final_review(vault, active_pending[0]["sha256"])):
+        ready_at += KNOWLEDGE_FINAL_REVIEW_GRACE_SECONDS
+    return ready_at
+
+
+def _claim_knowledge_batch(vault, db, approvals, *, runtime_config=None, knowledge_mode="batch",
+                           active_scopes=frozenset(), excluded_terms=frozenset(),
+                           preferred_avoid_domains=frozenset(), split_unrelated=False):
+    config = runtime.ensure(runtime_config)
+    allowed = semantic.approved_versions(approvals, destination=config.required_destinations(runtime.KNOWLEDGE_ROLES))
+    approved = _knowledge_rows(db, allowed)
+    now = time.time()
+    ready_at = _new_knowledge_at(vault, approved, knowledge_mode, now)
     versions = [row["sha256"] for row in approved if row["phase"] == "ready"]
     folders = {row["sha256"]: row["folder"] for row in approved}
     state, manifest = _knowledge_batch(
         vault, db, versions, folders,
-        allow_new=not pending_articles or overdue, mode=knowledge_mode,
+        allow_new=ready_at is not None and ready_at <= now, mode=knowledge_mode,
         active_scopes=active_scopes, excluded_terms=excluded_terms,
         preferred_avoid_domains=preferred_avoid_domains,
         split_unrelated=split_unrelated,
@@ -1018,10 +1034,15 @@ class WatchJobs:
                     ).fetchall()
                     due = any(row["attempts"] < retry_limit_for(row["error"]) and row["next_at"] <= now
                               for row in pending)
-                    if not due and not (allowed and any(sha in allowed for sha, in db.execute(
-                            "SELECT w.sha256 FROM workflow w LEFT JOIN knowledge_sources s USING (sha256) "
-                            "WHERE w.phase='ready' AND s.sha256 IS NULL"))):
-                        return
+                    if not due:
+                        rows = _knowledge_rows(db, allowed, unassigned_only=True)
+                        ready_at = _new_knowledge_at(vault, rows, knowledge_mode, now)
+                        if ready_at is None:
+                            return
+                        if ready_at > now:
+                            if self._next_retry is None or ready_at < self._next_retry:
+                                self._next_retry = ready_at
+                            return
                 if knowledge_mode != "batch":
                     self._knowledge = self._knowledge_pool.submit(
                         _knowledge_worker, vault, approvals, runtime_config, knowledge_mode,
@@ -1354,9 +1375,9 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
                 result["errors"].append({"file": "columns", "error": type(exc).__name__})
         wake = _next_work(db, jobs, approvals, runtime_config) if not _busy(jobs) else 0
+        result.update(status(vault, connection=db))
         external_write = db.execute("PRAGMA data_version").fetchone()[0] != generation
     databases = watch_inventory.queue_files(vault)
-    result.update(status(vault))
     outputs = _watch_outputs(vault)
     if incremental and checked_intake != databases[0]:
         return result

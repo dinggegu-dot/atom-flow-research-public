@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Event
+import time
 import unittest
 from unittest.mock import patch
 
@@ -193,10 +194,10 @@ class LiveInventoryTests(unittest.TestCase):
         self.add(2)
         normal = workflow.status
 
-        def restore(vault):
+        def restore(vault, **options):
             with closing(workflow.database(vault)) as other, other:
                 other.execute("DELETE FROM workflow WHERE rowid=1")
-            return normal(vault)
+            return normal(vault, **options)
 
         with patch.object(workflow, "status", side_effect=restore):
             self.assertEqual(len(self.cycle()["articles"]), 1)
@@ -322,6 +323,33 @@ class LiveInventoryTests(unittest.TestCase):
                 knowledge_worker.assert_not_called()
             finally:
                 release.set()
+
+    def test_waiting_for_long_article_never_spins_up_empty_knowledge_workers(self):
+        fast, slow = "a" * 64, "b" * 64
+        self.permit(fast, slow)
+        now = time.time()
+        with closing(workflow.database(self.vault)) as db:
+            with db:
+                db.executemany("INSERT INTO workflow(sha256,folder,admitted,phase) VALUES(?,?,?,?)",
+                               ((fast, "已签发", int(now) - 180, "ready"), (slow, "长文", int(now), "admitted")))
+                db.execute("INSERT INTO workflow_events(scope,kind,at) VALUES(?, 'article_signed', ?)",
+                           (fast, now))
+            for mode, seconds in (("curator", 30), ("batch", 120)):
+                with self.subTest(mode=mode), workflow.WatchJobs(knowledge_workers=1) as jobs, \
+                        patch.object(jobs._knowledge_pool, "submit") as submit:
+                    for _ in range(10):
+                        jobs.schedule_knowledge(self.vault, self.policy, knowledge_mode=mode, db=db)
+                    self.assertEqual(jobs._next_retry, now + seconds)
+                    submit.assert_not_called()
+                    with patch.object(workflow.time, "time", return_value=now + seconds), \
+                            patch.object(workflow, "_in_final_review", return_value=True):
+                        jobs._next_retry = None
+                        jobs.schedule_knowledge(self.vault, self.policy, knowledge_mode=mode, db=db)
+                        self.assertEqual(jobs._next_retry, now + seconds + 5)
+                        submit.assert_not_called()
+                    with patch.object(workflow.time, "time", return_value=now + seconds + 5):
+                        jobs.schedule_knowledge(self.vault, self.policy, knowledge_mode=mode, db=db)
+                    submit.assert_called_once()
 
     def test_bound_listener_does_not_sleep_on_a_second_file_still_being_written(self):
         workflow.seed_baseline(self.vault, self.inbox)
