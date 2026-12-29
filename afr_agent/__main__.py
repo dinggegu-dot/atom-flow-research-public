@@ -44,8 +44,8 @@ def main():
     watch.add_argument("--legacy-db", type=Path)
     watch.add_argument("--settle-seconds", type=float, default=2)
     watch.add_argument("--interval", type=float, default=3)
-    watch.add_argument("--intake-batch-size", type=int, default=128,
-                       help="连续监听每轮最多收录的新版本数（1–256）。首批最多 8 篇，单次模式不限。")
+    watch.add_argument("--intake-batch-size", type=int, default=256,
+                       help="连续监听每轮最多收录的新版本数（1–256，默认 256）。首批最多 8 篇，单次模式不限。")
     watch.add_argument("--once", action="store_true")
     watch.add_argument("--summary", action="store_true", help="仅输出队列数量、错误代码和知识批次概况")
     watch.add_argument("--new-articles", action="store_true", help="按首次启用后的新投放自动授权")
