@@ -67,6 +67,14 @@ class OutputRecoveryTests(unittest.TestCase):
             self.assertEqual(result["collected"], 1)
             self.assertIn("invalid_knowledge_state", {item["error"] for item in result["errors"]})
             self.assertEqual(path.read_bytes(), before)
+            workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
+            with patch.object(knowledge, "refresh_views", side_effect=AssertionError):
+                cached = workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
+            self.assertIn("invalid_knowledge_state", {item["error"] for item in cached["errors"]})
+            # 隔离的合成夹具恢复成可用空账本后，下一轮即应解除这一错误。
+            knowledge._save(path, knowledge._state(path.with_name("empty.json")))
+            repaired = workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
+            self.assertNotIn("invalid_knowledge_state", {item["error"] for item in repaired["errors"]})
 
     def test_source_outbox_read_error_preserves_pending_work(self):
         source = self.vault / fast_index.OUTBOX_PATH

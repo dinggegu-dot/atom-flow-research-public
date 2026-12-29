@@ -219,9 +219,9 @@ def main():
                 if not args.new_articles and legacy_db is None:
                     workflow.check_intake_roots(vault, inbox)
                     domain_index.initialize_if_empty(vault)
-                view_error = None
+                view_error = startup_clock = None
                 try:
-                    knowledge.refresh_on_startup(vault)
+                    startup_clock = knowledge.refresh_on_startup(vault)
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     view_error = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
                 home_cache = dashboard.DashboardCache()
@@ -231,7 +231,7 @@ def main():
                                           settle_seconds=args.settle_seconds,
                                           preserve_original=not args.interpret,
                                           new_articles=args.new_articles, legacy_db=legacy_db,
-                                          rename_generic=args.rename_generic, jobs=jobs,
+                                          rename_generic=args.rename_generic, jobs=jobs, startup_clock=startup_clock,
                                           runtime_config=cycle_runtime,
                                           knowledge_mode=args.knowledge_mode,
                                           article_workers=article_workers,

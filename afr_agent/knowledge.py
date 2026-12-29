@@ -2127,7 +2127,7 @@ def _remember_equivalent_canvases(vault, state, previous):
 
 
 def refresh_on_startup(vault, *, nonblocking=False):
-    """只在完整发布且没有待处理标记时记住签名。异常中断保留重试机会。"""
+    """只在完整发布时记住签名，返回启动检查实际看到的日期版本。"""
     from . import watch_inventory
 
     ledger = inside(vault, f"{STATE}/ledger.json")
@@ -2151,7 +2151,7 @@ def refresh_on_startup(vault, *, nonblocking=False):
 
     before = signature()
     if previous == before and not dirty.exists():
-        return
+        return clock
     try:
         prior = json.loads(previous) if previous else None
     except ValueError:
@@ -2164,8 +2164,9 @@ def refresh_on_startup(vault, *, nonblocking=False):
                 and not any("pending" in x for x in state.get("markdown_boundaries", {}).values())):
             storage.write_projection(marker, previous, signature())
 
-    return refresh_views(vault, force=not only_dates, source_dates_changed=only_dates,
-                         nonblocking=nonblocking, _on_published=remember)
+    refresh_views(vault, force=not only_dates, source_dates_changed=only_dates,
+                  nonblocking=nonblocking, _on_published=remember)
+    return clock
 
 
 def refresh_views(vault, *, source_dates_changed=False, force=False, selected=None, nonblocking=False,

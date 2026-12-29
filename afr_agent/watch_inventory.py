@@ -89,8 +89,6 @@ def date_revision(vault):
 
 
 def external_dates(previous, current, added, before_scan):
-    if previous is None:
-        return False
     if not previous or not current or previous[0] != current[0]:
         return True
     if added == 0:

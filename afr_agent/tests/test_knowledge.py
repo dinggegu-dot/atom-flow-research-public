@@ -7,7 +7,7 @@ import sqlite3
 import unittest
 from unittest.mock import patch
 
-from afr_agent import knowledge, questions
+from afr_agent import knowledge, questions, workflow
 from afr_agent.library import RequestError
 from afr_agent.tests import test_questions
 
@@ -46,6 +46,23 @@ class KnowledgeTests(unittest.TestCase):
             self.event(first, origin="甲公司", stage="审批", quote="甲公司审批机器人项目预算十亿元。"),
             self.event(second, origin="乙公司", stage="支付", quote="乙公司已支付机器人项目首期两亿元。")
         ]}]}
+
+    def test_date_repair_between_startup_and_first_tick_is_applied(self):
+        first, second = self.evidence()
+        result = knowledge.run(self.vault, [first, second], self.policy, lambda *_: self.proposal(first, second))
+        topic, = result["topic_ids"]
+        path = self.vault / knowledge.STATE / "ledger.json"
+        for run in range(3):
+            with workflow.WatchJobs() as jobs:
+                checked = knowledge.refresh_on_startup(self.vault)
+                changed = 1791907200000000000 + run
+                with closing(sqlite3.connect(self.vault / ".afr/intake.sqlite")) as db, db:
+                    db.execute("UPDATE source_times SET modified_ns=? WHERE sha=?", (changed, first))
+                output = workflow.cycle(self.vault, self.fixture.inbox, jobs=None if run == 1 else jobs,
+                                        startup_clock=None if run == 2 else checked, settle_seconds=0)
+                self.assertFalse(output["errors"])
+                events = knowledge._state(path)["topics"][topic]["events"]
+                self.assertEqual([e["source_modified_ns"] for e in events if e["sha256"] == first], [changed])
 
     def test_restart_applies_offline_date_repairs_without_new_inbox_files(self):
         first, second = self.evidence()

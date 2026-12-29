@@ -1199,7 +1199,7 @@ def _next_work(db, jobs, approvals, runtime_config):
 
 def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=False, new_articles=False,
           legacy_db=None, rename_generic=False, jobs=None, runtime_config=None, knowledge_mode="batch",
-          article_workers=None, auto_rebind_device=False):
+          article_workers=None, auto_rebind_device=False, startup_clock=None):
     holder = jobs if jobs is not None else _last_cycle
     options = (vault, inbox, approvals, settle_seconds, preserve_original, new_articles, legacy_db,
                rename_generic, runtime_config, knowledge_mode, article_workers, auto_rebind_device)
@@ -1270,16 +1270,21 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     # 预览会写入归属记录。日期检查只认此时的数据库，不能给稍后的外部写入背书。
     checked_intake = watch_inventory.database_files(vault, "intake.sqlite") if incremental else None
     added_dates = collected.get("dates_recorded", 0)
+    invalid_view = None
     try:
         external_dates = False
         if incremental and (added_dates or checked_intake != jobs.date_inputs):
             revision = watch_inventory.date_revision(vault)
+            # 冷启动与首轮扫描之间也可能有人修订旧日期。未经过启动检查的调用者只在首轮完整比对。
+            previous = jobs.date_revision if jobs.date_revision is not None else startup_clock
             external_dates = watch_inventory.external_dates(
-                jobs.date_revision, revision, added_dates, observed.get("prior_date_revision"))
+                previous, revision, added_dates, observed.get("prior_date_revision"))
             jobs.date_revision, jobs.date_inputs = revision, checked_intake
+        elif jobs is None and startup_clock is not None and not added_dates:
+            external_dates = startup_clock != watch_inventory.date_revision(vault)
         if added_dates or external_dates:
             from . import knowledge
-            if external_dates:
+            if external_dates and jobs is not None:
                 # 备份恢复或库外补录可能改了旧日期，不能只按本轮新增的版本判断。
                 jobs.dates = knowledge.SourceDateIndex()
             knowledge.refresh_views(vault, source_dates_changed=True,
@@ -1289,8 +1294,11 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
         from . import knowledge
         if jobs is not None:
             jobs.date_inputs = jobs.date_revision = ()
-        result["errors"].append({"file": knowledge.OVERVIEW,
-                                 "error": str(exc) if isinstance(exc, RequestError) else "local_io_failed"})
+        issue = {"file": knowledge.OVERVIEW,
+                 "error": str(exc) if isinstance(exc, RequestError) else "local_io_failed"}
+        result["errors"].append(issue)
+        if issue["error"] == "invalid_knowledge_state":
+            invalid_view = issue
     now = int(time.time())
     views_pending = False
     with contextlib.closing(database(vault)) as db:
@@ -1359,7 +1367,7 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             from . import knowledge
 
             dirty = vault / knowledge.VIEWS_DIRTY
-            if _stamp(dirty) and _stamp(vault / knowledge.STATE / "ledger.json"):
+            if not invalid_view and _stamp(dirty) and _stamp(vault / knowledge.STATE / "ledger.json"):
                 try:
                     knowledge.refresh_on_startup(vault, nonblocking=True)
                 except (OSError, ValueError, sqlite3.Error) as exc:
@@ -1393,10 +1401,12 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
         jobs._settle_at = observed.get("settle_at")
         if jobs.inventory is None:
             return result
+    # 不完整的账本无法靠重复排版修复。保留明确错误，账本、标记或投放变化立即唤醒。
+    wait_for_repair = invalid_view is not None and result["errors"] == [invalid_view]
     # 扫描/调度期间若有新文件、热指令或许可变更，不能用本轮旧结果盖过变更。
     if (wake > time.time() and not _busy(jobs) and observed.get("dirs") and not observed.get("unstable")
             and not result["settling"]
-            and not views_pending and not result["collected"] and not result["renamed"] and not result["errors"]
+            and not views_pending and not result["collected"] and not result["renamed"] and (not result["errors"] or wait_for_repair)
             and all(stamp[3] < started for stamp in observed["dirs"].values())
             and inputs == _watch_inputs(vault, policy, legacy_db)):
         holder.idle = dict(observed, options=options, inputs=inputs, outputs=outputs,
