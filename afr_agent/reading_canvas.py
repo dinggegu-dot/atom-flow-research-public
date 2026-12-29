@@ -2,6 +2,7 @@
 import html
 import os
 import stat
+from itertools import accumulate
 from math import ceil
 from pathlib import PurePosixPath
 import re
@@ -172,7 +173,10 @@ def _catalog_rows(group, color, node, heights, sizes, *, offset=0, top=180):
             rows.append(cached[0])
             pixels += cached[1]
         number = offset + start
-        title = f"## 第 {number + 1} 至 {number + len(chunk)} 篇" if len(chunk) > 1 else f"## 第 {number + 1} 篇"
+        # 分页边界可能往前移。页内编号不受其他页的条数影响，节点 id 按原页码与位置保留。
+        where = "本页第" if offset else "第"
+        end = f" 至 {start + len(chunk)}" if len(chunk) > 1 else ""
+        title = f"## {where} {start + 1}{end} 篇"
         yield node(f"catalog-{number}", title + "\n\n" + "\n".join(rows), color, 0, y, 1080, pixels)
         y += pixels + 32
 
@@ -229,22 +233,49 @@ def include_protected_areas(archive, groups, node, dump):
     return dump(canvas)
 
 
-def _catalog_pages(group, area, color, node, dump, heights, sizes, reuse_child):
-    count = ceil(len(group) / CATALOG_PAGE_SIZE)
+def page_bounds(group, prior=()):
+    """先按标题完整排序。旧分册起点只是分界提示，不参与定位、去重或授权。"""
+    size = CATALOG_PAGE_SIZE
+    total = len(group)
+    packed = [*range(0, total, size), total]
+    count = len(packed) - 1
+    if (count < 2 or not isinstance(prior, list) or len(prior) != count - 1
+            or not all(isinstance(item, str) for item in prior)):
+        return packed
+    positions = {entry[1]: index for index, entry in enumerate(group)}
+    bounds = [0, *(positions.get(head, -1) for head in prior), total]
+    lengths = [right - left for left, right in zip(bounds, bounds[1:])]
+    if min(lengths) < 1:
+        return packed
+    if max(lengths) <= size:
+        return bounds
+
+    # 满页连续前插会让其余每一页都移动一条。一次重排时为插入最集中的页和另一端留空。
+    focus = lengths.index(max(lengths))
+    other = count - 1 if focus != count - 1 else 0
+    room = count * size - total
+    lengths = [size] * count
+    lengths[focus] -= (room + 1) // 2
+    lengths[other] -= room // 2
+    return list(accumulate(lengths, initial=0))
+
+
+def _catalog_pages(group, area, color, node, dump, heights, sizes, publication):
+    bounds = publication.bounds(area, group) if publication else page_bounds(group)
+    count = len(bounds) - 1
     paths = [catalog_path(area, i + 1) for i in range(count)]
     if len(paths) == 1:
         yield paths[0], full_catalog(area, group, node, dump, heights, sizes)
         return
     ranges = []
     for i, path in enumerate(paths):
-        start = i * CATALOG_PAGE_SIZE
-        end = min(len(group), start + CATALOG_PAGE_SIZE)
+        start, end = bounds[i:i + 2]
         label = f"[[{path}|第 {i + 1} 页]]" if i else "第 1 页（本页）"
         ranges.append(f"- {label}　{_short_title(group[start])} 至 {_short_title(group[end - 1])}")
     # 先写分册，再让首页提供入口。首篇签发与原文定位路径均不受分页影响。
     for i in reversed(range(count)):
         offset = i * CATALOG_PAGE_SIZE
-        page = group[offset:offset+CATALOG_PAGE_SIZE]
+        page = group[bounds[i]:bounds[i+1]]
         links = [f"[[{ARCHIVE}|资料档案]]"]
         if i:
             links.append(f"[[{paths[0]}|分类首页]]")
@@ -253,7 +284,7 @@ def _catalog_pages(group, area, color, node, dump, heights, sizes, reuse_child):
         if i + 1 < count:
             links.append(f"[[{paths[i+1]}|下一页]]")
         heading = f"# {area}　{i+1} / {count}\n\n{' · '.join(links)}"
-        if i and reuse_child and reuse_child(paths[i], (heading, color, offset, tuple(page))):
+        if i and publication and publication.reuse_child(paths[i], (heading, color, offset, tuple(page))):
             if heights is not None:
                 sizes.update((entry, heights[entry]) for entry in page if entry in heights)
             yield paths[i], None
@@ -273,7 +304,7 @@ def _catalog_pages(group, area, color, node, dump, heights, sizes, reuse_child):
 
 
 def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, entry_cache=None,
-                  heights=None, dirty=None, containers=None, groups=None, reuse_child=None):
+                  heights=None, dirty=None, containers=None, groups=None, publication=None):
     entries = archive_entries(vault, categories, signed_boards or {}, cache=entry_cache, dirty=dirty,
                               containers=containers)
     cards = [node("root", f"# 资料档案\n\n[[{HOME}|返回阅读首页]]", ROOT_COLOR, 0, 0, 1080, 134)]
@@ -290,7 +321,7 @@ def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, 
         cards.append(node(f"area-{index}", f"## [[{relative}|{area}]]\n\n{len(group)} 篇材料",
                           color, position % 2 * 554, 176 + position // 2 * 152, 526, 116))
         if len(group) > COMPACT_AFTER:
-            pages.update(_catalog_pages(group, area, color, node, dump, heights, sizes, reuse_child))
+            pages.update(_catalog_pages(group, area, color, node, dump, heights, sizes, publication))
             continue
         group_cards = [node("root", f"# {area}\n\n[[{ARCHIVE}|返回资料档案]]", color, 0, 0, 1080, 134)]
         y = 180

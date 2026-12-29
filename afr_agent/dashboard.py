@@ -873,7 +873,7 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
         pages = reading_canvas.archive_pages(
             vault, categories, knowledge._text_node, _compact_canvas, knowledge._card_height,
             signed_boards=signed_boards, entry_cache=cache.entries, heights=cache.heights, dirty=cache.dirty,
-            containers=containers, groups=groups, reuse_child=publication.reuse_child,
+            containers=containers, groups=groups, publication=publication,
         )
         cache.containers = containers
         cache.track(vault)

@@ -2,6 +2,7 @@
 from contextlib import closing
 import json
 import os
+import random
 import subprocess
 import sys
 import unittest
@@ -324,6 +325,56 @@ class ReadingHomeTests(unittest.TestCase):
         self.refresh()
         self.assertFalse(self.cache.changed(self.vault, ()))
         return [self.vault / reading_canvas.catalog_path(name, i) for i in (1, 2)]
+
+    def test_front_insertions_only_rebuild_the_first_page_after_rebalancing(self):
+        first, _ = self.catalog_sample()
+        for n in range(121, 369):
+            folder = first.parent / f"样本{n:03d}"
+            folder.mkdir()
+            (folder / "固定原文.md").write_text(str(n))
+        self.refresh()
+        paths = [self.vault / reading_canvas.catalog_path("科技与产业", i) for i in range(1, 5)]
+        saved = {}
+        for n in range(11):
+            folder = first.parent / f"新增{20-n:02d}"
+            folder.mkdir()
+            (folder / "固定原文.md").write_text(str(n))
+            with patch.object(reading_canvas, "_catalog_rows", wraps=reading_canvas._catalog_rows) as render:
+                self.assertFalse(self.refresh()["protected_paths"])
+            if n:
+                self.assertEqual({call.kwargs["offset"] for call in render.call_args_list}, {0})
+            self.assertIn(f"{folder.name}/固定原文.md", first.read_text())
+            for path in paths[1:]:
+                state = path.read_bytes(), path.stat().st_mtime_ns
+                self.assertEqual(saved.setdefault(path, state), state)
+        published = [page.read_bytes() for page in paths]
+        self.assertFalse(dashboard.refresh_canvas(self.vault)["protected_paths"])
+        self.assertEqual([page.read_bytes() for page in paths], published)
+        catalog = vault_links.Vault(self.vault)
+        links = [raw for path in paths for raw in catalog.document_refs(path.relative_to(self.vault).as_posix())
+                 if raw.endswith("/固定原文.md")]
+        self.assertCountEqual(links, (path.relative_to(self.vault).as_posix()
+                                      for path in first.parent.glob("*/固定原文.md")))
+
+    def test_page_hints_never_filter_entries_or_create_empty_or_oversize_pages(self):
+        self.enterContext(patch.object(reading_canvas, "CATALOG_PAGE_SIZE", 23))
+        group = [("分类", str(i)) for i in range(100)]
+        packed = reading_canvas.page_bounds(group)
+        for broken in (None, [], ["0"] * 4, ["1", "2", "4", "3"], ["3", "9", "12", "移走"], [1] * 4):
+            self.assertEqual(reading_canvas.page_bounds(group, broken), packed)
+        randomizer = random.Random(42)
+        prior = None
+        for i in range(800):
+            if randomizer.random() < 0.35:
+                group.pop(randomizer.randrange(len(group)))
+            else:
+                group.insert(randomizer.randrange(len(group) + 1), ("分类", f"新增{i}"))
+            bounds = reading_canvas.page_bounds(group, prior)
+            self.assertEqual(bounds[0], 0)
+            self.assertEqual(bounds[-1], len(group))
+            self.assertEqual(len(bounds) - 1, (len(group) + 22) // 23)
+            self.assertTrue(all(1 <= b - a <= 23 for a, b in zip(bounds, bounds[1:])))
+            prior = [group[index][1] for index in bounds[1:-1]]
 
     def test_in_place_page_edit_wakes_hot_dashboard(self):
         first, second = self.catalog_sample()

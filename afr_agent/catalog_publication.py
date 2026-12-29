@@ -21,6 +21,14 @@ class Publication:
         self.previous_pages = previous_pages or {}
         self.layout = {}
         self.published_pages = {}
+        self.starts = {}
+
+    def bounds(self, area, group):
+        root = catalog.catalog_path(area)
+        prior = self.saved.get(root, {}).get("starts")
+        bounds = catalog.page_bounds(group, prior)
+        self.starts[root] = [group[i][1] for i in bounds[1:-1]]
+        return bounds
 
     def reuse_child(self, relative, layout):
         """仅复用布局。页码、跳转、顺序和签发入口均一致，且上次确实发布了这页。"""
@@ -111,6 +119,10 @@ class Publication:
             if not self.write(root, fallback) or not self._unchanged(root):
                 return False
             children = []
+        if children:
+            self.saved[root]["starts"] = self.starts[root]
+        else:
+            self.saved[root].pop("starts", None)
         for path in children:
             if path in self.layout:
                 self.published_pages[path] = self.layout[path], dict(self.saved[path])
