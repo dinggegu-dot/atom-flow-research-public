@@ -7,7 +7,8 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from afr_agent import __main__, dashboard, domain_index, knowledge, reading_canvas, semantic, vault_links, workflow
+from afr_agent import (__main__, catalog_publication, dashboard, domain_index, knowledge,
+                       reading_canvas, semantic, vault_links, workflow)
 from afr_agent.tests import test_questions
 
 
@@ -265,6 +266,59 @@ class ReadingHomeTests(unittest.TestCase):
             self.assertIn(second, self.refresh()["protected_paths"])
             self.assertFalse(path.exists())
             self.assertNotIn(second, first.read_text())
+
+    def catalog_sample(self):
+        name = "科技与产业"
+        self.enterContext(patch.object(reading_canvas, "CATALOG_PAGE_SIZE", 120))
+        for n in range(121):
+            folder = self.vault / "资料档案" / name / f"样本{n:03d}"
+            folder.mkdir(parents=True)
+            (folder / "固定原文.md").write_text("合成内容")
+        self.refresh()
+        self.refresh()
+        self.assertFalse(self.cache.changed(self.vault, ()))
+        return [self.vault / reading_canvas.catalog_path(name, i) for i in (1, 2)]
+
+    def test_in_place_page_edit_wakes_hot_dashboard(self):
+        first, second = self.catalog_sample()
+        second.write_text("手写内容")
+        self.assertTrue(self.cache.changed(self.vault, ()))
+        self.refresh()
+        self.assertEqual(second.read_text(), "手写内容")
+        self.assertEqual(first.read_text().count("/固定原文.md"), 121)
+
+    def test_missing_child_during_publication_falls_back_before_index_write(self):
+        first, second = self.catalog_sample()
+        publish = catalog_publication.Publication.write
+
+        def move_after_check(publication, path, content):
+            if path == second.relative_to(self.vault).as_posix() and second.exists():
+                second.rename(self.vault.parent / "移动后的第二页")
+            return publish(publication, path, content)
+
+        with patch.object(catalog_publication.Publication, "write", new=move_after_check):
+            self.assertIn(second.relative_to(self.vault).as_posix(), self.refresh()["protected_paths"])
+        self.assertFalse(second.exists())
+        self.assertNotIn(second.name, first.read_text())
+        self.assertEqual(first.read_text().count("/固定原文.md"), 121)
+
+    def test_manual_area_page_retains_its_subpages_and_current_archive_after_shrink(self):
+        first, second = self.catalog_sample()
+        original = second.read_bytes()
+        data = json.loads(first.read_bytes())
+        data["nodes"][0]["text"] += "\n\n## 自由笔记\n这一段是我写的。"
+        first.write_text(json.dumps(data, ensure_ascii=False))
+        protected = first.read_bytes()
+        (first.parent / "样本000").rename(self.vault.parent / "已移出的材料")
+        for _ in range(2):
+            result = self.refresh()
+            self.assertIn(first.relative_to(self.vault).as_posix(), result["protected_paths"])
+            self.assertEqual(first.read_bytes(), protected)
+            self.assertEqual(second.read_bytes(), original)
+        archive = (self.vault / reading_canvas.ARCHIVE).read_text()
+        self.assertNotIn("样本000", archive)
+        self.assertIn("样本120/固定原文.md", archive)
+        self.assertEqual(archive.count("/固定原文.md"), 120)
 
     def test_external_arrival_and_last_removal_leave_a_navigable_empty_category(self):
         with closing(workflow.database(self.vault)):

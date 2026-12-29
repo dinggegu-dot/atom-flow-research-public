@@ -9,7 +9,7 @@ import re
 import time
 from zoneinfo import ZoneInfo
 
-from . import anchor_views, knowledge, locations, reading_canvas, semantic, workflow
+from . import anchor_views, catalog_publication, knowledge, locations, reading_canvas, semantic, workflow
 from .intake import digest, inside, plain, source_bytes
 from .library import RequestError
 from .questions import _write_projection
@@ -335,6 +335,7 @@ class DashboardCache:
         self.tracked = {}
         self.dirty = set()
         self.progress = ()
+        self.page_checks = deque()
 
     def changed(self, vault, active):
         """外部补签、手改与进度回执不一定改变工作流行。每轮只检查有限数量的旧入口。"""
@@ -348,6 +349,11 @@ class DashboardCache:
             return True
         if any(stamp(path) != prior for path, prior in self.containers.items()):
             return True
+        for _ in range(min(8, len(self.page_checks))):
+            path, prior = self.page_checks.popleft()
+            self.page_checks.append((path, prior))
+            if stamp(path) != prior:
+                return True
         self._sample()
         return bool(self.dirty)
 
@@ -776,18 +782,6 @@ def _compact_canvas(page):
     return json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
-def _catalog_page_available(vault, relative, saved):
-    prior = saved.get(relative)
-    try:
-        current = source_bytes(inside(vault, relative))
-    except FileNotFoundError:
-        return prior is None
-    except (RequestError, IsADirectoryError):
-        return False
-    return bool(prior and (digest(current) == prior.get("bytes")
-                           or prior.get("nodes") and _canvas_digest(current) == prior["nodes"]))
-
-
 def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=(), cache=None, pending_files=0,
                    previews_pending=0):
     from .workflow import database
@@ -811,65 +805,22 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
             saved = json.loads(old)
         except FileNotFoundError:
             old, saved = None, {}
-        protected = []
-
-        def can_page(relative):
-            if _catalog_page_available(vault, relative, saved):
-                return True
-            protected.append(relative)
-            return False
-
+        groups = {}
         pages = reading_canvas.archive_pages(
             vault, categories, knowledge._text_node, _compact_canvas, knowledge._card_height,
             signed_boards=signed_boards, entry_cache=cache.entries, heights=cache.heights, dirty=cache.dirty,
-            containers=containers, can_page=can_page,
+            containers=containers, groups=groups,
         )
         cache.containers = containers
         cache.track(vault)
         pages[reading_canvas.HOME] = home
-        # 移走某类最后一篇后，仍在库中的旧生成页不能留下坏链。手写内容同样受下方校验保护。
-        for index, area in enumerate(reading_canvas.AREAS):
-            relative = reading_canvas.catalog_path(area)
-            if relative in saved and relative not in pages and inside(vault, relative).is_file():
-                pages[relative] = reading_canvas.empty_area_page(area, index, knowledge._text_node, _compact_canvas)
-        for relative in saved:
-            if relative in pages or relative in protected:
-                continue
-            area = reading_canvas.catalog_area(relative)
-            if area and can_page(relative):
-                pages[relative] = reading_canvas.retired_catalog_page(
-                    area, knowledge._text_node, _compact_canvas, has_index=reading_canvas.catalog_path(area) in pages)
-        for relative, content in pages.items():
-            path = inside(vault, relative)
-            previous = saved.get(relative, {})
-            expected = previous.get("bytes")
-            try:
-                try:
-                    current = source_bytes(path)
-                except FileNotFoundError:
-                    current = None
-                actual = digest(current) if current is not None else None
-                if current == content and actual == expected and previous.get("nodes"):
-                    continue
-                if (current and actual != expected and previous.get("nodes")
-                        and _canvas_digest(current) == previous["nodes"]):
-                    expected = actual
-                observed = knowledge._publish_projection(path, content, expected)
-            except RequestError as exc:
-                if str(exc) not in ("user_edit_conflict", "invalid_path"):
-                    raise
-                protected.append(relative)
-                continue
-            saved[relative] = {"bytes": observed, "nodes": _canvas_digest(content)}
+        publication = catalog_publication.Publication(vault, saved)
+        publication.publish(pages, groups, knowledge._text_node, _compact_canvas)
+        cache.page_checks = deque(publication.signatures.items())
         updated = knowledge._json_bytes(saved)
         if updated != old:
             _write_projection(manifest, old, updated)
-    return {"path": reading_canvas.HOME, "protected_paths": protected}
-
-
-def _canvas_digest(content):
-    indexed = knowledge._canvas_by_id(content)
-    return digest(json.dumps(indexed, sort_keys=True, ensure_ascii=False).encode()) if indexed is not None else None
+    return {"path": reading_canvas.HOME, "protected_paths": list(publication.protected)}
 
 
 def _signed_board(vault, sha, folder, fallback):

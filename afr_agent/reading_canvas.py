@@ -200,16 +200,40 @@ def _short_title(entry):
     return plain(title if len(title) <= 18 else title[:17] + "…")
 
 
-def _catalog_pages(group, area, color, node, dump, heights, sizes, can_page):
+def full_catalog(area, group, node, dump, heights, sizes):
+    color = branch_color(AREAS.index(area))
+    cards = [node("root", f"# {area}\n\n[[{ARCHIVE}|返回资料档案]]", color, 0, 0, 1080, 134)]
+    cards.extend(_catalog_rows(group, color, node, heights, sizes))
+    return dump({"nodes": cards, "edges": []})
+
+
+def include_protected_areas(archive, groups, node, dump):
+    """不触碰手改分类页。总目录另列当前有效入口，避免缩页后材料无法打开。"""
+    import json
+
+    canvas = json.loads(archive)
+    cards = canvas["nodes"]
+    top = max(card["y"] + card["height"] for card in cards) + 48
+    for area, (group, available) in groups.items():
+        index = AREAS.index(area)
+        color = branch_color(index)
+        header = next(card for card in cards if card["id"] == f"area-{index}")
+        title = f"[[{catalog_path(area)}|{area}]]" if available else area
+        header["text"] = f"## {title}\n\n{len(group)} 篇 · 完整目录见下方"
+        cards.append(node(f"fallback-{index}", f"## {area}\n\n原分类页已保留，以下为当前档案。", color,
+                          0, top, 1080, 134))
+        for card in _catalog_rows(group, color, node, None, {}, top=top+166):
+            card["id"] = f"fallback-{index}-{card['id']}"
+            cards.append(card)
+        top = cards[-1]["y"] + cards[-1]["height"] + 48
+    return dump(canvas)
+
+
+def _catalog_pages(group, area, color, node, dump, heights, sizes):
     count = ceil(len(group) / CATALOG_PAGE_SIZE)
     paths = [catalog_path(area, i + 1) for i in range(count)]
-    # 用户可能占用同名文件或移走过一页。分类首页回退到全量目录，不把链接指向未知文件。
-    if can_page and not all(can_page(path) for path in paths[1:]):
-        paths = paths[:1]
     if len(paths) == 1:
-        cards = [node("root", f"# {area}\n\n[[{ARCHIVE}|返回资料档案]]", color, 0, 0, 1080, 134)]
-        cards.extend(_catalog_rows(group, color, node, heights, sizes))
-        yield paths[0], dump({"nodes": cards, "edges": []})
+        yield paths[0], full_catalog(area, group, node, dump, heights, sizes)
         return
     ranges = []
     for i, path in enumerate(paths):
@@ -243,7 +267,7 @@ def _catalog_pages(group, area, color, node, dump, heights, sizes, can_page):
 
 
 def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, entry_cache=None,
-                  heights=None, dirty=None, containers=None, can_page=None):
+                  heights=None, dirty=None, containers=None, groups=None):
     entries = archive_entries(vault, categories, signed_boards or {}, cache=entry_cache, dirty=dirty,
                               containers=containers)
     cards = [node("root", f"# 资料档案\n\n[[{HOME}|返回阅读首页]]", ROOT_COLOR, 0, 0, 1080, 134)]
@@ -252,13 +276,15 @@ def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, 
         group = sorted((entry for entry in entries if entry[0] == area), key=lambda item: item[2])
         if not group:
             continue
+        if groups is not None:
+            groups[area] = group
         relative = catalog_path(area)
         color = branch_color(index)
         position = len(cards) - 1
         cards.append(node(f"area-{index}", f"## [[{relative}|{area}]]\n\n{len(group)} 篇材料",
                           color, position % 2 * 554, 176 + position // 2 * 152, 526, 116))
         if len(group) > COMPACT_AFTER:
-            pages.update(_catalog_pages(group, area, color, node, dump, heights, sizes, can_page))
+            pages.update(_catalog_pages(group, area, color, node, dump, heights, sizes))
             continue
         group_cards = [node("root", f"# {area}\n\n[[{ARCHIVE}|返回资料档案]]", color, 0, 0, 1080, 134)]
         y = 180
