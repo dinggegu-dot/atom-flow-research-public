@@ -576,16 +576,6 @@ def _candidate_topic_headers(vault, approvals, destination, search_terms, *, anc
     return headers, len(all_topics), preloaded
 
 
-def _ledger_topic_signature(topic):
-    """提取单个既有主题的事件与佐证签名，用于乐观并发落盘碰撞检测。"""
-    if not isinstance(topic, dict):
-        return (0, (), 0)
-    events = topic.get("events") or ()
-    ids = tuple(sorted(event.get("id", "") for event in events if isinstance(event, dict)))
-    links = sum(len(event.get("evidence_links", ())) for event in events if isinstance(event, dict))
-    return (len(events), ids, links)
-
-
 def _find_commit_conflicts(review, snapshot_topics, current_topics):
     """检测无锁推理期间是否有并发泳道修改了同一老主题或新建了同对象/维度的新主题。"""
     conflicts = set()
@@ -602,7 +592,8 @@ def _find_commit_conflicts(review, snapshot_topics, current_topics):
             continue
         tid = (topic.get("topic_id") or "").strip()
         if tid:
-            if tid in current_topics and _ledger_topic_signature(current_topics[tid]) != _ledger_topic_signature(snapshot_topics.get(tid)):
+            # 只核对本次触及的母题。引文订正、合并或删除不一定改变事件编号或条数。
+            if current_topics.get(tid) != snapshot_topics.get(tid):
                 conflicts.add(tid)
             continue
         obj = (topic.get("object") or "").strip()
@@ -967,6 +958,7 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
     stopping = approvals.stopping if isinstance(approvals, semantic.WatchApprovals) else None
 
     def _call_role_with_failover(active_route, base_route, active_runner, instructions, payload, schema):
+        authorized_versions(active_route.destination)
         try:
             return measured(
                 active_runner, instructions, payload, schema,
@@ -983,14 +975,17 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
                 )
             raise
 
+    # 同一轮可能带着之前查到的旧材料。授权有变时停止本轮，按新范围重建上下文。
+    batch_scope = None
+
     def authorized_versions(destination=None):
         target = required_destinations if destination is None else destination
         versions = semantic.approved_versions(approvals, destination=target)
-        if not new_sources.issubset(versions):
+        if not new_sources.issubset(versions) or (batch_scope is not None and versions != batch_scope):
             raise RequestError("local_only")
         return versions
 
-    authorized_versions()
+    batch_scope = authorized_versions()
     briefs, viewpoint_index, pointers, search_terms = _build_source_manifest(vault, new_sources)
     standard = _load_standard()
 
@@ -1107,6 +1102,7 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
             )
             checkpoint = semantic.fingerprint({
                 "articles": briefs,
+                "scope": semantic.fingerprint(sorted(batch_scope)),
                 "candidate_headers": candidate_headers,
                 "total_authorized_topics": total_topics,
                 "anchor_mode": anchor_mode,
@@ -1191,6 +1187,7 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
                                     + json.dumps(turn_payload, ensure_ascii=False)
                                     + "\n</RESEARCH_DATA_JSON>"
                                 )
+                                authorized_versions(active_route.destination)
                                 t0 = time.monotonic()
                                 res = warm.send_turn(prompt_text)
                                 elapsed_ms = round((time.monotonic() - t0) * 1000)
@@ -1219,6 +1216,7 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
                                     + json.dumps(delta_payload, ensure_ascii=False)
                                     + "\n</TOOL_RESULTS_JSON>"
                                 )
+                                authorized_versions(active_route.destination)
                                 t0 = time.monotonic()
                                 res = warm.send_turn(prompt_text)
                                 elapsed_ms = round((time.monotonic() - t0) * 1000)
@@ -1243,6 +1241,7 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
                                     turn_payload["preloaded_topics"] = preloaded_topics
                                 if knowledge._payload_size(turn_payload) > MAX_PAYLOAD_CHARS and tool_history:
                                     turn_payload["tool_history"] = tool_history[-2:]
+                                authorized_versions(active_route.destination)
                                 turn_out, turn_timing = measured(
                                     active_runner, round_instructions, turn_payload, turn_schema,
                                     stopping=stopping, model=active_route.model, effort=active_route.effort,

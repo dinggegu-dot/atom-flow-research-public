@@ -229,6 +229,38 @@ class SignedSourceTests(unittest.TestCase):
         self.topic = {"object": "合成设备", "dimension": "试点进度", "category": "other",
                       "links": [self.link]}
 
+    def test_revoking_an_old_source_invalidates_in_flight_and_saved_drafts(self):
+        initial = self.policy.read_text()
+        self.policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": [self.sha, "b" * 64]}))
+        calls = []
+
+        def reply(_instructions, payload, schema):
+            if schema == curator.CURATOR_TURN_SCHEMA:
+                calls.append("propose")
+                self.policy.write_text(initial)
+                return {"action": "commit", "tool_calls": [], "updates": [self.topic]}
+            calls.append("review")
+            return {"approved_topic_numbers": [1], "dropped_topic_numbers": [], "patched_topics": [],
+                    "added_topics": []}
+
+        with self.assertRaisesRegex(RequestError, "local_only"):
+            curator.run(self.vault, [self.sha], self.policy, reply)
+        self.assertEqual(calls, ["propose"])
+        self.assertFalse(knowledge._state(self.vault / knowledge.STATE / "ledger.json")["topics"])
+        result = curator.run(self.vault, [self.sha], self.policy, reply)
+        self.assertEqual(calls, ["propose", "propose", "review"])
+        self.assertEqual(result["added_events"], 1)
+        self.policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": [self.sha, "c" * 64]}))
+        curator.run(self.vault, [self.sha], self.policy, lambda *_: self.fail("已发布的批次无需重发"))
+
+    def test_reconcile_detects_amended_and_merged_topics_without_recounting(self):
+        review = {"topics": [{"topic_id": "k-example"}]}
+        original = {"k-example": {"events": [{"id": "e-1", "claim": "仅一号线试点"}]}}
+        changed = {"k-example": {"events": [{"id": "e-1", "claim": "仅二号线试点"}]}}
+        for current in (changed, {}):
+            self.assertEqual(set(curator._find_commit_conflicts(review, original, current)), {"k-example"})
+        self.assertFalse(curator._find_commit_conflicts(review, original, dict(original)))
+
     def test_signatures_and_explicit_pointers_survive_draft_and_review(self):
         for changes, error in (
             ({"date": "2025-06"}, "viewpoint_date_mismatch"),
