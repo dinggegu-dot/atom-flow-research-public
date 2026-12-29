@@ -1301,6 +1301,12 @@ def publication_paths(vault, identifier, folder, *, publication=None, mapping=No
 
 def reviewed_plan(vault, identifier, *, source=None, proof=None):
     """跨篇使用已完成发表的固定校读版本，避免把手改当成模型签发。"""
+    plan, _ = reviewed_article(vault, identifier, source=source, proof=proof)
+    return plan
+
+
+def reviewed_article(vault, identifier, *, source=None, proof=None):
+    """返回同一份签发回执校验过的计划和位置，包括为保留手改而另存的白板。"""
     folder, evidence = source if source is not None else evidence_for(vault, identifier)
     path = receipt(vault, identifier, "publication")
     if not path.is_file():
@@ -1313,7 +1319,7 @@ def reviewed_plan(vault, identifier, *, source=None, proof=None):
     actual = {key: value for key, value in publication.items() if key != "paths"}
     if actual != {"sha256": identifier, "plan_sha256": plan["plan_sha256"], "state": "published"}:
         raise RequestError("invalid_review_receipt")
-    return plan
+    return plan, paths
 
 
 def card_supplements(vault, identifier, evidence, plan):

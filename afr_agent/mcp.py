@@ -11,7 +11,8 @@ import sqlite3
 import sys
 from urllib.parse import quote
 
-from . import anchor_views, entities, fast_index, knowledge, legacy_mcp, locations, mcp_articles, questions, runtime, semantic, storage
+from . import (anchor_views, entities, evidence_quality, fast_index, knowledge, legacy_mcp, locations,
+               mcp_articles, questions, runtime, semantic, storage)
 from .intake import inside
 from .knowledge_access import quote_only, visible_events
 from .library import RequestError
@@ -535,7 +536,7 @@ class ResearchTools:
                 path = f"{source_path}#^e{number}"
                 matches.append({
                     "evidence_number": number,
-                    "snippet": text[max(0, pos - 40):pos + 160].replace("\n", " "),
+                    "snippet": evidence_quality.hit_excerpt(text, folded, pos).replace("\n", " "),
                     "source_path": path,
                     "obsidian_uri": self._obsidian_uri(path),
                 })
@@ -566,12 +567,14 @@ class ResearchTools:
                 title = folder.name.rsplit(" · ", 1)[0]
             title_folded = title.casefold()
             title_hit = entities.matches_query(title_folded, groups)
-            plan = None
+            plan = board_rel = None
             if scope != "source":
                 try:
-                    plan = reviewed_plan(self.vault, sha, source=(folder, evidence))
-                except RequestError:
-                    plan = None
+                    plan, paths = semantic.reviewed_article(self.vault, sha, source=(folder, evidence))
+                    board_rel = paths["canvas"]
+                except DATA_ERRORS:
+                    # 校读回执不可用时，只使用上面已核对的固定原文。
+                    pass
 
             matched_vps = []
             matched_cards = []
@@ -618,14 +621,12 @@ class ResearchTools:
             if not (title_hit or matched_vps or matched_cards or matched_parts):
                 continue
             score = (4 if title_hit else 0) + len(matched_vps) * 3 + len(matched_cards) * 2 + len(matched_parts)
-            board_rel = f"{rel_folder}/文章白板.canvas"
-            entry = {
-                "sha256": sha,
-                "title": title,
-                "folder": rel_folder,
-                "article_board_path": board_rel,
-                "obsidian_uri": self._obsidian_uri(board_rel),
-            }
+            source_path = f"{rel_folder}/固定原文.md"
+            target = board_rel or (matched_parts[0]["source_path"] if matched_parts else source_path)
+            entry = {"sha256": sha, "title": title, "folder": rel_folder,
+                     "source_path": source_path, "obsidian_uri": self._obsidian_uri(target)}
+            if board_rel:
+                entry["article_board_path"] = board_rel
             if matched_vps:
                 entry["matched_viewpoints"] = matched_vps
             if matched_cards:

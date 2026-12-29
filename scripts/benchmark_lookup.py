@@ -1,6 +1,7 @@
 """同一批独立合成原件，测本机命令使用的检索函数和 MCP 文章工具。无真实模型。"""
 import argparse
 import hashlib
+import inspect
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -53,6 +54,11 @@ def measure(root, size, paragraphs, rounds):
     found = timed("find_source", lambda: library.search(vault, needle, 10, "source"))
     hit, = found["hits"]
     read = timed("open_hit", lambda: library.read(vault, hit["ref"], hit["revision"]))
+    if "path" in inspect.signature(library.read).parameters:
+        direct = timed("open_hit_by_path",
+                       lambda: library.read(vault, hit["ref"], hit["revision"], path=hit["path"]))
+        if read != direct:
+            raise RuntimeError("按路径回读与按固定标识回读不一致")
     if needle not in hit["excerpt"] or needle not in read["text"] or found["skipped_notes"]:
         raise RuntimeError("原文或段落内容与命中不符")
     response = timed("mcp_find_source", lambda: tool.call("search_articles", {"scope": "source", "query": needle}))

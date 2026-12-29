@@ -137,6 +137,33 @@ def excerpt(text: str, limit: int, *, focus="", start=0) -> str:
     return source[start:end].strip()
 
 
+def hit_excerpt(text: str, folded: str, offset: int) -> str:
+    """从大小写折叠后的命中位置回到原字，保留换行，不把边界的半个数字当作摘录。"""
+    if len(text) != len(folded):
+        seen = 0
+        for index, char in enumerate(text):
+            seen += len(char.casefold())
+            if seen > offset:
+                offset = index
+                break
+    start, end = max(0, offset - 40), min(len(text), offset + 160)
+    if not start and end == len(text):
+        return text
+    for match in _numbers(text):
+        if match.start() >= end:
+            break
+        left, right = match.span()
+        if left < start < right or left < end < right:
+            if left <= offset < right:
+                # 命中数量本身时取完整数量，超长编号只提供原文定位。
+                return text[left:right] if right - left <= 200 else ""
+            if right <= offset:
+                start = right
+            else:
+                end = left
+    return text[start:end]
+
+
 def _direction(match: re.Match) -> int:
     if match["op"] or match["sign"] == "±":
         return 0

@@ -25,6 +25,7 @@ def main():
     read = actions.add_parser("read")
     read.add_argument("--ref", required=True)
     read.add_argument("--revision", required=True)
+    read.add_argument("--path", help="搜索命中的库内相对路径，仅在该笔记核对段落和版本")
     scan = actions.add_parser("scan")
     scan.add_argument("--inbox", type=Path, required=True)
     scan.add_argument("--legacy-db", type=Path)
@@ -307,7 +308,7 @@ def main():
             from .reconcile import adopt_candidate
             data = adopt_candidate(vault, args.batch, args.position)
         else:
-            data = library.read(vault, args.ref, args.revision)
+            data = library.read(vault, args.ref, args.revision, path=args.path)
         result = {**data, "version": 1, "ok": True}
     except KeyboardInterrupt:
         return 130
