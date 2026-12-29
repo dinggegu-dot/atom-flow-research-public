@@ -112,6 +112,8 @@ def archive_entries(vault, categories, signed_boards, *, cache=None, dirty=None,
             for folder in folders:
                 relative = f"{top}/{item.name}" if direct else f"{top}/{item.name}/{folder.name}"
                 area = item.name if item.name in AREAS else categories.get(relative, "综合研究")
+                title, separator, version = folder.name.rpartition(" · ")
+                versioned = separator and re.fullmatch("[0-9a-f]{16,64}", version)
                 signed = signed_boards.get(relative)
                 previous = cache.get(folder.path) if cache is not None else None
                 metadata = (signed, area)
@@ -126,13 +128,12 @@ def archive_entries(vault, categories, signed_boards, *, cache=None, dirty=None,
                     entry = None
                     if direct or _regular(f"{folder.path}/固定原文.md"):
                         board = signed or f"{relative}/文章白板.canvas"
-                        entry = (area, relative, folder.name.rsplit(" · ", 1)[0],
+                        entry = (area, relative, title if versioned else folder.name,
                                  board if _regular(inside(vault, board)) else None)
                 current[folder.path] = key, entry
                 if entry is None:
                     continue
-                _, separator, version = folder.name.rpartition(" · ")
-                identity = version if separator and re.fullmatch("[0-9a-f]{16,64}", version) else relative
+                identity = version if versioned else relative
                 if identity not in catalog or top == "资料档案":
                     catalog[identity] = entry
     if cache is not None:
@@ -199,9 +200,23 @@ def retired_catalog_page(area, node, dump, *, has_index):
     return dump({"nodes": [node("root", text, ROOT_COLOR, 0, 0, 1080, 182)], "edges": []})
 
 
-def _short_title(entry):
-    title = entry[2]
-    return plain(title if len(title) <= 18 else title[:17] + "…")
+def _range_titles(group, bounds):
+    """长系列标题常只差期次。先保留首尾，仍然重名时再显示中间有差异的部分。"""
+    titles = {group[index][2] for a, b in zip(bounds, bounds[1:]) for index in (a, b - 1)}
+    short = {}
+    similar = {}
+    for title in titles:
+        label = title if len(title) <= 18 else title[:7] + "…" + title[-10:]
+        short[title] = label
+        if len(title) > 18:
+            similar.setdefault(label, []).append(title)
+    for series in similar.values():
+        if len(series) < 2:
+            continue
+        start = max(7, len(os.path.commonprefix(series)) - 3)
+        for title in series:
+            short[title] = title[:7] + "…" + title[start:start + 9] + ("…" if len(title) > start + 9 else "")
+    return short
 
 
 def full_catalog(area, group, node, dump, heights, sizes):
@@ -268,10 +283,16 @@ def _catalog_pages(group, area, color, node, dump, heights, sizes, publication):
         yield paths[0], full_catalog(area, group, node, dump, heights, sizes)
         return
     ranges = []
+    titles = _range_titles(group, bounds)
     for i, path in enumerate(paths):
         start, end = bounds[i:i + 2]
-        label = f"[[{path}|第 {i + 1} 页]]" if i else "第 1 页（本页）"
-        ranges.append(f"- {label}　{_short_title(group[start])} 至 {_short_title(group[end - 1])}")
+        page_label = f"第 {i + 1} 页" if i else "第 1 页（本页）"
+        label = f"[[{path}|{page_label}]]" if i else page_label
+        first, last = titles[group[start][2]], titles[group[end - 1][2]]
+        span = first if first == last else f"{first} 至 {last}"
+        numbers = f"第 {start + 1} 至 {end} 篇" if end > start + 1 else f"第 {end} 篇"
+        visible = f"{page_label}　{numbers}　{span}"
+        ranges.append((f"- {label}　{numbers}　{plain(span)}", 36 * ceil((text_width(visible) + 4) / 90)))
     # 先写分册，再让首页提供入口。首篇签发与原文定位路径均不受分页影响。
     for i in reversed(range(count)):
         offset = i * CATALOG_PAGE_SIZE
@@ -294,8 +315,8 @@ def _catalog_pages(group, area, color, node, dump, heights, sizes, publication):
         if not i:
             for j in range(0, count, 12):
                 batch = ranges[j:j+12]
-                text = f"## 按标题查找 · 共 {len(group)} 篇\n\n" + "\n".join(batch)
-                pixels = 104 + 36 * len(batch)
+                text = f"## 按标题查找 · 共 {len(group)} 篇\n\n" + "\n".join(line for line, _ in batch)
+                pixels = 104 + sum(height for _, height in batch)
                 cards.append(node(f"pages-{j}", text, color, 0, top, 1080, pixels))
                 top += pixels + 32
         cards.extend(_catalog_rows(page, color, node, heights, sizes,

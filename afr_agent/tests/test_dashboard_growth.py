@@ -583,6 +583,30 @@ class ReadingHomeTests(unittest.TestCase):
             self.refresh()
         self.assertIn(paths["canvas"], page.read_text())
 
+    def test_paged_lookup_distinguishes_issues_and_retains_long_legacy_titles(self):
+        self.enterContext(patch.object(reading_canvas, "CATALOG_PAGE_SIZE", 40))
+        area = "科技与产业"
+        prefix = "设备使用情况及分母变动观察月报补充说明"
+        suffix = "第一组和第二组未扣除检修的统计"
+        path = self.vault / reading_canvas.catalog_path(area)
+        titles = [prefix + "本地稿"] * 80 + [f"{prefix}第{i:03d}期{suffix}" for i in range(40)]
+        titles.extend(f"{prefix}附录第{i:03d}期" for i in range(40))
+        for i, title in enumerate(titles):
+            folder = path.parent / f"{title} · {i:016x}"
+            folder.mkdir(parents=True)
+            (folder / "固定原文.md").write_text("合成样例")
+        legacy = path.parent / "旧题名 · 针对甲组"
+        legacy.mkdir()
+        (legacy / "固定原文.md").write_text("旧件")
+        self.assertFalse(self.refresh()["protected_paths"])
+        index = next(card for card in json.loads(path.read_bytes())["nodes"] if card["id"] == "pages-0")
+        for entry in ("第 1 至 40 篇", "第 41 至 80 篇", "第038期第一组", "第039期第一组", "附录第039期"):
+            self.assertIn(entry, index["text"])
+        pages = [(self.vault / reading_canvas.catalog_path(area, i)).read_text() for i in range(1, 6)]
+        self.assertEqual(sum(page.count("/固定原文.md") for page in pages), 161)
+        self.assertIn("- 旧题名 · 针对甲组　", pages[0])
+        self.assertIn(f"- {prefix}第038期{suffix}　", "".join(pages))
+
     def test_legacy_folders_without_a_version_may_share_a_title(self):
         for area in ("科技与产业", "宏观与金融"):
             folder = self.vault / "资料档案" / area / "合成观察"
