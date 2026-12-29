@@ -8,7 +8,7 @@ import re
 import sqlite3
 import time
 
-from . import anchor_views, antigravity, entities, knowledge, mcp, runtime, semantic
+from . import anchor_views, antigravity, entities, knowledge, material_quality, mcp, runtime, semantic
 from .codex import measured, run_structured
 from .evidence_quality import excerpt
 from .intake import exclusive_json, inside
@@ -363,6 +363,8 @@ def _build_source_manifest(vault, new_sources):
             "opening": opening,
             "viewpoints": vp_briefs,
         }
+        if limits := material_quality.reading_limits(evidence):
+            brief["reading_limits"] = limits
         if fallback_cards:
             brief["fallback_cards"] = fallback_cards
         briefs.append(brief)

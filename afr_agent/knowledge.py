@@ -15,6 +15,7 @@ import unicodedata
 from . import anchor_views, knowledge_hierarchy, locations, reading_canvas, runtime, semantic, storage
 from .board_style import ROOT_COLOR, branch_color
 from .codex import measured, run_structured
+from .material_quality import reading_limits
 from .evidence_quality import display_mismatch, excerpt as source_excerpt, fact_key, opposing_values, valid_date as _valid_date, whole_quote
 from .intake import _file_stamp, digest, exclusive_json, inside, plain, source_bytes, source_day
 from .library import RequestError
@@ -362,6 +363,8 @@ def _article_payload(vault, scope):
         article = {"sha256": sha, "plan_sha256": plan["plan_sha256"],
                    "title": _short(evidence["title"], 180), "published_at": _publication_date(evidence),
                    "opening": _short(opening, 240), "cards": article_cards}
+        if limits := reading_limits(evidence):
+            article["reading_limits"] = limits
         if omitted := len(all_cards) - len(article_cards):
             article["omitted_cards"] = omitted
         records.append(article)

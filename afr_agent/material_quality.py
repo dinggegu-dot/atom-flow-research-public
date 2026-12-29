@@ -7,7 +7,8 @@ COVERAGE_NOTES = frozenset({
     "仅提取 PDF 文字，图表与版面仍需核对",
     "已提取 PPTX 幻灯片文字、表格与演讲备注，纯图版面仍可回看原件",
 })
-_PAGE = re.compile(r"第 (\d+) 页(?:需要 OCR|无可读文字)")
+_PAGE = re.compile(r"第 (\d{1,8}) 页(?:需要 OCR|无可读文字)")
+_LOCATION = re.compile(r"第 (\d{1,8}) 页")
 
 
 def initialize(db):
@@ -20,6 +21,21 @@ def initialize(db):
 
 def warnings(evidence):
     return [str(message) for message in evidence.get("gaps", ()) if str(message) not in COVERAGE_NOTES]
+
+
+def reading_limits(evidence):
+    """只携带有界页码和范围提示，不能把旧解析器日志或本机路径拼入模型输入。"""
+    issues = warnings(evidence)
+    if not issues:
+        return None
+    pages = sorted({int(hit[1]) for msg in issues if (hit := _LOCATION.search(msg))})
+    ocr = sorted({int(hit[1]) for msg in issues if (hit := _PAGE.search(msg))})
+    return {
+        "warning_count": len(issues),
+        "pages": pages[:32], "ocr_pages": ocr[:32], "more_pages": len(pages) > 32,
+        "table_alignment_uncertain": any("表" in msg or "table" in msg for msg in issues),
+        "note": "只基于可读原文。存在未能完整提取的内容，不能推断缺页、图表或缺失的列，也不能当成零值。",
+    }
 
 
 def record(db, evidence):

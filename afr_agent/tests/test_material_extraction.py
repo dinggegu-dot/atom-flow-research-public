@@ -9,7 +9,8 @@ import unittest
 from unittest.mock import Mock, patch
 from zipfile import ZipFile, BadZipFile
 
-from afr_agent import html_intake, intake, material_text, pdf_intake, presentation, progress, semantic
+from afr_agent import (curator, html_intake, intake, knowledge, material_quality, material_text,
+                       pdf_intake, presentation, progress, semantic)
 
 
 class TableTests(unittest.TestCase):
@@ -168,6 +169,25 @@ class NewMaterials(unittest.TestCase):
         report = progress.summary(self.vault, attention=True)
         self.assertEqual(report["intake"]["ocr_pages"], 1)
         self.assertEqual(report["attention"]["materials"]["items"][0]["ocr_pages"], [2])
+        sha = added["sha256"]
+        self.policy.touch(mode=0o600)
+        self.policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": [sha]}))
+        group = dict(start=1, end=2, title="可读部分", branch="抽样",
+                     argument="只覆盖第一和第三页。", summary="只覆盖第一和第三页。")
+        with patch.object(semantic.codex, "run_structured",
+                          side_effect=[{"groups": [group]}, {"passed": True, "issues": []}]) as model:
+            semantic.process(self.vault, sha, self.policy, preserve_original=True)
+        for call in model.call_args_list:
+            self.assertEqual(call.args[1]["reading_limits"]["ocr_pages"], [2])
+        self.assertEqual(curator._build_source_manifest(self.vault, [sha])[0][0]["reading_limits"]["pages"], [2])
+        self.assertEqual(knowledge._article_payload(self.vault, [sha])[0][0]["reading_limits"]["pages"], [2])
+
+    def test_legacy_parser_messages_are_not_forwarded(self):
+        gaps = ["旧日志包含私人内容和路径"] + [f"第 {i} 页需要 OCR" for i in range(1, 500)]
+        limits = material_quality.reading_limits({"gaps": gaps})
+        self.assertNotIn("私人内容", str(limits))
+        self.assertEqual(len(limits["ocr_pages"]), 32)
+        self.assertTrue(limits["more_pages"])
 
     def test_docx_ragged_and_merged_cells_preserve_real_grid_and_totals(self):
         from docx import Document

@@ -13,7 +13,7 @@ import tempfile
 from threading import Event, Lock
 import time
 
-from . import codex, evidence_quality, filing, locations, runtime
+from . import codex, evidence_quality, filing, locations, material_quality, runtime
 from .intake import check_inbox_identity, inside, exclusive_json, private_json, source_bytes
 from .library import RequestError
 from .material_text import CONTINUATION_GUIDE, PARTITION_BUDGET, context_for, part_cost
@@ -756,7 +756,7 @@ def _clear_progress(vault, identifier):
         pass
 
 
-def _extract_outline(vault, identifier, approvals, parts, *, runtime_config):
+def _extract_outline(vault, identifier, approvals, parts, *, runtime_config, reading_limits=None):
     """长研报跨分区处理前先用轻量骨架扫描统一全篇主线名称。"""
     config = runtime.ensure(runtime_config)
     route = config.for_role("article_reader")
@@ -768,11 +768,13 @@ def _extract_outline(vault, identifier, approvals, parts, *, runtime_config):
             outline_items.append({
                 "n": index,
                 "kind": part.get("kind", "paragraph"),
-                "lead": " ".join(part["text"].split())[:140],
+                "lead": evidence_quality.excerpt(part["text"], 140),
             })
             if len(outline_items) >= 60:
                 break
     payload = {"total_paragraphs": len(parts), "outline_samples": outline_items}
+    if reading_limits:
+        payload["reading_limits"] = reading_limits
     key = fingerprint([OUTLINE_INSTRUCTIONS, payload, config.signature(runtime.ARTICLE_ROLES)])
     path = receipt(vault, identifier, f"outline-{key}")
     if path.is_file():
@@ -805,7 +807,7 @@ def _extract_outline(vault, identifier, approvals, parts, *, runtime_config):
 
 def stages(vault, identifier, approvals, items, draft=None, *, preserve_original=False, standard,
            prior_branches=(), runtime_config=None, partition_index=1, total_partitions=1,
-           targeted_hints=()):
+           targeted_hints=(), reading_limits=None):
     """结构校验通过后再写入正式回执；坏响应另行归档，支持后续重试、体裁感知与卡片级手术复核。"""
     config = runtime.ensure(runtime_config)
     first, last = items[0]["n"], items[-1]["n"]
@@ -817,6 +819,8 @@ def stages(vault, identifier, approvals, items, draft=None, *, preserve_original
     continuation = any("source_context" in item for item in items)
     if continuation:
         contract_fields.append(CONTINUATION_GUIDE)
+    if reading_limits:
+        contract_fields.append(["reading_limits", reading_limits])
     if draft is not None:
         contract_fields.append(draft["sha256"])
     if preserve_original:
@@ -873,6 +877,8 @@ def stages(vault, identifier, approvals, items, draft=None, *, preserve_original
         route = config.for_role(role_name)
         path = receipt(vault, identifier, f"{first}-{last}-{contract}-{role}")
         key = fingerprint(payload if input_key is None else input_key)
+        if reading_limits and role in {"reader", "source_topics"}:
+            key = fingerprint([key, reading_limits])
         _write_progress(vault, identifier, role=role, partition=partition_index, total_partitions=total_partitions)
         if path.is_file():
             saved = read_json(path)
@@ -882,6 +888,8 @@ def stages(vault, identifier, approvals, items, draft=None, *, preserve_original
             if saved is None:
                 stopping = approvals.stopping if isinstance(approvals, WatchApprovals) else None
                 call_payload = dict(payload)
+                if reading_limits:
+                    call_payload["reading_limits"] = reading_limits
                 if genre_guidance and "article_genre_guidance" not in call_payload:
                     call_payload["article_genre_guidance"] = genre_guidance
                 if targeted_hints and role in {"reader", "source_topics"}:
@@ -1606,11 +1614,12 @@ def process(vault, identifier, approvals=None, *, draft_sha=None, preserve_origi
                 raise RequestError("user_edit_conflict")
             standard = load_article_board_standard()
             groups, reviews = [], []
+            limits = material_quality.reading_limits(evidence)
             try:
                 if draft_sha is not None:
                     items, draft = load_draft(vault, identifier, draft_sha, parts)
                     groups, reviewed = stages(vault, identifier, approvals, items, draft=draft, standard=standard,
-                                              runtime_config=config)
+                                              runtime_config=config, reading_limits=limits)
                     reviews.append(reviewed)
                 else:
                     ranges = list(partitions(parts))
@@ -1618,7 +1627,7 @@ def process(vault, identifier, approvals=None, *, draft_sha=None, preserve_origi
                     if total_parts > 1 and len(parts) >= 24:
                         # 长研报先做全局主线骨架扫描，再并行执行各分区研读与独立校读。
                         canonical_branches = _extract_outline(vault, identifier, approvals, parts,
-                                                              runtime_config=config)
+                                                              runtime_config=config, reading_limits=limits)
                         def run_partition(entry):
                             part_idx, (start, stop) = entry
                             return stages(
@@ -1626,7 +1635,7 @@ def process(vault, identifier, approvals=None, *, draft_sha=None, preserve_origi
                                 preserve_original=preserve_original, standard=standard,
                                 prior_branches=canonical_branches, runtime_config=config,
                                 partition_index=part_idx, total_partitions=total_parts,
-                                targeted_hints=targeted_hints,
+                                targeted_hints=targeted_hints, reading_limits=limits,
                             )
 
                         with ThreadPoolExecutor(max_workers=min(3, total_parts)) as pool:
@@ -1642,7 +1651,7 @@ def process(vault, identifier, approvals=None, *, draft_sha=None, preserve_origi
                                                        preserve_original=preserve_original, standard=standard,
                                                        prior_branches=tuple(prior_branches), runtime_config=config,
                                                        partition_index=part_idx, total_partitions=total_parts,
-                                                       targeted_hints=targeted_hints)
+                                                       targeted_hints=targeted_hints, reading_limits=limits)
                             groups.extend(portion)
                             reviews.append(reviewed)
                             for group in portion:
