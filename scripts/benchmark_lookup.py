@@ -14,8 +14,8 @@ else:
     import benchmark_lowload as bench
 
 
-def measure(root, size, paragraphs, rounds):
-    from afr_agent import intake, library, mcp, presentation
+def measure(root, size, paragraphs, rounds, *, relocated=False):
+    from afr_agent import intake, library, locations, mcp, presentation
 
     inbox, vault = root / "inbox", root / "vault"
     inbox.mkdir()
@@ -32,10 +32,26 @@ def measure(root, size, paragraphs, rounds):
         (inbox / f"{i:05d}.md").write_bytes(payload)
         if i == size - 1:
             expected = hashlib.sha256(payload).hexdigest()
-    receipts = intake.scan(vault, inbox)
+    if relocated:
+        # 重现旧式平铺档案的身份。只在造数时替换最初的目录布局，实际核验使用正常映射。
+        with patch.object(locations, "archive_folder", side_effect=lambda _, name: f"资料档案/{name}"):
+            receipts = intake.scan(vault, inbox)
+    else:
+        receipts = intake.scan(vault, inbox)
     ids = sorted(item["sha256"] for item in receipts["added"])
     if len(ids) != size or receipts["errors"]:
         raise RuntimeError("合成收录数量不符")
+    if relocated:
+        mapping = {}
+        for i, receipt in enumerate(receipts["added"]):
+            folder = receipt["folder"]
+            target = f'资料档案/综合研究/重归档{i:05d} · {receipt["sha256"][:16]}'
+            (vault / target).parent.mkdir(parents=True, exist_ok=True)
+            (vault / folder).rename(vault / target)
+            fixed = vault / target / "固定原文.md"
+            fixed.write_text(locations.rewrite(fixed.read_text(), {folder: target}))
+            mapping[folder] = target
+        (vault / locations.MANIFEST).write_text(json.dumps({"version": 1, "folders": mapping}, ensure_ascii=False))
     policy = root / "approval.json"
     policy.touch(mode=0o600)
     policy.write_text(json.dumps(dict(destination="OpenAI Codex", sha256=ids)))
@@ -86,7 +102,7 @@ def measure(root, size, paragraphs, rounds):
     rest_ms = (time.perf_counter_ns() - start) / 1e6
     if ids != seen:
         raise RuntimeError("文章版本遗漏、次序改变或重复")
-    return dict(articles=size, paragraphs=paragraphs, latency_ms=samples, pages=pages,
+    return dict(articles=size, relocated=relocated, paragraphs=paragraphs, latency_ms=samples, pages=pages,
                 first_count=len(listing["articles"]), first_reply_bytes=len(json.dumps(listing, ensure_ascii=False).encode()),
                 confirmed_original_reads=first_reads, remaining_pages_ms=round(rest_ms, 3),
                 source_hit=dict(revision=hit["revision"], line=hit["line"], sha256=expected))
@@ -99,12 +115,14 @@ def main():
     parser.add_argument("--rounds", type=int, default=5)
     parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--relocated", action="store_true", help="先通过归档映射更换合成材料的目录和标题")
     args = parser.parse_args()
     if min(args.articles, args.paragraphs, args.rounds) < 1 or args.articles > 10000:
         parser.error("正整数参数，最多 10,000 篇")
     bench.select_source(args.source_root)
     with TemporaryDirectory(prefix="afr-lookup-") as folder, bench.isolated_environment(Path(folder)):
-        report = measure(Path(folder).resolve(), args.articles, args.paragraphs, args.rounds)
+        report = measure(Path(folder).resolve(), args.articles, args.paragraphs, args.rounds,
+                         relocated=args.relocated)
     print(json.dumps(report, indent=2))
     if args.check and not report["first_count"] == min(args.articles, 50) == report["confirmed_original_reads"]:
         raise SystemExit("文章首页展开了过多原件或未核对原件")
