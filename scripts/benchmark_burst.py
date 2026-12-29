@@ -33,7 +33,7 @@ class Output(io.TextIOBase):
         return len(text)
 
 
-def run(root, count, summary=False):
+def run(root, count, summary=False, batch_size=None):
     from afr_agent import __main__ as cli
     from afr_agent import workflow
 
@@ -49,6 +49,8 @@ def run(root, count, summary=False):
             "--settle-seconds", "0", "--interval", "0.2", "--runtime", "codex"]
     if summary:
         args += ["--summary"]
+    if batch_size is not None:
+        args += ["--intake-batch-size", str(batch_size)]
     output = Output()
     normal_wait = workflow.WatchJobs.wait
     recorded = []
@@ -98,7 +100,8 @@ def run(root, count, summary=False):
         "new_distinct_markdown": count, "mode": "local_only", "settle_seconds": 0, "poll_seconds": 0.2,
         "ticks": len(recorded), "first_queue_size": recorded[0]["queued"],
         "first_readable_ms": recorded[0]["at_ms"], "all_readable_ms": recorded[-1]["at_ms"],
-        "summary": summary, "watch_output_bytes": output.emitted, "checkpoints": recorded,
+        "summary": summary, "batch_size_override": batch_size,
+        "watch_output_bytes": output.emitted, "checkpoints": recorded,
         "peak_rss_mib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss /
                               (1024 ** 2 if sys.platform == "darwin" else 1024), 2),
     }
@@ -110,15 +113,20 @@ def main():
     parser.add_argument("--articles", type=int, default=200)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--summary", action="store_true", help="使用 watch --summary，仅测摘要日志")
+    parser.add_argument("--intake-batch-size", type=int, help="覆写连续监听每轮的收录上限")
     args = parser.parse_args()
     if args.articles < 1:
         parser.error("文件数必须大于零")
     bench.select_source(args.source_root)
     with TemporaryDirectory(prefix="afr-burst-") as temp, bench.isolated_environment(Path(temp)):
-        report = run(Path(temp).resolve(), args.articles, args.summary)
+        report = run(Path(temp).resolve(), args.articles, args.summary, args.intake_batch_size)
     print(json.dumps(dict(python=platform.python_version(), **report), ensure_ascii=False, indent=2))
     if args.check and args.articles > 32 and report["first_queue_size"] > 32:
         raise SystemExit("监听器未能提前交出首批文件")
+    if args.check and args.intake_batch_size is not None:
+        positions = [0, *(point["queued"] for point in report["checkpoints"])]
+        if any(after - before > args.intake_batch_size for before, after in zip(positions, positions[1:])):
+            raise SystemExit("单轮新增超过收录上限")
 
 
 if __name__ == "__main__":

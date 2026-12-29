@@ -668,7 +668,7 @@ class CLIAndInstallerTests(unittest.TestCase):
                     "--approvals", str(good_approvals),
                     "--model-config", str(model_cfg),
                     "--antigravity-bin", str(fake_agy),
-                    "--new-articles", "--rename-generic", "--skip-live-probe",
+                    "--new-articles", "--rename-generic", "--skip-live-probe", "--intake-batch-size", "48",
                 ],
                 cwd=repo, capture_output=True, text=True, check=False,
             )
@@ -685,6 +685,18 @@ class CLIAndInstallerTests(unittest.TestCase):
             self.assertIn(str(model_cfg), plist["ProgramArguments"])
             self.assertIn("--new-articles", plist["ProgramArguments"])
             self.assertIn("--rename-generic", plist["ProgramArguments"])
+            args = plist["ProgramArguments"]
+            self.assertIn("--summary", args)
+            self.assertEqual(args[args.index("--intake-batch-size") + 1], "48")
+            explicit = subprocess.run([*ok_proc.args, "--full-status"], cwd=repo, capture_output=True, text=True)
+            self.assertEqual(explicit.returncode, 0)
+            self.assertNotIn("--summary", json.loads(explicit.stdout)["plist"]["ProgramArguments"])
+            invalid = subprocess.run([*ok_proc.args, "--interval", "0", "--intake-batch-size", "0"],
+                                     cwd=repo, capture_output=True, text=True)
+            self.assertEqual(invalid.returncode, 2)
+            errors = json.loads(invalid.stdout)["errors"]
+            self.assertTrue(any("invalid_batch_size" in e for e in errors))
+            self.assertTrue(any("invalid_watch_timing" in e for e in errors))
 
 
     def test_retry_delays_and_dashboard_labels_cover_antigravity_errors(self):
