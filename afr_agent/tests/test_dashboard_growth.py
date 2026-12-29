@@ -289,10 +289,16 @@ class ReadingHomeTests(unittest.TestCase):
 
     def test_missing_child_during_publication_falls_back_before_index_write(self):
         first, second = self.catalog_sample()
+        for n in range(121, 241):
+            folder = first.parent / f"样本{n:03d}"
+            folder.mkdir()
+            (folder / "固定原文.md").write_text("新增内容")
+        third = self.vault / reading_canvas.catalog_path(first.parent.name, 3)
         publish = catalog_publication.Publication.write
 
         def move_after_check(publication, path, content):
             if path == second.relative_to(self.vault).as_posix() and second.exists():
+                self.assertIn("样本240/固定原文.md", third.read_text())
                 second.rename(self.vault.parent / "移动后的第二页")
             return publish(publication, path, content)
 
@@ -300,7 +306,10 @@ class ReadingHomeTests(unittest.TestCase):
             self.assertIn(second.relative_to(self.vault).as_posix(), self.refresh()["protected_paths"])
         self.assertFalse(second.exists())
         self.assertNotIn(second.name, first.read_text())
-        self.assertEqual(first.read_text().count("/固定原文.md"), 121)
+        self.assertEqual(first.read_text().count("/固定原文.md"), 241)
+        self.assertIn("返回分类首页", third.read_text())
+        self.assertNotIn("固定原文", third.read_text())
+        self.assertNotIn(second.name, third.read_text())
 
     def test_manual_area_page_retains_its_subpages_and_current_archive_after_shrink(self):
         first, second = self.catalog_sample()

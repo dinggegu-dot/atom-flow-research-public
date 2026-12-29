@@ -75,7 +75,7 @@ class Publication:
         self.protected[relative] = None
         return False
 
-    def _area(self, area, group, pages, previous, children, node, dump):
+    def _area(self, area, group, pages, children, node, dump):
         root = catalog.catalog_path(area)
         # 手改首页可能仍依赖全部旧分册。没有成功切换入口前，不退役这些分册。
         if not self.available(root):
@@ -92,8 +92,10 @@ class Publication:
                 children = []
         if not self.write(root, content) or not self._unchanged(root):
             return False
-        for relative in previous:
-            if relative not in children and relative not in self.protected:
+        # 切换失败时，本轮可能已写了新的末页。首页回退成功后一起收回，避免指向失效邻页。
+        for relative in list(self.saved):
+            if (catalog.catalog_area(relative) == area and relative not in children
+                    and relative not in self.protected):
                 self.write(relative, catalog.retired_catalog_page(area, node, dump, has_index=True))
         return True
 
@@ -106,7 +108,7 @@ class Publication:
                 continue
             children = [path for path in pages if catalog.catalog_area(path) == area]
             group = groups.get(area, [])
-            if not self._area(area, group, pages, previous, children, node, dump) and group:
+            if not self._area(area, group, pages, children, node, dump) and group:
                 try:
                     exists = inside(self.vault, root).is_file()
                 except RequestError:
