@@ -1,7 +1,15 @@
 """保留材料表头、列序和单列注解。不同格式共用文字渲染，不猜测空格中缺失的值。"""
 
+import re
+
 
 MAX_GRID_CELLS = 150_000
+
+
+def row_label(text):
+    """纵向合并的首列仅延续行名。产量、百分比和合计等数字不向下复制。"""
+    return (not any(c.isdecimal() for c in text)
+            or bool(re.fullmatch(r"[^%％‰]+(?:号线|号楼|号厂|号机组|车间|厂区|批次)", text)))
 
 
 def format_markdown_table(rows):

@@ -34,6 +34,15 @@ class TableTests(unittest.TestCase):
         self.assertEqual(parts[2]["text"], "分母仅含 900 台")
         self.assertNotIn("跳过", str(parts))
 
+    def test_numeric_row_label_exponents_and_unread_graphics(self):
+        parts, gaps = html_intake.extract_html("""
+            <table><tr><td rowspan=2>甲厂1号线<td>10<sup>2</sup> J<tr><td>CO<sub>2</sub></table>
+            <svg><text>本图不可直接解析</text></svg><p>其他内容</p>""".encode())
+        self.assertEqual(parts[0]["text"].count("甲厂1号线"), 2)
+        self.assertIn("10² J", parts[0]["text"])
+        self.assertIn("CO₂", parts[0]["text"])
+        self.assertIn("第 1 个嵌入对象", gaps[0])
+
     def test_merged_data_is_not_duplicated_as_another_observation(self):
         parts, gaps = html_intake.extract_html(
             "<table><tr><td>甲厂<td rowspan=2 colspan=2>−8%<td>第一批<tr><td>乙厂<td>第二批</table>".encode())

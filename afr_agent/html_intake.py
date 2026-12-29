@@ -4,7 +4,7 @@ from __future__ import annotations
 from html.parser import HTMLParser
 import re
 
-from .material_tables import MAX_GRID_CELLS, table_text
+from .material_tables import MAX_GRID_CELLS, row_label, table_text
 from .material_text import decode_text
 
 
@@ -13,6 +13,10 @@ MAX_COLUMNS = 256
 MAX_REPEATED_CHARS = 128_000
 _SECTIONS = {"thead", "tbody", "tfoot"}
 _CELLS = {"td", "th"}
+_SCRIPT_CHARS = {
+    "sup": str.maketrans("0123456789+-=()", "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾"),
+    "sub": str.maketrans("0123456789+-=()", "₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎"),
+}
 
 
 def _span(raw, *, allow_zero=False):
@@ -55,7 +59,7 @@ def _expand(rows):
                 values[position] = text if position == col else ""
                 if rowspan != 1:
                     # rowspan=0 只延续至本行组末尾。非表头数值只在原位置记录一次。
-                    label = position == col and (heading or col == 0 and not any(c.isdecimal() for c in text))
+                    label = position == col and (heading or col == 0 and row_label(text))
                     occupied[position] = (r + rowspan if rowspan else len(rows), text if label else "")
             col += colspan
         cols = max(values, default=-1) + 1
@@ -170,6 +174,8 @@ class _Parser(HTMLParser):
         self.heading = 0
         self.table = None
         self.table_no = 0
+        self.script_style = []
+        self.graphic_no = 0
         self.block = []
         self.parts = []
         self.gaps = []
@@ -201,9 +207,14 @@ class _Parser(HTMLParser):
 
     def handle_starttag(self, tag, attrs):
         if tag in self.SKIP:
+            if tag in {"svg", "object", "iframe"} and not self.skip:
+                self.graphic_no += 1
+                self.gaps.append(f"第 {self.graphic_no} 个嵌入对象未读取，请核对原件")
             self.skip.append(tag)
         elif self.skip:
             return
+        elif tag in _SCRIPT_CHARS:
+            self.script_style.append(tag)
         elif self.table is not None:
             self.table.start(tag, attrs)
         elif tag == "title":
@@ -222,6 +233,9 @@ class _Parser(HTMLParser):
         if self.skip:
             if tag == self.skip[-1]:
                 self.skip.pop()
+        elif tag in _SCRIPT_CHARS:
+            if self.script_style and self.script_style[-1] == tag:
+                self.script_style.pop()
         elif self.table is not None:
             self.table.end(tag)
             if not self.table.depth:
@@ -234,6 +248,8 @@ class _Parser(HTMLParser):
     def handle_data(self, data):
         if self.skip or not data:
             return
+        if self.script_style:
+            data = data.translate(_SCRIPT_CHARS[self.script_style[-1]])
         if self.in_title:
             self.title.append(data)
         elif self.table is not None:

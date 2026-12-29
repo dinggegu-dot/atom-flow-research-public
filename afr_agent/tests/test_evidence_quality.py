@@ -148,6 +148,7 @@ class FactIdentity(unittest.TestCase):
                 other = validated({**b, "sha256": "b" * 64})
                 history, new, links = knowledge._merge_events(items[:1], [other], {items[0]["id"]}, "today")
                 self.assertEqual((len(history), new, links), (2, [other["id"]], []))
+        self.assertNotEqual(quality.fact_key("10² J"), quality.fact_key("102 J"))
         self.assertEqual(quality.fact_key("同比 −８．２％。"), quality.fact_key("同比-8.2%"))
         self.assertEqual(quality.fact_key("同比≥8%"), quality.fact_key("同比>=8%"))
         self.assertEqual(quality.fact_key("合计1,200万元"), quality.fact_key("合计1200万元"))

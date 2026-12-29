@@ -42,6 +42,9 @@ def valid_date(value):
 
 def fact_key(text: str) -> str:
     """检索可忽略标点，事实的身份必须区分方向、量纲、分数、区间与小数点。"""
+    # 先区分指数和下标，再做全半角归一化，以免把 10² 合成 102。
+    text = re.sub(r"[⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾]+", lambda m: "上标" + m[0] + "止", text)
+    text = re.sub(r"[₀₁₂₃₄₅₆₇₈₉₊₋₌₍₎]+", lambda m: "下标" + m[0] + "止", text)
     text = unicodedata.normalize("NFKC", text).casefold().translate(_MARKS)
     if not any(c.isdecimal() for c in text):
         return "".join(c for c in text if c.isalnum())
