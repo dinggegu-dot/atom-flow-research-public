@@ -71,17 +71,25 @@ def source_digest(path, *, dir_fd=None):
         return result.hexdigest()
 
 
-def private_json(path, limit, *, mode=None):
+def private_bytes(path, limit, *, mode=None):
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as stream:
         metadata = os.fstat(stream.fileno())
         if (not stat.S_ISREG(metadata.st_mode) or metadata.st_uid != os.getuid()
                 or metadata.st_mode & 0o077
                 or (mode is not None and stat.S_IMODE(metadata.st_mode) != mode)):
             raise ValueError("private_file_required")
-        raw = stream.read(limit + 1)
-        if len(raw) > limit:
+        if metadata.st_size > limit:
             raise ValueError("file_too_large")
-        return json.loads(raw)
+        raw = stream.read(metadata.st_size + 1)
+        # 保存期间换件、改权限或写到一半时拒绝使用此次内容。下一次检查重新打开当前路径。
+        if (len(raw) != metadata.st_size or _file_stamp(os.fstat(stream.fileno())) != _file_stamp(metadata)
+                or _file_stamp(os.stat(path, follow_symlinks=False)) != _file_stamp(metadata)):
+            raise ValueError("private_file_changed")
+        return raw
+
+
+def private_json(path, limit, *, mode=None):
+    return json.loads(private_bytes(path, limit, mode=mode))
 
 
 def frozen(db, sha):

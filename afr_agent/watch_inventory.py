@@ -84,12 +84,14 @@ def source_errors(observed):
     return [dict(issue) for _, issue in observed.get("rejected", {}).values()]
 
 
-def context(vault, approvals, legacy_db):
+def context(vault, legacy_db):
+    # 许可文件仍会唤醒监听并重新核验；只调整出站范围无需重新打开所有已冻结原件。
     paths = [vault / name for name in (
         ".afr/automatic-baseline.json", locations.MANIFEST,
         ".afr/legacy-import-manifest.json", "资料导入清单.json",
     )]
-    paths.extend(path for path in (approvals, legacy_db) if path is not None)
+    if legacy_db is not None:
+        paths.append(legacy_db)
     return tuple(stamp(path) for path in paths)
 
 

@@ -13,7 +13,7 @@ import tempfile
 from threading import Event, local
 import time
 
-from . import article_queue, entities, intake, locations, reading_store, runtime, semantic, storage, watch_inventory
+from . import article_queue, baseline, entities, intake, locations, reading_store, runtime, semantic, storage, watch_inventory
 from .watch_inventory import stamp as _stamp
 from .inbox_delta import IntakeWindow
 from .intake import (SUPPORTED, InboxChanged, check_inbox_identity, check_intake_roots,
@@ -553,11 +553,16 @@ def _knowledge_rows(db, allowed, *, unassigned_only=False):
     if not allowed:
         return []
     where = "AND s.sha256 IS NULL" if unassigned_only else ""
+    params = ()
+    if len(allowed) <= 256:
+        # 刚授权一篇时按主键找它，避免为大量未获准的签发稿逐篇查时间和排序。
+        params = tuple(allowed)
+        where += " AND w.sha256 IN (" + ",".join("?" for _ in params) + ")"
     rows = db.execute(f"""SELECT w.sha256,w.folder,s.scope,
         COALESCE((SELECT e.at FROM workflow_events e WHERE e.kind='article_signed' AND e.scope=w.sha256
                   ORDER BY e.id DESC LIMIT 1), w.admitted) AS signed_at
         FROM workflow w LEFT JOIN knowledge_sources s USING(sha256)
-        WHERE w.phase='ready' {where} ORDER BY w.admitted,w.rowid""")
+        WHERE w.phase='ready' {where} ORDER BY w.admitted,w.rowid""", params)
     return [row for row in rows if row["sha256"] in allowed]
 
 
@@ -704,21 +709,18 @@ class BaselineError(RequestError):
     """自动授权基线不可用，本次只收录本地原文。"""
 
 
-def read_baseline(path):
+def _historical(path, previous=None):
     try:
-        state = private_json(path, 100 * 1024 * 1024)
+        return baseline.read(path, previous)
     except FileNotFoundError as exc:
         raise BaselineError("baseline_required") from exc
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise BaselineError("invalid_baseline") from exc
-    versions = semantic.approved_hashes(state, "sha256") if isinstance(state, dict) else frozenset()
-    binding = state.get("inbox") if isinstance(state, dict) else None
-    if (not isinstance(binding, list) or len(binding) != 3 or not isinstance(binding[0], str)
-            or any(type(value) is not int or value < 0 for value in binding[1:])
-            or state.get("version") != 1 or not isinstance(state.get("sha256"), list)
-            or len(versions) != len(state["sha256"])):
-        raise BaselineError("invalid_baseline")
-    return state, versions
+
+
+def read_baseline(path):
+    snapshot = _historical(path)
+    return json.loads(snapshot.raw), snapshot.versions
 
 
 def _rebind_baseline_unlocked(vault, inbox, *, old_device, new_device):
@@ -760,26 +762,31 @@ def _rebind_baseline_unlocked(vault, inbox, *, old_device, new_device):
     return {**result, "rebound": True}
 
 
-def load_baseline(vault, inbox, approvals, *, auto_rebind_device=False):
+def _bound_baseline(vault, inbox, approvals, *, auto_rebind_device=False, previous=None):
     check_intake_roots(vault, inbox)
     if approvals is None:
         raise RequestError("approval_path_required")
     for root in (vault, inbox):
         if approvals.resolve().is_relative_to(root.resolve()) or approvals.absolute().is_relative_to(root.absolute()):
             raise RequestError("invalid_approval_path")
-    state, versions = read_baseline(inside(vault, ".afr/automatic-baseline.json"))
-    current = inbox_identity(inbox)
-    if state["inbox"] != current:
-        # macOS 重启后 APFS 设备号 st_dev 可能顺延；仅当规范路径与目录 inode 完全一致且显式启用自愈时安全更新设备号。
-        if (auto_rebind_device
-                and state["inbox"][0] == current[0]
-                and state["inbox"][2] == current[2]
-                and state["inbox"][1] != current[1]):
-            _rebind_baseline_unlocked(vault, inbox, old_device=state["inbox"][1], new_device=current[1])
-            state, versions = read_baseline(inside(vault, ".afr/automatic-baseline.json"))
-        if state["inbox"] != current:
+    path = inside(vault, ".afr/automatic-baseline.json")
+    snapshot = _historical(path, previous)
+    current = tuple(inbox_identity(inbox))
+    if snapshot.binding != current:
+        # macOS 重启后设备号可能顺延；仅当路径和 inode 未变且显式启用自愈时更新。
+        prior = snapshot.binding
+        if (auto_rebind_device and prior[0] == current[0] and prior[2] == current[2]
+                and prior[1] != current[1]):
+            _rebind_baseline_unlocked(vault, inbox, old_device=prior[1], new_device=current[1])
+            snapshot = _historical(path)
+        if snapshot.binding != current:
             raise BaselineError("invalid_baseline")
-    return state["inbox"], versions
+    return snapshot
+
+
+def load_baseline(vault, inbox, approvals, *, auto_rebind_device=False):
+    snapshot = _bound_baseline(vault, inbox, approvals, auto_rebind_device=auto_rebind_device)
+    return list(snapshot.binding), snapshot.versions
 
 
 def rebind_baseline(vault, inbox, *, old_device, new_device):
@@ -926,6 +933,7 @@ class WatchJobs:
         self.stopping = Event()
         self.idle = None
         self.inventory = None
+        self.baseline = None
         self._settle_at = None
         from .knowledge import SourceDateIndex
         self.dates = SourceDateIndex()
@@ -1248,17 +1256,22 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     binding = None
     historical = frozenset()
     warning = None
+    history = None
     if new_articles:
         try:
-            binding, historical = load_baseline(vault, inbox, approvals, auto_rebind_device=auto_rebind_device)
+            history = _bound_baseline(vault, inbox, approvals, auto_rebind_device=auto_rebind_device,
+                                      previous=jobs.baseline if jobs is not None else None)
+            binding, historical = list(history.binding), history.versions
         except BaselineError as exc:
             warning = {"code": str(exc), "mode": "local_intake_only"}
+    if jobs is not None:
+        jobs.baseline = history
     inventory = window = None
     incremental = jobs is not None and warning is None
     if jobs is not None:
         previous, jobs.inventory = jobs.inventory, None
         jobs._settle_at = None
-        scan_inputs = watch_inventory.context(vault, approvals, legacy_db)
+        scan_inputs = watch_inventory.context(vault, legacy_db)
         if incremental and previous and previous.matches(vault, inbox, options, binding, scan_inputs):
             inventory = previous
     try:
@@ -1363,7 +1376,7 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
                 (inbox_path, inbox_inode)))
             approvals = semantic.WatchApprovals(approvals, admitted_hashes, historical,
                                                  inside(vault, ".afr/automatic-baseline.json"), tuple(binding),
-                                                 jobs.stopping if jobs is not None else None)
+                                                 jobs.stopping if jobs is not None else None, history)
         if jobs is None:
             # 单次运行仍同步完成当前可执行的文章，供重放和现有调用方使用。
             with WatchJobs(article_workers=article_workers) as current:
@@ -1440,7 +1453,7 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
         return result
     if incremental:
         # 只有入队事务已提交后才复用本轮文件列表，中断重启会从原件重新核对。
-        if scan_inputs == watch_inventory.context(vault, policy, legacy_db):
+        if scan_inputs == watch_inventory.context(vault, legacy_db):
             if retained and watch_inventory.admission_intact(vault, revision):
                 inventory.databases = databases
                 jobs.inventory = inventory

@@ -13,6 +13,8 @@ import tempfile
 from threading import Event, Lock
 import time
 
+from . import baseline as history
+from .baseline import approved_hashes
 from . import codex, evidence_quality, filing, locations, material_quality, runtime
 from .intake import check_inbox_identity, inside, exclusive_json, private_json, source_bytes
 from .library import RequestError
@@ -499,7 +501,7 @@ def read_approval_policy(approvals, *, destination="OpenAI Codex", mode=0o600):
         return {}
     try:
         policy = private_json(approvals, 1024 * 1024, mode=mode)
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return {}
     permitted = policy_destinations(policy)
     if not permitted:
@@ -514,14 +516,6 @@ def read_approval_policy(approvals, *, destination="OpenAI Codex", mode=0o600):
     return {}
 
 
-def approved_hashes(policy, field):
-    versions = policy.get(field)
-    if not isinstance(versions, list) or not all(
-            isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) for value in versions):
-        return frozenset()
-    return frozenset(versions)
-
-
 @dataclass(frozen=True)
 class WatchApprovals:
     policy: Path
@@ -530,6 +524,7 @@ class WatchApprovals:
     baseline: Path
     binding: tuple[str, int, int]
     stopping: Event | None = None
+    previous: history.Historical | None = None
 
 
 def approved_versions(approvals, *, destination="OpenAI Codex"):
@@ -538,14 +533,11 @@ def approved_versions(approvals, *, destination="OpenAI Codex"):
         if approvals.stopping is not None and approvals.stopping.is_set():
             return frozenset()
         try:
-            state = private_json(approvals.baseline, 100 * 1024 * 1024)
-            expected = list(approvals.binding)
-            check_inbox_identity(Path(approvals.binding[0]), expected)
-        except (OSError, ValueError, RequestError):
+            current = history.read(approvals.baseline, approvals.previous)
+            check_inbox_identity(Path(approvals.binding[0]), list(approvals.binding))
+        except (OSError, ValueError, RecursionError):
             return frozenset()
-        if (not isinstance(state, dict) or state.get("version") != 1 or state.get("inbox") != expected
-                or not isinstance(state.get("sha256"), list) or len(state["sha256"]) != len(approvals.historical)
-                or approved_hashes(state, "sha256") != approvals.historical):
+        if current.binding != approvals.binding or current.versions != approvals.historical:
             return frozenset()
         policy = read_approval_policy(approvals.policy, destination=destination)
         requested = (approvals.admitted if policy.get("allow_new_articles") is True
