@@ -785,6 +785,35 @@ def library_originals(vault, moved=None):
             yield inside(vault, locations.resolve(original, moved))
 
 
+def _known_originals(conn, vault, moved, prior, observations):
+    """旧版清单中每份原件都核对元数据，只为有变化的原件查询回执或重读字节。"""
+    previous = prior.get("originals") if prior is not None else None
+    paths = previous if previous is not None else library_originals(vault, moved)
+    current = {}
+    versions = set()
+    for original in paths:
+        try:
+            info = os.stat(original, follow_symlinks=False)
+        except FileNotFoundError:
+            current[original] = (None, None)
+            continue
+        stamp = _file_stamp(info)
+        if previous and previous[original][0] == stamp:
+            sha = previous[original][1]
+        else:
+            # 首次解析清单时 library_originals 已核对边界。缓存路径变动后需重做整条路径检查。
+            if previous is not None:
+                inside(vault, original.relative_to(vault))
+            sha = remember(conn, original) if stat.S_ISREG(info.st_mode) else None
+        current[original] = (stamp, sha)
+        if sha is not None:
+            versions.add(sha)
+    if observations is not None:
+        observations["originals"] = current
+        observations["legacy_files"] = [(p, metadata) for p, (metadata, _) in current.items()]
+    return versions
+
+
 def raise_walk_error(error):
     raise error
 
@@ -1006,11 +1035,11 @@ def _scan_versions(conn, vault, moved, present, *, incremental):
 
 
 def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, expected_inbox=None,
-         observations=None, retained=None, recheck=()):
-    """收录稳定文件。retained 仅用于连续监听，省略的旧文件绝不会作为新的入队凭据。"""
+         observations=None, previous_scan=None, recheck=()):
+    """收录稳定文件。previous_scan 仅用于连续监听，省略的旧文件绝不会作为新的入队凭据。"""
     import fcntl
     import time
-    if retained is not None and observations is None:
+    if previous_scan is not None and observations is None:
         raise ValueError("连续监听需要记录本轮核验结果")
     if not 0 <= settle_seconds <= 3600:
         raise RequestError("invalid_request")
@@ -1025,11 +1054,13 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                 contextlib.closing(storage.connect(inside(vault, ".afr/intake.sqlite"))) as conn:
             storage.initialize(conn, state / "intake.sqlite", _create_schema)
             if observations is not None:
-                observations.update(dirs={}, files=[], confirmed={})
+                observations.update(dirs={}, files=[], confirmed={}, excluded={})
                 observations.setdefault("dated_sources", set())
             dates_recorded = 0
             targets = dated_names(inbox, inbox_fd) if rename_generic else {}
-            known = {remember(conn, original) for original in library_originals(vault, moved) if original.is_file()}
+            known = _known_originals(conn, vault, moved, previous_scan, observations)
+            retained = (previous_scan or {}).get("confirmed", {})
+            excluded = (previous_scan or {}).get("excluded", {})
             added, errors, skipped = [], [], 0
             renamed = 0
             present = {}
@@ -1049,10 +1080,16 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                     if observations is not None:
                         observations["files"].append((p, stamp))
                     target, modified_ns = targets.get(p, (None, None))
-                    prior = retained.get(p) if retained is not None else None
-                    if prior and not target and p not in recheck and prior[0] == stamp:
-                        observations["confirmed"][p] = prior
-                        continue
+                    if not target and p not in recheck:
+                        prior = retained.get(p)
+                        if prior and prior[0] == stamp and prior[1] not in known:
+                            observations["confirmed"][p] = prior
+                            continue
+                        prior = excluded.get(p)
+                        if prior and prior[0] == stamp and prior[1] in known:
+                            skipped += 1
+                            observations["excluded"][p] = prior
+                            continue
                     ready_at = max(metadata.st_mtime, metadata.st_ctime) + settle_seconds
                     if time.time() < ready_at:
                         settling += 1
@@ -1069,7 +1106,16 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                         if observations is not None:
                             observations["dated_sources"].add(sha)
                     if sha in known:
-                        skipped+=1
+                        skipped += 1
+                        if observations is not None:
+                            observations["excluded"][p] = (stamp, sha)
+                        check_inbox_identity(inbox, expected_inbox)
+                        if target and rename_dated(p, target, sha, modified_ns, parent_fd):
+                            renamed += 1
+                        continue
+                    if sha in present:
+                        # 同一轮的每条路径分别验字节，同一固定版本的归档只需验证一次。
+                        verified[p] = (stamp, sha)
                         check_inbox_identity(inbox, expected_inbox)
                         if target and rename_dated(p, target, sha, modified_ns, parent_fd):
                             renamed += 1
@@ -1108,8 +1154,8 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                 finally:
                     data = None
             conn.commit()
-            versions, pending = _scan_versions(conn, vault, moved, present, incremental=retained is not None)
-            if retained is not None:
+            versions, pending = _scan_versions(conn, vault, moved, present, incremental=previous_scan is not None)
+            if previous_scan is not None:
                 valid = {row["sha256"] for row in versions}
                 observations["confirmed"].update(
                     (p, (stamp, sha)) for p, (stamp, sha) in verified.items() if sha in valid

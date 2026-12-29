@@ -1210,7 +1210,7 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             collected = inventory.unchanged_result()
         else:
             if incremental:
-                scan_options.update(retained=inventory.observed["confirmed"] if inventory else {},
+                scan_options.update(previous_scan=inventory.observed if inventory else {},
                                     recheck=inventory.recheck() if inventory else ())
             collected = scan(vault, inbox, **scan_options)
         if jobs is None and binding is not None and collected["added"] and collected["settling"]:

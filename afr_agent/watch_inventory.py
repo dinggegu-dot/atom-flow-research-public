@@ -12,17 +12,26 @@ def stamp(path):
         return None
 
 
-def same_inbox(snapshot):
-    if any(stamp(path) != prior for path, prior in snapshot["dirs"].items()):
-        return False
-    # 原地写入不一定更新目录时间。用轮转游标保证最多 ceil(N / 64) 次探测覆盖一轮。
-    files = snapshot["files"]
-    for _ in range(min(64, len(files))):
-        path, prior = files[snapshot["cursor"]]
-        snapshot["cursor"] = (snapshot["cursor"] + 1) % len(files)
+def _unchanged(snapshot, name, cursor, budget):
+    files = snapshot.get(name, ())
+    position = snapshot.get(cursor, 0)
+    for _ in range(min(budget, len(files))):
+        path, prior = files[position]
+        position = (position + 1) % len(files)
         if stamp(path) != prior:
             return False
+    snapshot[cursor] = position
     return True
+
+
+def same_inbox(snapshot):
+    # 原地写入不一定更新目录时间。用轮转游标保证最多 ceil(N / 64) 次探测覆盖一轮。
+    try:
+        return (all(stamp(path) == prior for path, prior in snapshot["dirs"].items())
+                and _unchanged(snapshot, "files", "cursor", 64)
+                and _unchanged(snapshot, "legacy_files", "legacy_cursor", 8))
+    except OSError:
+        return False
 
 
 def context(vault, approvals, legacy_db):

@@ -54,9 +54,28 @@ class LiveInventoryTests(unittest.TestCase):
         self.assertEqual((replay["collected"], len(replay["articles"])), (0, 25))
         with patch.object(intake, "initial_state", wraps=intake.initial_state) as initial:
             full = intake.scan(self.vault, self.inbox)
-        self.assertEqual(initial.call_count, 26)
+        self.assertEqual(initial.call_count, 25)
         self.assertEqual(len(full["versions"]), 25)
         self.assertEqual(len(full["pending"]), 25)
+
+    def test_legacy_manifest_keeps_work_bounded_and_rechecks_exclusions(self):
+        old = []
+        for i in range(48):
+            path = self.vault / f"历史{i}.md"
+            path.write_text(f"第 {i} 条旧材料。")
+            old.append(path.name)
+        (self.vault / "资料导入清单.json").write_text(json.dumps([{"originals": old}]))
+        self.add(0, (self.vault / old[0]).read_text())
+        self.assertFalse(self.cycle()["articles"])
+        self.add(1, "新投放内容")
+        with patch.object(intake, "remember", wraps=intake.remember) as lookups:
+            self.assertEqual(self.cycle()["collected"], 1)
+            self.assertLessEqual(lookups.call_count, 2)
+        self.cycle()
+        (self.vault / old[0]).write_text("修正后的旧材料。")
+        self.assertEqual(sum(self.cycle()["collected"] for _ in range(7)), 1)
+        self.add(2, "修正后的旧材料。")
+        self.assertEqual(self.cycle()["collected"], 0)
 
     def test_identical_size_and_timestamp_are_not_enough_to_reuse_bytes(self):
         path = self.add(1, "合成试验甲")
