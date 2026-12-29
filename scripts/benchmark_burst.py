@@ -1,0 +1,115 @@
+"""一次放入多篇不同的新材料，测量首次预览和整批收录。仅使用临时目录和本机模式。"""
+from __future__ import annotations
+
+import argparse
+from contextlib import redirect_stdout
+import hashlib
+import io
+import json
+from pathlib import Path
+import platform
+import resource
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+from unittest.mock import patch
+
+if __package__:
+    from . import benchmark_lowload as bench
+else:
+    import benchmark_lowload as bench
+
+
+class Output(io.TextIOBase):
+    def __init__(self):
+        self.emitted = 0
+        self.last = None
+
+    def write(self, text):
+        self.emitted += len(text.encode("utf-8"))
+        if text.strip().startswith("{"):
+            self.last = json.loads(text)
+        return len(text)
+
+
+def run(root, count):
+    from afr_agent import __main__ as cli
+    from afr_agent import workflow
+
+    inbox, vault = root / "inbox", root / "vault"
+    inbox.mkdir()
+    vault.mkdir()
+    sources = set()
+    for i in range(count):
+        data = f"# 机柜试验记录第{i:05d}号\n\n本组试验温度为{i % 12 + 20}摄氏度，仅覆盖这一批样本。\n".encode()
+        (inbox / f"试验-{i:05d}.md").write_bytes(data)
+        sources.add(hashlib.sha256(data).hexdigest())
+    args = ["afr_agent", "watch", "--vault", str(vault), "--inbox", str(inbox),
+            "--settle-seconds", "0", "--interval", "0.2", "--runtime", "codex"]
+    output = Output()
+    normal_wait = workflow.WatchJobs.wait
+    recorded = []
+    start = time.perf_counter()
+
+    def observe(jobs, seconds):
+        ms = round((time.perf_counter() - start) * 1000, 3)
+        result = output.last
+        if not result or any(result.get(key) for key in ("errors", "warning", "dashboard_error", "knowledge_view_error")):
+            raise AssertionError("合成文件收录异常")
+        rows = result["articles"]
+        if not recorded:
+            folder = vault / rows[0]["folder"]
+            if not (folder / "固定原文.md").is_file() or not (folder / "快速预览.md").is_file():
+                raise AssertionError("首轮结束时预览不可读")
+        recorded.append({"at_ms": ms, "queued": len(rows)})
+        if len(rows) == count:
+            if {row["sha256"] for row in rows} != sources or any(row["phase"] == "ready" for row in rows):
+                raise AssertionError("投放版本与实际入队版本不一致或发生了未授权签发")
+            raise KeyboardInterrupt
+        if len(recorded) > count + 4:
+            raise AssertionError("收录进度异常")
+        normal_wait(jobs, seconds)
+
+    with (
+        patch.object(sys, "argv", args), redirect_stdout(output),
+        patch.object(subprocess, "Popen", side_effect=AssertionError("本机收录不能调用外部程序")),
+        patch.object(workflow.WatchJobs, "wait", observe),
+    ):
+        status = cli.main()
+    if status != 130 or not recorded or recorded[-1]["queued"] != count:
+        raise AssertionError(f"watch 未完成，退出码 {status}")
+    final = workflow.status(vault)
+    if {row["sha256"] for row in final["articles"]} != sources:
+        raise AssertionError("监听退出后队列不完整")
+    for row in final["articles"]:
+        if not (vault / row["folder"] / "快速预览.md").is_file():
+            raise AssertionError("缺少预览")
+    return {
+        "new_distinct_markdown": count, "mode": "local_only", "settle_seconds": 0, "poll_seconds": 0.2,
+        "ticks": len(recorded), "first_queue_size": recorded[0]["queued"],
+        "first_readable_ms": recorded[0]["at_ms"], "all_readable_ms": recorded[-1]["at_ms"],
+        "watch_output_bytes": output.emitted, "checkpoints": recorded,
+        "peak_rss_mib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss /
+                              (1024 ** 2 if sys.platform == "darwin" else 1024), 2),
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
+    parser.add_argument("--articles", type=int, default=200)
+    parser.add_argument("--check", action="store_true")
+    args = parser.parse_args()
+    if args.articles < 1:
+        parser.error("文件数必须大于零")
+    bench.select_source(args.source_root)
+    with TemporaryDirectory(prefix="afr-burst-") as temp, bench.isolated_environment(Path(temp)):
+        report = run(Path(temp).resolve(), args.articles)
+    print(json.dumps(dict(python=platform.python_version(), **report), ensure_ascii=False, indent=2))
+    if args.check and args.articles > 32 and report["first_queue_size"] > 32:
+        raise SystemExit("监听器未能提前交出首批文件")
+
+
+if __name__ == "__main__":
+    main()
