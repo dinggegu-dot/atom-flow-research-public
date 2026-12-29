@@ -1,5 +1,6 @@
 """首页缓存与冷启动结果一致，首次生成与更新都保留用户手改。"""
-from contextlib import closing
+from contextlib import closing, redirect_stdout
+import io
 import json
 import os
 import random
@@ -75,6 +76,49 @@ class ReadingHomeTests(unittest.TestCase):
         self.assertNotIn("缺少计时回执", markdown)
         self.assertNotIn("固定原文.md|", markdown)
         self.assertIn("1 篇仅本机阅读", markdown)
+
+    def test_watch_reports_hand_edits_and_clears_only_after_verified_recovery(self):
+        self.run_watch()
+        prior = self.home.read_bytes()
+        self.home.write_text("这是一段手写内容。")
+        self.assertEqual(self.run_watch()["dashboard_protected_paths"], [reading_canvas.HOME])
+        output, steps = io.StringIO(), []
+        refresh = dashboard.refresh_canvas
+
+        def render(*args, **kwargs):
+            if len(steps) == 3:
+                raise OSError("模拟暂时无法写入")
+            return refresh(*args, **kwargs)
+
+        def step(*_):
+            steps.append(None)
+            messages = [json.loads(line) for line in output.getvalue().splitlines()]
+            self.assertNotIn("手写内容", output.getvalue())
+            self.assertNotIn(reading_canvas.HOME, output.getvalue())
+            self.assertNotIn("标题仅供测试", output.getvalue())
+            if len(steps) < 5:
+                self.assertEqual(messages[-1]["dashboard_protected"], 1)
+            if len(steps) == 2:
+                self.assertEqual(len(messages), 1)
+                (self.fixture.inbox / "标题仅供测试.md").write_text("仅本机。")
+            if len(steps) == 3:
+                self.assertEqual(messages[-1]["total"], 1)
+                self.assertEqual(self.home.read_text(), "这是一段手写内容。")
+                self.home.write_bytes(prior)
+            if len(steps) == 4:
+                self.assertEqual(messages[-1]["dashboard_error"], "local_io_failed")
+            if len(steps) == 5:
+                self.assertNotIn("dashboard_error", messages[-1])
+                self.assertNotIn("dashboard_protected", messages[-1])
+                self.assertIn("标题仅供测试", self.home.read_text())
+                raise KeyboardInterrupt
+
+        args = ["afr_agent", "watch", "--summary", "--vault", str(self.vault), "--inbox",
+                str(self.fixture.inbox), "--settle-seconds", "0"]
+        with patch.object(sys, "argv", args), redirect_stdout(output), \
+                patch.object(dashboard, "refresh_canvas", render), patch.object(workflow.WatchJobs, "wait", step):
+            self.assertEqual(__main__.main(), 130)
+        self.assertEqual(len(steps), 5)
 
     def test_progress_uses_available_timing_and_keeps_the_last_article_first(self):
         self.assertEqual(dashboard._batch_timing(None, 10, 20, 30, 40), "")

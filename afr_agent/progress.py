@@ -271,6 +271,8 @@ def watch_summary(data):
     for field in ("dashboard_error", "knowledge_view_error"):
         if field in data:
             output[field] = data[field]
+    if data.get("dashboard_protected_paths"):
+        output["dashboard_protected"] = len(data["dashboard_protected_paths"])
     if data.get("circuit"):
         output["circuit"] = {k: data["circuit"].get(k) for k in ("state", "reason", "resume_at")}
     if latest := data.get("knowledge_summary"):

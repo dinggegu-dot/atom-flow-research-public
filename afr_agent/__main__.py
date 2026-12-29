@@ -203,7 +203,8 @@ def main():
             data = rebind_baseline(vault, args.inbox.expanduser().resolve(),
                                    old_device=args.old_device, new_device=args.new_device)
         elif args.action == "watch":
-            from . import dashboard, domain_index, knowledge, runtime, workflow
+            from . import domain_index, knowledge, runtime, workflow
+            from .watch_home import WatchHome
             if not 0.2 <= args.interval <= 3600:
                 raise library.RequestError("invalid_request")
             inbox = args.inbox.expanduser().resolve()
@@ -228,8 +229,8 @@ def main():
                     startup_clock = knowledge.refresh_on_startup(vault)
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     view_error = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
-                home_cache = dashboard.DashboardCache()
-                last = dashboard_state = None
+                home = WatchHome(vault)
+                last = None
                 while True:
                     data = workflow.cycle(vault, inbox, args.approvals,
                                           settle_seconds=args.settle_seconds,
@@ -243,27 +244,7 @@ def main():
                                           auto_rebind_device=args.auto_rebind_device)
                     if view_error:
                         data["knowledge_view_error"] = view_error
-                    active = frozenset(row["sha256"] for row in jobs.articles.values()) if jobs else frozenset()
-                    # 首页不展示本轮收录计数，归零不需要再刷新同一批文章。
-                    # 两篇互换进度时计数可以完全一致，仍要将变化反映到首页。
-                    revision = workflow.watch_inventory.database_files(vault, "workflow.sqlite") if args.summary else None
-                    snapshot = ({k: v for k, v in data.items() if k not in ("collected", "settling", "renamed")},
-                                active, revision)
-                    try:
-                        if snapshot != dashboard_state or home_cache.changed(vault, active):
-                            dashboard.refresh_canvas(
-                                vault,
-                                active=active, cache=home_cache,
-                                warning=data.get("warning"), pending_files=data.get("pending_files", 0),
-                                previews_pending=data.get("previews_pending", 0),
-                                circuit=data.get("circuit"),
-                                unsupported=data.get("unsupported") or (),
-                            )
-                            dashboard_state = snapshot
-                    except (OSError, ValueError, sqlite3.Error) as exc:
-                        # 目录或回执暂不可读时，下一轮重试首页，不能中断文章收录。
-                        dashboard_state = None
-                        data["dashboard_error"] = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
+                    home.update(data, jobs, compact=args.summary)
                     if args.summary:
                         from .progress import watch_summary
                         data = watch_summary(data)
