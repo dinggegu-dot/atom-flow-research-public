@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import os
 
 from . import intake, locations
+from .inbox_delta import PROBE_COUNT
 
 
 def stamp(path):
@@ -19,6 +20,9 @@ def _unchanged(snapshot, name, cursor, budget):
         path, prior = files[position]
         position = (position + 1) % len(files)
         if stamp(path) != prior:
+            if name == "files":
+                # idle 与 Inventory 共享此集合。发现的原地改动必须交给这一次扫描。
+                snapshot.setdefault("changed_files", set()).add(path)
             return False
     snapshot[cursor] = position
     return True
@@ -28,7 +32,7 @@ def same_inbox(snapshot):
     # 原地写入不一定更新目录时间。用轮转游标保证最多 ceil(N / 64) 次探测覆盖一轮。
     try:
         return (all(stamp(path) == prior for path, prior in snapshot["dirs"].items())
-                and _unchanged(snapshot, "files", "cursor", 64)
+                and _unchanged(snapshot, "files", "cursor", PROBE_COUNT)
                 and _unchanged(snapshot, "legacy_files", "legacy_cursor", 8))
     except OSError:
         return False

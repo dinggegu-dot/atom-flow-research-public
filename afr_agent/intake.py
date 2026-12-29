@@ -19,6 +19,7 @@ from zoneinfo import ZoneInfo
 
 from .library import RequestError
 from .html_intake import extract_html
+from .inbox_delta import InboxDelta
 from .material_tables import format_markdown_table as _format_markdown_table
 from .material_text import decode_text, split_long_parts
 from .pdf_intake import extract_pdf, _order_pdf_blocks
@@ -416,7 +417,7 @@ def open_inbox(inbox, expected):
         os.close(fd)
 
 
-def open_inbox_files(inbox, fd, *, observations=None, errors=None):
+def open_inbox_files(inbox, fd, *, observations=None, errors=None, delta=None, select_name=None):
     """枚举前记录目录签名。列举期间新到的文件即使错过本轮，下轮也一定重新检查。"""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -424,6 +425,7 @@ def open_inbox_files(inbox, fd, *, observations=None, errors=None):
         before = _file_stamp(os.fstat(parent))
         if observations is not None:
             observations["dirs"][directory] = before
+        prior, current = delta.directory(directory, before) if delta is not None else ({}, None)
         children, names = [], []
         with os.scandir(parent) as entries:
             for entry in entries:
@@ -432,9 +434,16 @@ def open_inbox_files(inbox, fd, *, observations=None, errors=None):
                 if entry.is_dir(follow_symlinks=False):
                     children.append((entry.name, entry.inode()))
                 elif not entry.name.startswith("~$"):
-                    names.append(entry.name)
+                    name = entry.name
+                    if select_name is not None and not select_name(name):
+                        continue
+                    path = prior.get(name)
+                    if current is not None:
+                        current[name] = path if path is not None else directory / name
+                    if path is None or not delta.retained(entry, path):
+                        names.append(name)
         for name in sorted(names):
-            yield directory / name, parent
+            yield (current[name] if current is not None else directory / name), parent
         for name, inode in sorted(children):
             try:
                 child = os.open(name, flags, dir_fd=parent)
@@ -478,20 +487,30 @@ def _rename_exclusive(source, target, dir_fd):
         raise OSError(error, os.strerror(error))
 
 
-def dated_names(inbox, inbox_fd):
+def dated_names(inbox, inbox_fd, *, previous=None, observations=None):
     """同目录同日按修改时间编号，已定下的日期与序号继续占位。"""
     numbered = defaultdict(set)
     unnamed = defaultdict(list)
-    for path, parent_fd in open_inbox_files(inbox, inbox_fd):
-        if path.suffix.lower() not in SUPPORTED:
-            continue
+    ordinary = (previous or {}).get("ordinary", set())
+    current = set()
+
+    def needs_numbering(name):
+        # 仅复用文件名的分类。涉及日期、占位和改名时仍核实当下的文件。
+        if name not in ordinary:
+            stem, suffix = os.path.splitext(name)
+            if suffix.lower() in SUPPORTED and (_DATED_STEM.fullmatch(stem) or is_generic_title(stem)):
+                return True
+        current.add(name)
+        return False
+
+    for path, parent_fd in open_inbox_files(inbox, inbox_fd, select_name=needs_numbering):
+        match = _DATED_STEM.fullmatch(path.stem)
         try:
             metadata = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             continue
         if not stat.S_ISREG(metadata.st_mode):
             continue
-        match = _DATED_STEM.fullmatch(path.stem)
         if match:
             try:
                 day = date.fromisoformat(re.sub(r"\D", "", match[1]))
@@ -499,8 +518,10 @@ def dated_names(inbox, inbox_fd):
                 continue
             ordinal = int(match[2]) if match[2] else int(match[3]) + 1 if match[3] else 1
             numbered[path.parent, day].add(ordinal)
-        elif is_generic_title(path.stem):
+        else:
             unnamed[path.parent, source_day(metadata.st_mtime_ns)].append((metadata.st_mtime_ns, path))
+    if observations is not None:
+        observations["ordinary"] = current
     targets = {}
     for key, files in unnamed.items():
         _, day = key
@@ -598,7 +619,8 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                 observations.update(dirs={}, files=[], confirmed={}, excluded={})
                 observations.setdefault("dated_sources", set())
             dates_recorded = 0
-            targets = dated_names(inbox, inbox_fd) if rename_generic else {}
+            targets = (dated_names(inbox, inbox_fd, previous=previous_scan, observations=observations)
+                       if rename_generic else {})
             known = _known_originals(conn, vault, moved, previous_scan, observations)
             retained = (previous_scan or {}).get("confirmed", {})
             excluded = (previous_scan or {}).get("excluded", {})
@@ -608,7 +630,10 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
             verified = {}
             settling = 0
             unsupported = []
-            for p, parent_fd in open_inbox_files(inbox, inbox_fd, observations=observations, errors=errors):
+            delta = (InboxDelta(previous_scan, observations, known, targets, recheck)
+                     if previous_scan is not None else None)
+            for p, parent_fd in open_inbox_files(inbox, inbox_fd, observations=observations,
+                                                 errors=errors, delta=delta):
                 name = p.name
                 try:
                     metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -709,7 +734,9 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                     data = None
             conn.commit()
             versions, pending = _scan_versions(conn, vault, moved, present, incremental=previous_scan is not None)
-            if previous_scan is not None:
+            if delta is not None:
+                delta.finish()
+                skipped = len(observations["excluded"])
                 valid = {row["sha256"] for row in versions}
                 observations["confirmed"].update(
                     (p, (stamp, sha)) for p, (stamp, sha) in verified.items() if sha in valid

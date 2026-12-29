@@ -167,6 +167,46 @@ class LiveInventoryTests(unittest.TestCase):
         added = sum(self.cycle()["collected"] for _ in range(3))
         self.assertEqual(added, 1)
 
+    def test_steady_arrivals_do_not_starve_a_distant_in_place_edit(self):
+        for n in range(172):
+            self.add(n, "重复的合成样本")
+        self.cycle()
+        self.cycle()
+        target, _ = self.jobs.idle["files"][160]
+        target.write_text("同时原地换掉的合成内容。")
+        collected = 0
+        for n in range(4):
+            # 名称排在最前，不能因此让轮转队列回到起点。
+            (self.inbox / f"000-新增{n}.md").write_text(f"本轮另一个样本{n}")
+            collected += self.cycle()["collected"]
+        self.assertEqual(collected, 5)
+        self.assertEqual(self.jobs.inventory.observed["confirmed"][target][1], intake.digest(target.read_bytes()))
+
+    def test_incremental_stat_budget_and_replaced_directory(self):
+        folder = self.inbox / "子目录"
+        folder.mkdir()
+        for n in range(512):
+            (folder / f"{n}.md").write_text("同一份旧样本")
+        self.cycle()
+        self.cycle()
+        self.add(900)
+        original_stat = os.stat
+        checked = []
+
+        def stat_probe(name, *args, **kwargs):
+            if "dir_fd" in kwargs and str(name).endswith(".md"):
+                checked.append(name)
+            return original_stat(name, *args, **kwargs)
+
+        with patch.object(intake.os, "stat", new=stat_probe):
+            self.assertEqual(self.cycle()["collected"], 1)
+        self.assertLessEqual(len(checked), 72)
+        folder.rename(self.root / "旧目录")
+        folder.mkdir()
+        (folder / "400.md").write_text("替换目录中的新内容")
+        self.assertEqual(self.cycle()["collected"], 1)
+        self.assertEqual(len(self.jobs.inventory.observed["files"]), 2)
+
     def test_arrival_after_listing_before_directory_stat_is_not_lost(self):
         for folder in (self.inbox, self.inbox / "内层"):
             folder.mkdir(exist_ok=True)
