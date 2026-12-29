@@ -27,7 +27,7 @@ else:
     import benchmark_lowload as bench
 
 
-def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=False):
+def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=False, interleaved=False):
     from afr_agent import curator, dashboard, intake, knowledge, runtime, workflow
 
     vault, inbox = fixture.vault, fixture.inbox
@@ -156,6 +156,19 @@ def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=Fa
                     raise RuntimeError("模拟任务未能被调度")
                 for _ in range(rounds):
                     timed("in_flight")
+                if interleaved:
+                    # 第二个连接保持打开，每轮先提交事件，再测监听响应。写入耗时另计。
+                    with closing(workflow.database(vault)) as peer:
+                        for i in range(rounds + 1):
+                            with peer:
+                                workflow._event(peer, f"sample-{i}", "knowledge_finished")
+                            if i < rounds:
+                                timed("after_peer_commit")
+                            else:
+                                with patch.object(intake, "initial_state", new=counted(
+                                        "old_articles_after_peer_commit", intake.initial_state)):
+                                    timed("probe_peer_commit")
+                        counts.setdefault("old_articles_after_peer_commit", 0)
             finally:
                 release.set()
 
@@ -179,6 +192,7 @@ def main():
                         help="额外保留的同字节文件，仅用于测量大目录，不能算作独立稿件")
     parser.add_argument("--legacy-originals", type=int, default=0, help="既有导入清单中的独立原件数")
     parser.add_argument("--bound", action="store_true", help="使用真实投放目录绑定与历史基线，仍不允许真实模型")
+    parser.add_argument("--interleaved", action="store_true", help="在途轮询前由第二个连接提交知识事件")
     parser.add_argument("--rename-generic", action="store_true", help="每轮使用无标题导出名并验证已改名，额外副本用日期名占位")
     parser.add_argument("--check", action="store_true", help="检测全库扫描、重画历史母题和重复入队")
     args = parser.parse_args()
@@ -188,10 +202,11 @@ def main():
     with TemporaryDirectory(prefix="afr-growth-") as temp:
         fixture = bench.build_fixture(Path(temp), article_count=args.articles)
         report = measure(fixture, rounds=args.rounds, copies=args.retained_copies, legacy=args.legacy_originals,
-                         bound=args.bound, rename_generic=args.rename_generic)
+                         bound=args.bound, rename_generic=args.rename_generic, interleaved=args.interleaved)
     report["input"] = {"signed": args.articles, "events": args.articles * bench.EVENTS_PER_ARTICLE,
                        "additional_duplicate_files": args.retained_copies, "rounds": args.rounds,
-                       "bound": args.bound, "rename_generic": args.rename_generic, "legacy": args.legacy_originals}
+                       "bound": args.bound, "rename_generic": args.rename_generic, "legacy": args.legacy_originals,
+                       "interleaved": args.interleaved}
     report["measurement_notes"] = (
         "耗时不带探针，probe 单独运行。统计 Python os.stat/lstat（不含 DirEntry.stat 和系统内部调用）、"
         "导航回执元数据查询、卡片构造及部分处理函数的调用次数。峰值内存含夹具生成。"
@@ -204,7 +219,7 @@ def main():
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     counts = report["append_probe_calls"]
-    if args.check and (report["lost_snapshots"] or counts["_projections"]
+    if args.check and (report["lost_snapshots"] or counts["_projections"] or counts.get("old_articles_after_peer_commit", 0) > 2
                        or counts["initial_state"] > 8 or counts["remember"] > 40
                        or counts["_signed_board"] > 8 or counts["publication_stats"] > 64
                        or counts["_text_node"] > max(150, (args.articles + args.rounds) // 8 + 40)):
