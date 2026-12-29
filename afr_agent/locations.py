@@ -63,8 +63,9 @@ def _valid_move(old, new):
     )
 
 
-def _stamp(path):
+def generation(vault):
     from .intake import _file_stamp
+    path = vault / MANIFEST
     try:
         return _file_stamp(path.lstat())
     except FileNotFoundError:
@@ -78,9 +79,9 @@ def stable(vault):
     path = vault / MANIFEST
     if path.parent.is_symlink():
         raise RequestError("invalid_article_locations")
-    before = _stamp(path)
+    before = generation(vault)
     yield
-    if path.parent.is_symlink() or before != _stamp(path):
+    if path.parent.is_symlink() or before != generation(vault):
         raise RequestError("revision_changed")
 
 
@@ -99,7 +100,7 @@ def load(vault):
                 raise ValueError("invalid_location_file")
             data = stream.read(_LIMIT + 1)
             if (len(data) != info.st_size or _file_stamp(os.fstat(stream.fileno())) != _file_stamp(info)
-                    or _stamp(path) != _file_stamp(info)):
+                    or generation(vault) != _file_stamp(info)):
                 raise ValueError("invalid_location_file")
             manifest = json.loads(data, object_pairs_hook=_unique_object)
     except FileNotFoundError:

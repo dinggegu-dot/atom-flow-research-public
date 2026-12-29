@@ -1,4 +1,5 @@
 """分页沿用文章身份，按调用检查许可，只读当页材料。"""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -175,6 +176,10 @@ class ArticlePageTests(unittest.TestCase):
             first.write_text(first.read_text().replace("丙", "丁"))
             return result
 
+        next_page = self.listing(limit=1)["next"]
+        with patch.object(legacy_mcp, "read_record", changed), self.assertRaisesRegex(RequestError, "revision_changed"):
+            self.listing(**next_page)
+        first.write_text(first.read_text().replace("丁", "丙"))
         with patch.object(legacy_mcp, "read_record", changed), self.assertRaisesRegex(RequestError, "revision_changed"):
             self.listing(limit=1)
 
@@ -220,3 +225,28 @@ class ArticlePageTests(unittest.TestCase):
                 self.tools.call(name, request)
             self.assertTrue(called)
         self.assertEqual(self.listing(limit=2)["articles"][0]["sha256"], self.versions[0])
+
+    def test_receipt_missing_and_manifest_broken_keep_healthy_rows_without_disclosing_bad_data(self):
+        with closing(storage.connect(self.vault / ".afr/intake.sqlite")) as db, db:
+            db.execute("DELETE FROM receipts WHERE sha=?", (self.versions[0],))
+        manifest = self.vault / legacy_mcp.MANIFEST
+        manifest.touch(mode=0o600)
+        manifest.write_text("这不是一份有效的迁入清单")
+        self.assertNotIn("legacy_manifest_error", self.listing(limit=1))
+        self.enable(self.versions[:2], legacy=True)
+        page = self.listing()
+        self.assertEqual(page["unavailable"], [self.versions[0]])
+        self.assertEqual(page["legacy_manifest_error"], "invalid_legacy_manifest")
+        self.assertEqual(page["articles"][0]["sha256"], self.versions[1])
+        self.assertNotIn("有效的迁入清单", str(page))
+        manifest.write_text('[{"title":"只有标题"}]')
+        self.assertEqual(self.listing()["legacy_manifest_error"], "partial_legacy_manifest")
+        self.enable(self.versions[:1])
+        self.assertEqual(self.listing(), {"articles": [], "unavailable": [self.versions[0]]})
+
+    def test_archive_update_between_native_pages_invalidates_the_previous_cursor(self):
+        next_page = self.listing(limit=1)["next"]
+        (self.vault / locations.MANIFEST).write_text(json.dumps(dict(version=1, folders={})))
+        with self.assertRaisesRegex(RequestError, "revision_changed"):
+            self.listing(**next_page)
+        self.assertEqual(self.listing(**self.listing(limit=1)["next"])["articles"][0]["sha256"], self.versions[1])

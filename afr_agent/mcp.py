@@ -193,7 +193,7 @@ class ResearchTools:
         return result
 
     def list_articles(self, access, args):
-        versions, legacy, cursor = access.page(self.vault, **args)
+        versions, legacy, cursor, issue = access.page(self.vault, **args)
         batch = EvidenceBatch(self.vault, versions) if len(versions) > 1 else None
         articles = []
         unavailable = []
@@ -212,6 +212,8 @@ class ResearchTools:
             else:
                 articles.append({"sha256": item.sha, "title": item.title, "state": "legacy", "topics": []})
         result = {"articles": articles}
+        if issue:
+            result["legacy_manifest_error"] = issue
         if missing:
             # 迁入稿的版本取决于本次读到的字节，缺失时只能报告数量。
             result["unavailable_legacy"] = missing

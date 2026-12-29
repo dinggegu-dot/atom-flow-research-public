@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from . import legacy_mcp, semantic, storage
+from . import legacy_mcp, locations, semantic, storage
 from .intake import check_inbox_identity, inside
 from .library import RequestError
 
@@ -29,37 +29,42 @@ class Access:
 
     def page(self, vault, *, limit=DEFAULT_LIMIT, offset=0, scope_revision=None):
         native = sorted(self.versions)
-        legacy = list(legacy_mcp.records(vault).values()) if self.allow_legacy else []
+        manifest = legacy_mcp.manifest_stamp(vault) if self.allow_legacy else None
+        records, issue = legacy_mcp.catalog(vault) if self.allow_legacy else ({}, None)
+        legacy = list(records.values())
         end = offset + limit
         more = end < len(native) + len(legacy)
         start = max(0, offset - len(native))
-        slots = legacy[start:max(0, end - len(native))]
+        checked = legacy[:max(0, end - len(native))]
+        # 迁入稿的版本取决于固定原文字节。旧页只看元数据，当前页逐一打开原文。
+        stamps = [legacy_mcp.record_stamp(vault, entry) for entry in checked]
         cursor = None
-        before = [legacy_mcp.record_stamp(vault, entry) for entry in slots]
         if more or scope_revision is not None:
             signature = hashlib.sha256()
             for sha in native:
                 signature.update(sha.encode("ascii"))
-            signature.update(b"\0")
-            for identifiers, title, path in legacy:
-                signature.update(json.dumps([identifiers, title, path.as_posix()], ensure_ascii=False).encode())
-            # 迁入稿的公开版本还取决于固定原文字节。前页发生改写或换件后，不能拼接新旧目录。
-            for entry in legacy[:start]:
-                signature.update(json.dumps(legacy_mcp.record_stamp(vault, entry)).encode())
+            location = locations.generation(vault) if native or legacy else None
+            signature.update(json.dumps([location, manifest, issue]).encode())
+            for identifiers, _, _ in legacy:
+                signature.update("".join(identifiers).encode("ascii"))
+            for prior in stamps[:start]:
+                signature.update(json.dumps(prior).encode())
             if scope_revision is not None and scope_revision != signature.hexdigest():
                 raise RequestError("revision_changed")
             if more:
-                for stamp in before:
+                for stamp in stamps[start:]:
                     signature.update(json.dumps(stamp).encode())
                 cursor = {"limit": limit, "offset": end, "scope_revision": signature.hexdigest()}
 
         def historical_page():
-            for entry, prior in zip(slots, before):
-                article = legacy_mcp.read_record(vault, entry)
-                if legacy_mcp.record_stamp(vault, entry) != prior:
-                    raise RequestError("revision_changed")
-                yield article
-        return native[offset:end], historical_page(), cursor
+            for entry in checked[start:]:
+                yield legacy_mcp.read_record(vault, entry)
+            # 后页读取期间也可能有人改动前页。回复前再核对一次，不能拼接新旧目录。
+            if self.allow_legacy and (manifest != legacy_mcp.manifest_stamp(vault) or any(
+                    legacy_mcp.record_stamp(vault, entry) != prior for entry, prior in zip(checked, stamps))):
+                raise RequestError("revision_changed")
+
+        return native[offset:end], historical_page(), cursor, issue
 
 
 def current(vault, approvals, destination, *, allow_signed, allow_new, allow_finance):

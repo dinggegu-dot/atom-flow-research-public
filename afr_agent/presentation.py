@@ -271,7 +271,7 @@ def _archive_columns_board(evidence, groups, preview, *, palette, root_color, es
     return {"nodes": nodes, "edges": edges}
 
 
-_SOURCE_ROWS = "FROM articles a JOIN receipts r ON r.sha=a.sha WHERE a.sha"
+_SOURCE_ROWS = "FROM articles a LEFT JOIN receipts r ON r.sha=a.sha WHERE a.sha"
 
 
 class EvidenceBatch:
@@ -309,6 +309,8 @@ def evidence_for(vault, identifier, *, mapping=None):
 def _check_evidence(vault, identifier, row, mapping):
     if not row:
         raise RequestError("not_found")
+    if row[1] is None or row[2] is None:
+        raise RequestError("evidence_changed")
     moved = locations.load(vault) if mapping is None else mapping
     actual = locations.resolve(row[0], moved)
     path = inside(vault, actual)

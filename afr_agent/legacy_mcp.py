@@ -70,16 +70,30 @@ def _source_path(relative):
 
 def records(vault):
     """先核对身份与迁移关系。阅读台只需读取命中路径的固定原文。"""
+    return catalog(vault)[0]
+
+
+def manifest_stamp(vault):
+    try:
+        return _file_stamp((vault / MANIFEST).lstat())
+    except OSError:
+        return None
+
+
+def catalog(vault):
+    """无清单和清单损坏分开报告。出错时不返回无法核对的文件名和版本。"""
     manifest = vault / MANIFEST
     if manifest.parent.is_symlink():
-        return {}
+        return {}, "invalid_legacy_manifest"
     try:
         rows = private_json(manifest, 8 * 1024 * 1024)
         mapping = locations.load(vault)
-    except (OSError, ValueError, RequestError):
-        return {}
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError, RecursionError):
+        return {}, "invalid_legacy_manifest"
     if not isinstance(rows, list):
-        return {}
+        return {}, "invalid_legacy_manifest"
 
     records = {}
     for row in rows:
@@ -102,7 +116,8 @@ def records(vault):
         if path is not None:
             name = path.as_posix()
             resolved[name] = None if name in resolved else (identifiers, row["title"], path)
-    return {name: entry for name, entry in resolved.items() if entry}
+    valid = {name: entry for name, entry in resolved.items() if entry}
+    return valid, "partial_legacy_manifest" if len(valid) < len(rows) else None
 
 
 def read_record(vault, entry):
