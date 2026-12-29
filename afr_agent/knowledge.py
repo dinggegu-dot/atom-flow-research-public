@@ -2078,6 +2078,8 @@ def _remember_equivalent_canvases(vault, state, previous):
 
 def refresh_on_startup(vault, *, nonblocking=False):
     """只在完整发布且没有待处理标记时记住签名。异常中断保留重试机会。"""
+    from . import watch_inventory
+
     ledger = inside(vault, f"{STATE}/ledger.json")
     if not ledger.is_file():
         return
@@ -2089,20 +2091,31 @@ def refresh_on_startup(vault, *, nonblocking=False):
         previous = None
     templates = [Path(__file__), Path(anchor_views.__file__), Path(reading_canvas.__file__)]
     revision = [VIEW_REVISION, *(digest(p.read_bytes()) for p in templates)]
+    # 停机期间可能只修复了原件日期。渲染前读取版本，不能把渲染期间的新变化一并签收。
+    clock = watch_inventory.date_revision(vault)
+    dates = ([value.hex() if isinstance(value, bytes) else value for value in clock]
+             if clock else watch_inventory.database_files(vault, "intake.sqlite"))
 
     def signature():
-        info = ledger.stat()
-        return _json_bytes([revision, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+        return _json_bytes({"views": [revision, *_file_stamp(ledger.stat())], "dates": dates})
 
     before = signature()
     if previous == before and not dirty.exists():
         return
+    try:
+        prior = json.loads(previous) if previous else None
+    except ValueError:
+        prior = None
+    only_dates = (isinstance(prior, dict) and prior.get("views") == json.loads(before)["views"]
+                  and not dirty.exists())
+
     def remember(state):
         if (not dirty.exists() and not state.get("topic_view_pending") and not state.get("pending_topic_moves")
                 and not any("pending" in x for x in state.get("markdown_boundaries", {}).values())):
             storage.write_projection(marker, previous, signature())
 
-    return refresh_views(vault, force=True, nonblocking=nonblocking, _on_published=remember)
+    return refresh_views(vault, force=not only_dates, source_dates_changed=only_dates,
+                         nonblocking=nonblocking, _on_published=remember)
 
 
 def refresh_views(vault, *, source_dates_changed=False, force=False, selected=None, nonblocking=False,
@@ -2138,6 +2151,8 @@ def refresh_views(vault, *, source_dates_changed=False, force=False, selected=No
                 and not force and not pending_markdown and not display_pending):
             if only_dates:
                 date_index.remember(signature, topics)
+            if _on_published is not None:
+                _on_published(state)
             return
         if (updates and selected is None and state.get("view_revision") == VIEW_REVISION
                 and not force and not pending_markdown and not display_pending
