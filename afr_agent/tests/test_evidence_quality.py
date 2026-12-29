@@ -86,6 +86,7 @@ class Numbers(unittest.TestCase):
             ("一号线共2亿元。", "折合20,000万元。"),
             ("甲厂故障率同比-8%，乙厂同口径故障率同比增长百分之八", "乙厂同口径故障率同比增长8%，甲厂同比则为-8%。"),
             ("甲组用量-8%，乙组增长80‰。", "乙组增长8%，甲组下降8%。"),
+            ("甲厂同比-8%；乙厂故障率从0.5%升到0.54%。", "乙厂故障率相较上期增长8%。"),
             ("主厂收入变动-8亿元，分厂收入增长80,000万元。", "分厂收入增长8亿元。"),
             ("两次复测分别为−8.0%和+8%。", "后一组增长8.0%。"),
         ):
@@ -229,6 +230,8 @@ class SignedSourceTests(unittest.TestCase):
             ({"kind": "事实"}, "viewpoint_kind_mismatch"),
             ({"headline": "2025年6月预计试点"}, "viewpoint_headline_mismatch"),
             ({"headline": "两条线已经正式投产"}, "viewpoint_headline_mismatch"),
+            ({"headline": "甲厂两条线均已开始试点"}, "viewpoint_headline_mismatch"),
+            ({"headline": "一号线已开始试点"}, "viewpoint_headline_mismatch"),
             ({"headline": "甲厂已于2026年6月交付"}, "viewpoint_headline_mismatch"),
             ({"stage": "投产"}, "viewpoint_stage_mismatch"),
             ({"origin": "另一实验室"}, "viewpoint_origin_mismatch"),

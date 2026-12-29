@@ -213,8 +213,10 @@ _DATES = re.compile(
     r"(?<!\d)((?:19|20)\d{2})(?:年(?:(\d{1,2})月(?:(\d{1,2})[日号])?)?|-(\d{2})(?:-(\d{2}))?)"
 )
 _COMPLETION = re.compile(
-    r"(?:已(?:经|于)?[^，。；！？]{0,14}|正式|实际|全面)(?:投产|量产|交付|投运|上线|投用|完工|达产|落地|签约|完成|获批)"
+    r"(?:已(?:经|于)?[^，。；！？]{0,14}|正式|实际|全面)(?:投产|量产|交付|投运|上线|投用|完工|达产|落地|签约|完成|获批|试点|试产|部署|验证)"
 )
+_LIMITED = re.compile(r"仅|只限|只有|只覆盖|只含|只在|暂限|单一|试验组")
+_BROADER = re.compile(r"全部|所有|全面|两条线|多条线|全线|均已|全厂|全行业|全覆盖|都已")
 _PENDING = re.compile(r"预计|可能|或将|尚未|计划|拟于|有望|预期|若|假如|能否|待核|仍需|不等于|并非|未能")
 
 
@@ -237,6 +239,9 @@ def display_mismatch(event, record):
         for stamp in _dates(headline):
             if dates and not any(_compatible_date(stamp, source) for source in dates):
                 return "viewpoint_headline_mismatch"
+        if (_LIMITED.search(judgment) and _BROADER.search(headline)
+                and not _BROADER.search(judgment) and not _PENDING.search(headline)):
+            return "viewpoint_headline_mismatch"
         if (record["kind"] in {"forecast", "uncertainty"} or record.get("stage") in {"意向", "试点", "样件"}):
             if (_COMPLETION.search(headline) and not _PENDING.search(headline)
                     and not (_COMPLETION.search(judgment) and not _PENDING.search(judgment))):
@@ -267,6 +272,7 @@ def audit_numbers(groups, items):
         seen = {}
         signed = defaultdict(set)
         ambiguous = set()
+        quantities = defaultdict(set)
         for n in range(start, group["end"] + 1):
             source_text = sources.get(n, "")
             ambiguous.update(_alternate_units(source_text))
@@ -277,7 +283,10 @@ def audit_numbers(groups, items):
                 seen.setdefault(token, n)
                 # 只以原文显式正负号为判据。区间、日期与带条件的不等式只供校读。
                 direction = _direction(match) if match["sign"] else 0
-                signed[_amount(match)].add((direction, n, token, match["unit"].strip()))
+                amount = _amount(match)
+                quantities[amount[0]].add(amount)
+                metric = _metric(match) if direction else ""
+                signed[amount].add((direction, n, token, match["unit"].strip(), metric))
         present, conflicts = {}, set()
         for field, text in _fields(group):
             for match in _numbers(text):
@@ -290,10 +299,15 @@ def audit_numbers(groups, items):
                     continue
                 amount = _amount(match)
                 candidates = signed.get(amount, ())
+                # 同组有多个同量纲数值时，另一个主体可能按前后值推算出相同变化幅度。
+                # 只有指标也一致时才硬性退回，其余仍给独立校读者核对。
+                unique = len(quantities[amount[0]]) == 1
+                metric = _metric(match)
                 if (candidates and amount[0] not in ambiguous and amount not in conflicts
                         and all(d == -direction and unit == match["unit"].strip()
-                                for d, _, _, unit in candidates)):
-                    _, n, original, _ = min(candidates)
+                                and (unique or metric and metric == label)
+                                for d, _, _, unit, label in candidates)):
+                    _, n, original, _, _ = min(candidates)
                     conflicts.add(amount)
                     issues.append({"start": start, "source": n, "kind": "unsupported",
                                    "detail": f"{field} 的数值方向与第 {n} 段的 {original} 相反，请核对符号和口径。"})
