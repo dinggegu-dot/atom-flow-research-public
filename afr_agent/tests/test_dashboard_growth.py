@@ -377,6 +377,27 @@ class ReadingHomeTests(unittest.TestCase):
         self.assertNotIn(second.name, first.read_text())
         self.assertEqual(first.read_text().count("/固定原文.md"), 121)
 
+    def test_hand_edit_between_write_and_receipt_never_becomes_a_cached_generation(self):
+        first, second = self.catalog_sample()
+        extra = first.parent / "样本121"
+        extra.mkdir()
+        (extra / "固定原文.md").write_text("新增内容")
+        publish = knowledge._publish_projection
+        page = second.relative_to(self.vault).as_posix()
+
+        def edit_before_receipt(path, *args, **kwargs):
+            observed = publish(path, *args, **kwargs)
+            if path == second:
+                second.write_text("写入之后补上的手写内容")
+            return observed
+
+        with patch.object(knowledge, "_publish_projection", side_effect=edit_before_receipt):
+            self.assertIn(page, self.refresh()["protected_paths"])
+        self.assertNotIn(page, self.cache.catalog_pages)
+        self.assertEqual(first.read_text().count("/固定原文.md"), 122)
+        self.assertIn(page, self.refresh()["protected_paths"])
+        self.assertEqual(second.read_text(), "写入之后补上的手写内容")
+
     def test_missing_child_during_publication_falls_back_before_index_write(self):
         first, second = self.catalog_sample()
         for n in range(121, 241):

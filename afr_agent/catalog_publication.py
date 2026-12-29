@@ -66,7 +66,10 @@ class Publication:
                 return True
             path = inside(self.vault, relative)
             observed = knowledge._publish_projection(path, content, actual)
-            self.signatures[path] = stamp(path)
+            # 发布与记账之间可能有人另存或移走白板。只给刚发布的字节签收，不能认领手改。
+            actual_content = self._read(relative)
+            if actual_content is None or digest(actual_content) != observed or not self._unchanged(relative):
+                raise RequestError("user_edit_conflict")
             self.saved[relative] = {"bytes": observed, "nodes": canvas_digest(content)}
             return True
         except RequestError as exc:
