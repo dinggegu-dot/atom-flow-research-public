@@ -229,7 +229,7 @@ def include_protected_areas(archive, groups, node, dump):
     return dump(canvas)
 
 
-def _catalog_pages(group, area, color, node, dump, heights, sizes):
+def _catalog_pages(group, area, color, node, dump, heights, sizes, reuse_child):
     count = ceil(len(group) / CATALOG_PAGE_SIZE)
     paths = [catalog_path(area, i + 1) for i in range(count)]
     if len(paths) == 1:
@@ -244,6 +244,7 @@ def _catalog_pages(group, area, color, node, dump, heights, sizes):
     # 先写分册，再让首页提供入口。首篇签发与原文定位路径均不受分页影响。
     for i in reversed(range(count)):
         offset = i * CATALOG_PAGE_SIZE
+        page = group[offset:offset+CATALOG_PAGE_SIZE]
         links = [f"[[{ARCHIVE}|资料档案]]"]
         if i:
             links.append(f"[[{paths[0]}|分类首页]]")
@@ -252,6 +253,11 @@ def _catalog_pages(group, area, color, node, dump, heights, sizes):
         if i + 1 < count:
             links.append(f"[[{paths[i+1]}|下一页]]")
         heading = f"# {area}　{i+1} / {count}\n\n{' · '.join(links)}"
+        if i and reuse_child and reuse_child(paths[i], (heading, color, offset, tuple(page))):
+            if heights is not None:
+                sizes.update((entry, heights[entry]) for entry in page if entry in heights)
+            yield paths[i], None
+            continue
         cards = [node("root", heading, color, 0, 0, 1080, 134)]
         top = 180
         if not i:
@@ -261,13 +267,13 @@ def _catalog_pages(group, area, color, node, dump, heights, sizes):
                 pixels = 104 + 36 * len(batch)
                 cards.append(node(f"pages-{j}", text, color, 0, top, 1080, pixels))
                 top += pixels + 32
-        cards.extend(_catalog_rows(group[offset:offset+CATALOG_PAGE_SIZE], color, node, heights, sizes,
+        cards.extend(_catalog_rows(page, color, node, heights, sizes,
                                    offset=offset, top=top))
         yield paths[i], dump({"nodes": cards, "edges": []})
 
 
 def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, entry_cache=None,
-                  heights=None, dirty=None, containers=None, groups=None):
+                  heights=None, dirty=None, containers=None, groups=None, reuse_child=None):
     entries = archive_entries(vault, categories, signed_boards or {}, cache=entry_cache, dirty=dirty,
                               containers=containers)
     cards = [node("root", f"# 资料档案\n\n[[{HOME}|返回阅读首页]]", ROOT_COLOR, 0, 0, 1080, 134)]
@@ -284,7 +290,7 @@ def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, 
         cards.append(node(f"area-{index}", f"## [[{relative}|{area}]]\n\n{len(group)} 篇材料",
                           color, position % 2 * 554, 176 + position // 2 * 152, 526, 116))
         if len(group) > COMPACT_AFTER:
-            pages.update(_catalog_pages(group, area, color, node, dump, heights, sizes))
+            pages.update(_catalog_pages(group, area, color, node, dump, heights, sizes, reuse_child))
             continue
         group_cards = [node("root", f"# {area}\n\n[[{ARCHIVE}|返回资料档案]]", color, 0, 0, 1080, 134)]
         y = 180

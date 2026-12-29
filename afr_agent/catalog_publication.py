@@ -13,11 +13,20 @@ def canvas_digest(content):
 
 
 class Publication:
-    def __init__(self, vault, saved):
+    def __init__(self, vault, saved, previous_pages=None):
         self.vault = vault
         self.saved = saved
         self.protected = {}
         self.signatures = {}
+        self.previous_pages = previous_pages or {}
+        self.layout = {}
+        self.published_pages = {}
+
+    def reuse_child(self, relative, layout):
+        """仅复用布局。页码、跳转、顺序和签发入口均一致，且上次确实发布了这页。"""
+        self.layout[relative] = layout
+        prior = self.saved.get(relative)
+        return bool(prior and self.previous_pages.get(relative) == (layout, prior))
 
     def _read(self, relative):
         path = inside(self.vault, relative)
@@ -84,14 +93,24 @@ class Publication:
         if content is None:
             content = catalog.empty_area_page(area, catalog.AREAS.index(area), node, dump)
         if children:
+            # 没有重排的分册也必须核对当前文件，避免把手改内容盖掉或把已移动的页面挂回首页。
             complete = (all(self.available(path) for path in children)
-                        and all(self.write(path, pages[path]) for path in children)
+                        and all(pages[path] is None or self.write(path, pages[path]) for path in children)
                         and all(self._unchanged(path) for path in children))
             if not complete:
                 content = catalog.full_catalog(area, group, node, dump, None, {})
                 children = []
         if not self.write(root, content) or not self._unchanged(root):
             return False
+        if children and not all(self._unchanged(path) for path in children):
+            # 写首页的窗口内也可能有人移走分册。再次校验首页归属后，同轮换成完整清单。
+            fallback = catalog.full_catalog(area, group, node, dump, None, {})
+            if not self.write(root, fallback) or not self._unchanged(root):
+                return False
+            children = []
+        for path in children:
+            if path in self.layout:
+                self.published_pages[path] = self.layout[path], dict(self.saved[path])
         # 切换失败时，本轮可能已写了新的末页。首页回退成功后一起收回，避免指向失效邻页。
         for relative in list(self.saved):
             if (catalog.catalog_area(relative) == area and relative not in children

@@ -333,6 +333,50 @@ class ReadingHomeTests(unittest.TestCase):
         self.assertEqual(second.read_text(), "手写内容")
         self.assertEqual(first.read_text().count("/固定原文.md"), 121)
 
+    def test_retained_pages_skip_layout_but_move_or_title_change_invalidates_them(self):
+        first, second = self.catalog_sample()
+        for n in range(121, 369):
+            folder = first.parent / f"样本{n:03d}"
+            folder.mkdir()
+            (folder / "固定原文.md").write_text(str(n))
+        self.refresh()
+        self.assertEqual(len(self.cache.catalog_pages), 3)
+        stamp = second.stat().st_mtime_ns
+        last = first.parent / "样本369"
+        last.mkdir()
+        (last / "固定原文.md").write_text("追加")
+        with patch.object(reading_canvas, "_catalog_rows", wraps=reading_canvas._catalog_rows) as render:
+            self.assertFalse(self.refresh()["protected_paths"])
+        self.assertEqual({call.kwargs["offset"] for call in render.call_args_list}, {0, 360})
+        self.assertEqual(second.stat().st_mtime_ns, stamp)
+        (first.parent / "样本124").rename(first.parent / "样本124修订")
+        with patch.object(reading_canvas, "_catalog_rows", wraps=reading_canvas._catalog_rows) as render:
+            self.assertFalse(self.refresh()["protected_paths"])
+        self.assertEqual({call.kwargs["offset"] for call in render.call_args_list}, {0, 120})
+        self.assertIn("样本124修订/固定原文.md", second.read_text())
+        published = {page: (self.vault / page).read_bytes() for page in self.cache.catalog_pages}
+        dashboard.refresh_canvas(self.vault)
+        self.assertTrue(all((self.vault / name).read_bytes() == content for name, content in published.items()))
+
+    def test_move_cached_page_as_parent_is_written_recovers_with_complete_list(self):
+        first, second = self.catalog_sample()
+        first_name = first.relative_to(self.vault).as_posix()
+        second_name = second.relative_to(self.vault).as_posix()
+        publish = catalog_publication.Publication.write
+
+        def move(publication, path, content):
+            self.assertNotEqual(path, second_name)
+            if path == first_name and second.exists():
+                second.rename(self.vault.parent / "移走后保留")
+            return publish(publication, path, content)
+
+        with patch.object(catalog_publication.Publication, "write", new=move):
+            self.assertIn(second_name, self.refresh()["protected_paths"])
+        self.assertFalse(second.exists())
+        self.assertFalse(self.cache.catalog_pages)
+        self.assertNotIn(second.name, first.read_text())
+        self.assertEqual(first.read_text().count("/固定原文.md"), 121)
+
     def test_missing_child_during_publication_falls_back_before_index_write(self):
         first, second = self.catalog_sample()
         for n in range(121, 241):

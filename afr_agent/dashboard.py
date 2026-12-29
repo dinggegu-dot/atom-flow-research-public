@@ -385,6 +385,7 @@ class DashboardCache:
         self.dirty = set()
         self.progress = ()
         self.page_checks = deque()
+        self.catalog_pages = {}
 
     def changed(self, vault, active):
         """外部补签、手改与进度回执不一定改变工作流行。每轮只检查有限数量的旧入口。"""
@@ -857,20 +858,21 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
         except FileNotFoundError:
             old, saved = None, {}
         groups = {}
+        publication = catalog_publication.Publication(vault, saved, cache.catalog_pages)
         pages = reading_canvas.archive_pages(
             vault, categories, knowledge._text_node, _compact_canvas, knowledge._card_height,
             signed_boards=signed_boards, entry_cache=cache.entries, heights=cache.heights, dirty=cache.dirty,
-            containers=containers, groups=groups,
+            containers=containers, groups=groups, reuse_child=publication.reuse_child,
         )
         cache.containers = containers
         cache.track(vault)
         pages[reading_canvas.HOME] = home
-        publication = catalog_publication.Publication(vault, saved)
         publication.publish(pages, groups, knowledge._text_node, _compact_canvas)
         cache.page_checks = deque(publication.signatures.items())
         updated = knowledge._json_bytes(saved)
         if updated != old:
             _write_projection(manifest, old, updated)
+        cache.catalog_pages = publication.published_pages
     return {"path": reading_canvas.HOME, "protected_paths": list(publication.protected)}
 
 
