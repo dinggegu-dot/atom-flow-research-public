@@ -1,13 +1,13 @@
 """从归档清单与固定原文读取历史迁移资料。"""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import os
 from pathlib import PurePosixPath
 import re
 
 from . import locations
-from .intake import digest, private_json, source_bytes
+from .intake import _file_stamp, digest, private_json, source_bytes
 from .library import RequestError
 from .reading_canvas import PARAGRAPHS
 
@@ -28,7 +28,8 @@ class Article:
     parts: tuple[str, ...]
 
 
-def _fixed_note(vault, path):
+@contextmanager
+def _parent(vault, path):
     # 逐层从已打开的目录读，避免祖先目录被换成软链后越出库边界。
     with ExitStack() as stack:
         fd = os.open(vault, DIRECTORY)
@@ -36,6 +37,21 @@ def _fixed_note(vault, path):
         for name in path.parts[:-1]:
             fd = os.open(name, DIRECTORY, dir_fd=fd)
             stack.callback(os.close, fd)
+        yield fd
+
+
+def record_stamp(vault, entry):
+    """已读页复查身份，只看元数据，不读取之前页的正文。"""
+    path = entry[2]
+    try:
+        with _parent(vault, path) as fd:
+            return _file_stamp(os.stat(path.name, dir_fd=fd, follow_symlinks=False))
+    except OSError:
+        return None
+
+
+def _fixed_note(vault, path):
+    with _parent(vault, path) as fd:
         if os.stat(path.name, dir_fd=fd, follow_symlinks=False).st_nlink != 1:
             raise RequestError("invalid_path")
         return source_bytes(path.name, dir_fd=fd)

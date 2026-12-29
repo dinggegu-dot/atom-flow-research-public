@@ -204,9 +204,16 @@ class ResearchTools:
             else:
                 if article is not None:
                     articles.append(article)
-        articles.extend({"sha256": item.sha, "title": item.title, "state": "legacy", "topics": []}
-                        for item in legacy)
+        missing = 0
+        for item in legacy:
+            if item is None:
+                missing += 1
+            else:
+                articles.append({"sha256": item.sha, "title": item.title, "state": "legacy", "topics": []})
         result = {"articles": articles}
+        if missing:
+            # 迁入稿的版本取决于本次读到的字节，缺失时只能报告数量。
+            result["unavailable_legacy"] = missing
         if cursor is not None:
             result["next"] = cursor
         if unavailable:

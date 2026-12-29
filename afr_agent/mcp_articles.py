@@ -2,6 +2,7 @@
 import contextlib
 from dataclasses import dataclass
 import hashlib
+import json
 from pathlib import Path
 import re
 import sqlite3
@@ -31,22 +32,34 @@ class Access:
         legacy = list(legacy_mcp.records(vault).values()) if self.allow_legacy else []
         end = offset + limit
         more = end < len(native) + len(legacy)
+        start = max(0, offset - len(native))
+        slots = legacy[start:max(0, end - len(native))]
         cursor = None
+        before = [legacy_mcp.record_stamp(vault, entry) for entry in slots]
         if more or scope_revision is not None:
-            # 只对已获准版本和有序的迁移身份计算目录版本。正文仍在当页单独验原件。
             signature = hashlib.sha256()
             for sha in native:
                 signature.update(sha.encode("ascii"))
             signature.update(b"\0")
-            for identifiers, _, _ in legacy:
-                signature.update("".join(identifiers).encode("ascii"))
-            revision = signature.hexdigest()
-            if scope_revision is not None and scope_revision != revision:
+            for identifiers, title, path in legacy:
+                signature.update(json.dumps([identifiers, title, path.as_posix()], ensure_ascii=False).encode())
+            # 迁入稿的公开版本还取决于固定原文字节。前页发生改写或换件后，不能拼接新旧目录。
+            for entry in legacy[:start]:
+                signature.update(json.dumps(legacy_mcp.record_stamp(vault, entry)).encode())
+            if scope_revision is not None and scope_revision != signature.hexdigest():
                 raise RequestError("revision_changed")
             if more:
-                cursor = {"limit": limit, "offset": end, "scope_revision": revision}
-        slots = legacy[max(0, offset - len(native)):max(0, end - len(native))]
-        return native[offset:end], legacy_mcp.iter_articles(vault, slots), cursor
+                for stamp in before:
+                    signature.update(json.dumps(stamp).encode())
+                cursor = {"limit": limit, "offset": end, "scope_revision": signature.hexdigest()}
+
+        def historical_page():
+            for entry, prior in zip(slots, before):
+                article = legacy_mcp.read_record(vault, entry)
+                if legacy_mcp.record_stamp(vault, entry) != prior:
+                    raise RequestError("revision_changed")
+                yield article
+        return native[offset:end], historical_page(), cursor
 
 
 def current(vault, approvals, destination, *, allow_signed, allow_new, allow_finance):

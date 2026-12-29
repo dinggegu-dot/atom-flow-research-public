@@ -1,5 +1,6 @@
 """分页沿用文章身份，按调用检查许可，只读当页材料。"""
 import json
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -132,3 +133,47 @@ class ArticlePageTests(unittest.TestCase):
             strict = mcp.ResearchTools(self.vault, self.policy)
             self.assertEqual(len(strict.call("list_articles", {})["articles"]), 3)
             self.assertEqual(old.call_count, 3)
+
+    def test_legacy_cursor_rejects_prior_page_change_even_at_the_same_name_size_and_mtime(self):
+        rows, files = [], []
+        for i in range(3):
+            folder = self.vault / f"资料档案/迁入 · {i:08x}"
+            folder.mkdir()
+            path = folder / "固定原文.md"
+            path.write_text(f"## e1\n\n第{i}组甲。\n\n^e1\n")
+            rows.append(dict(source_id=str(UUID(int=i+1)), version=str(UUID(int=i+10)),
+                             snapshot=str(UUID(int=i+20)), title=f"迁入样本{i}",
+                             source=path.relative_to(self.vault).as_posix()))
+            files.append(path)
+        manifest = self.vault / legacy_mcp.MANIFEST
+        manifest.touch(mode=0o600)
+        manifest.write_text(json.dumps(rows))
+        self.enable([], legacy=True)
+        first = files[0]
+        for atomic in (False, True):
+            cursor = self.listing(limit=1)["next"]
+            original = first.stat()
+            target = first.with_suffix(".tmp") if atomic else first
+            target.write_text(first.read_text().replace("甲", "乙") if not atomic else first.read_text().replace("乙", "丙"))
+            os.utime(target, ns=(original.st_atime_ns, original.st_mtime_ns))
+            if atomic:
+                target.replace(first)
+            with patch.object(legacy_mcp, "read_record", side_effect=AssertionError), \
+                    self.assertRaisesRegex(RequestError, "revision_changed"):
+                self.listing(**cursor)
+        files[1].write_text("损坏内容不应出现在响应里")
+        page = self.listing(**self.listing(limit=1)["next"])
+        self.assertEqual(page["unavailable_legacy"], 1)
+        self.assertEqual(page["articles"], [])
+        self.assertNotIn("损坏内容", str(page))
+        self.assertEqual(self.listing(**page["next"])["articles"][0]["title"], "迁入样本2")
+
+        read = legacy_mcp.read_record
+
+        def changed(vault, entry):
+            result = read(vault, entry)
+            first.write_text(first.read_text().replace("丙", "丁"))
+            return result
+
+        with patch.object(legacy_mcp, "read_record", changed), self.assertRaisesRegex(RequestError, "revision_changed"):
+            self.listing(limit=1)
