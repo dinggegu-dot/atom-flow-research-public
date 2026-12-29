@@ -72,7 +72,13 @@ class OutputRecoveryTests(unittest.TestCase):
                 cached = workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
             self.assertIn("invalid_knowledge_state", {item["error"] for item in cached["errors"]})
             # 隔离的合成夹具恢复成可用空账本后，下一轮即应解除这一错误。
-            knowledge._save(path, knowledge._state(path.with_name("empty.json")))
+            replacement = path.with_name("empty.json")
+            empty = knowledge._state(replacement)
+            with self.assertRaisesRegex(knowledge.RequestError, "user_edit_conflict"):
+                knowledge._save(path, empty)
+            self.assertEqual(path.read_bytes(), before)
+            knowledge._save(replacement, empty)
+            replacement.replace(path)
             repaired = workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
             self.assertNotIn("invalid_knowledge_state", {item["error"] for item in repaired["errors"]})
 
