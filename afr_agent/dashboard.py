@@ -324,6 +324,7 @@ class DashboardCache:
         self.heights = {}
         self.cursor = 0
         self.probes = []
+        self.dirty = set()
         self.progress = ()
 
     def changed(self, vault, active):
@@ -336,13 +337,17 @@ class DashboardCache:
             return True
         if any(stamp(inside(vault, name)) != prior for name, prior in self.dependencies.items()):
             return True
+        self._sample()
+        return bool(self.dirty)
+
+    def _sample(self):
+        # 队列持续变化时刷新不会先经过 changed，故两条路径都要推进轮转。
         for _ in range(min(64, len(self.probes))):
             self.cursor %= len(self.probes)
-            path, prior = self.probes[self.cursor]
+            path, prior, key = self.probes[self.cursor]
             self.cursor += 1
             if stamp(path) != prior:
-                return True
-        return False
+                self.dirty.add(key)
 
     @staticmethod
     def _progress(vault, active):
@@ -350,13 +355,14 @@ class DashboardCache:
                 *(stamp(vault / ".afr" / "analysis" / sha / "progress.json") for sha in sorted(active)))
 
     def track(self, vault):
-        self.probes = [(path, key[0]) for path, (key, _) in self.entries.items()]
+        self.probes = [(path, key[0], path) for path, (key, _) in self.entries.items()]
         root = vault / ".afr" / "analysis"
         for sha, (key, _, _) in self.boards.items():
             if key:
-                self.probes.append((root / sha / "publication.json", key[4]))
+                self.probes.append((f"{root}/{sha}/publication.json", key[4], sha))
                 if key[5] is not False:
-                    self.probes.append((root / sha / "review.json", key[5]))
+                    self.probes.append((f"{root}/{sha}/review.json", key[5], sha))
+        self.dirty.clear()
 
     def history(self, vault, result, mapping, completed, as_canvas):
         path = inside(vault, f"{knowledge.STATE}/ledger.json")
@@ -398,12 +404,16 @@ class DashboardCache:
             folder = locations.resolve(prior, mapping)
             parts = folder.split("/")
             need_category = folder not in categories and not (len(parts) == 3 and parts[1] in reading_canvas.AREAS)
-            key = None
-            if re.fullmatch("[0-9a-f]{64}", sha):
-                directory = f"{root}/{sha}"
-                key = (vault, prior, folder, location, stamp(f"{directory}/publication.json"),
-                       stamp(f"{directory}/review.json") if need_category else False)
             cached = self.boards.get(sha)
+            key = cached[0] if cached else None
+            if not (key and key[:4] == (vault, prior, folder, location) and sha not in self.dirty
+                    and (not self.dirty or f"{vault}/{folder}" not in self.dirty)
+                    and (key[5] is not False) == need_category):
+                key = None
+                if re.fullmatch("[0-9a-f]{64}", sha):
+                    directory = f"{root}/{sha}"
+                    key = (vault, prior, folder, location, stamp(f"{directory}/publication.json"),
+                           stamp(f"{directory}/review.json") if need_category else False)
             if cached is not None and key is not None and key == cached[0]:
                 _, board, suggested = cached
             else:
@@ -725,10 +735,11 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
             home = render(vault, db, active, warning, as_canvas=True, circuit=circuit, unsupported=unsupported,
                           cache=cache)
             ready = db.execute("SELECT sha256,folder FROM workflow WHERE phase='ready'").fetchall()
+        cache._sample()
         categories, signed_boards = cache.navigation(vault, ready, locations.load(vault))
         pages = reading_canvas.archive_pages(
             vault, categories, knowledge._text_node, _compact_canvas, knowledge._card_height,
-            signed_boards=signed_boards, entry_cache=cache.entries, heights=cache.heights,
+            signed_boards=signed_boards, entry_cache=cache.entries, heights=cache.heights, dirty=cache.dirty,
         )
         cache.track(vault)
         pages[reading_canvas.HOME] = home

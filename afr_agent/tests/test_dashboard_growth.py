@@ -135,6 +135,49 @@ class ReadingHomeTests(unittest.TestCase):
         entries = reading_canvas.archive_entries(self.vault, {}, {})
         self.assertEqual(len(entries), 25)
 
+    def test_large_archive_retains_every_link_and_protects_manual_changes(self):
+        with closing(workflow.database(self.vault)):
+            pass
+        area = self.vault / "资料档案" / "科技与产业"
+        page = area / f"{area.name}.canvas"
+        folders = []
+        for n in range(144):
+            folder = area / f"第{n:03d}组 · {n:016x}"
+            folder.mkdir(parents=True)
+            (folder / "固定原文.md").write_text("合成固定原文")
+            (folder / "文章白板.canvas").write_text('{"nodes":[],"edges":[]}')
+            folders.append(folder.relative_to(self.vault).as_posix())
+        self.assertFalse(self.refresh()["protected_paths"])
+        nodes = json.loads(page.read_bytes())["nodes"]
+        self.assertEqual(len(nodes), 13)
+        for above, below in zip(nodes, nodes[1:]):
+            self.assertLess(above["y"] + above["height"], below["y"])
+        content = page.read_text()
+        for folder in folders:
+            for name in ("固定原文.md", "文章白板.canvas"):
+                self.assertEqual(content.count(f"[[{folder}/{name}|"), 1)
+        # 热监听轮转后与一次性强校验一致，用户移走的白板不应留在目录。
+        end = self.vault / folders[-1]
+        (end / "文章白板.canvas").rename(end / "用户保留.canvas")
+        for _ in range(4):
+            if self.cache.changed(self.vault, ()):
+                self.refresh()
+        self.assertNotIn(folders[-1] + "/文章白板.canvas", page.read_text())
+        before = page.read_bytes()
+        dashboard.refresh_canvas(self.vault)
+        self.assertEqual(before, page.read_bytes())
+        nodes[1]["text"] = "手写试验批次"
+        page.write_text(json.dumps({"nodes": nodes, "edges": []}, ensure_ascii=False))
+        self.assertIn(page.relative_to(self.vault).as_posix(), self.refresh()["protected_paths"])
+        self.assertIn("手写试验批次", page.read_text())
+
+    def test_legacy_folders_without_a_version_may_share_a_title(self):
+        for area in ("科技与产业", "宏观与金融"):
+            folder = self.vault / "资料档案" / area / "合成观察"
+            folder.mkdir(parents=True)
+            (folder / "固定原文.md").write_text(area)
+        self.assertEqual(len(reading_canvas.archive_entries(self.vault, {}, {})), 2)
+
     def test_canvas_order_changes_are_distinguished_from_changed_content(self):
         (self.fixture.inbox / "甲.md").write_text("甲组试验。")
         workflow.cycle(self.vault, self.fixture.inbox, settle_seconds=0)

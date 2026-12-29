@@ -10,6 +10,7 @@ from . import locations, semantic
 from .board_style import ROOT_COLOR, branch_color
 from .intake import _file_stamp, inside, plain, source_bytes
 from .library import RequestError
+from .presentation import text_width
 
 HOME = "AFR 阅读首页.canvas"
 ARCHIVE = "资料档案/资料档案.canvas"
@@ -92,8 +93,8 @@ def _directories(root):
         return sorted((e for e in entries if e.is_dir(follow_symlinks=False)), key=lambda e: e.name)
 
 
-def archive_entries(vault, categories, signed_boards, *, cache=None):
-    """只缓存目录中是否有可点开的文件。目录增删、白板改名或回执变化立即重查。"""
+def archive_entries(vault, categories, signed_boards, *, cache=None, dirty=None):
+    """新目录、签发、路径或分类变化立即重查。热监听另行轮询外部改动，手动刷新全查。"""
     catalog, current = {}, {}
     for top in ("资料档案", "资料库"):
         root = inside(vault, top)
@@ -106,21 +107,25 @@ def archive_entries(vault, categories, signed_boards, *, cache=None):
                 relative = f"{top}/{item.name}" if direct else f"{top}/{item.name}/{folder.name}"
                 area = item.name if item.name in AREAS else categories.get(relative, "综合研究")
                 board = signed_boards.get(relative, f"{relative}/文章白板.canvas")
-                try:
-                    stamp = _file_stamp(folder.stat(follow_symlinks=False))
-                except FileNotFoundError:
-                    continue
-                key = (stamp, board, area)
                 previous = cache.get(folder.path) if cache is not None else None
-                if previous and previous[0] == key:
-                    entry = previous[1]
+                metadata = (board, area, relative in signed_boards)
+                if (previous and dirty is not None and folder.path not in dirty
+                        and folder.inode() == previous[0][0][1] and previous[0][1:] == metadata):
+                    key, entry = previous
                 else:
-                    if not direct and not _regular(f"{folder.path}/固定原文.md"):
+                    try:
+                        key = (_file_stamp(folder.stat(follow_symlinks=False)), *metadata)
+                    except FileNotFoundError:
                         continue
-                    entry = (area, relative, folder.name.rsplit(" · ", 1)[0],
-                             board if _regular(inside(vault, board)) else None)
+                    entry = None
+                    if direct or _regular(f"{folder.path}/固定原文.md"):
+                        entry = (area, relative, folder.name.rsplit(" · ", 1)[0],
+                                 board if _regular(inside(vault, board)) else None)
                 current[folder.path] = key, entry
-                identity = folder.name.rsplit(" · ", 1)[-1]
+                if entry is None:
+                    continue
+                _, separator, version = folder.name.rpartition(" · ")
+                identity = version if separator and re.fullmatch("[0-9a-f]{16,64}", version) else relative
                 if identity not in catalog or top == "资料档案":
                     catalog[identity] = entry
     if cache is not None:
@@ -129,8 +134,38 @@ def archive_entries(vault, categories, signed_boards, *, cache=None):
     return tuple(catalog.values())
 
 
-def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, entry_cache=None, heights=None):
-    entries = archive_entries(vault, categories, signed_boards or {}, cache=entry_cache)
+COMPACT_AFTER = 120
+ARTICLES_PER_CARD = 12
+
+
+def _catalog_rows(group, color, node, heights, sizes):
+    """大分类按行浏览。每一篇保留白板和固定原文入口，避免 Obsidian 创建上千个独立节点。"""
+    y = 180
+    for start in range(0, len(group), ARTICLES_PER_CARD):
+        rows = []
+        pixels = 104
+        chunk = group[start:start + ARTICLES_PER_CARD]
+        for entry in chunk:
+            _, folder, title, board = entry
+            cached = heights.get(entry) if heights is not None else None
+            if not isinstance(cached, tuple):
+                label = plain(title)
+                fixed = f"[[{folder}/固定原文.md|固定原文]]"
+                links = f"[[{board}|文章白板]] · {fixed}" if board else fixed
+                line = f"- {label}　{links}"
+                units = text_width(title) + (26 if board else 14)
+                cached = (line, 34 * ceil(units / 90))
+            sizes[entry] = cached
+            rows.append(cached[0])
+            pixels += cached[1]
+        title = f"## 第 {start + 1} 至 {start + len(chunk)} 篇" if len(chunk) > 1 else f"## 第 {start + 1} 篇"
+        yield node(f"catalog-{start}", title + "\n\n" + "\n".join(rows), color, 0, y, 1080, pixels)
+        y += pixels + 32
+
+
+def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, entry_cache=None,
+                  heights=None, dirty=None):
+    entries = archive_entries(vault, categories, signed_boards or {}, cache=entry_cache, dirty=dirty)
     cards = [node("root", f"# 资料档案\n\n[[{HOME}|返回阅读首页]]", ROOT_COLOR, 0, 0, 1080, 134)]
     pages, sizes = {}, {}
     for index, area in enumerate(AREAS):
@@ -142,6 +177,10 @@ def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, 
         cards.append(node(f"area-{index}", f"## [[{relative}|{area}]]\n\n{len(group)} 篇材料",
                           color, len(pages) % 2 * 554, 176 + len(pages) // 2 * 152, 526, 116))
         group_cards = [node("root", f"# {area}\n\n[[{ARCHIVE}|返回资料档案]]", color, 0, 0, 1080, 134)]
+        if len(group) > COMPACT_AFTER:
+            group_cards.extend(_catalog_rows(group, color, node, heights, sizes))
+            pages[relative] = dump({"nodes": group_cards, "edges": []})
+            continue
         y = 180
         for start in range(0, len(group), 2):
             row = []
@@ -152,7 +191,7 @@ def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, 
                     links = f"[[{board}|文章白板]] · {links}"
                 text = f"## {plain(title)}\n\n{links}"
                 pixels = heights.get(entry) if heights is not None else None
-                if pixels is None:
+                if not isinstance(pixels, int):
                     pixels = max(128, ceil(height(text) * 0.86) + 26)
                 sizes[entry] = pixels
                 row.append(node(f"article-{start+column}", text, color, column * 554, y, 526, pixels))

@@ -242,8 +242,8 @@ def main():
                     # 首页不展示本轮收录计数，归零不需要再刷新同一批文章。
                     snapshot = ({k: v for k, v in data.items() if k not in ("collected", "settling", "renamed")},
                                 active)
-                    if snapshot != dashboard_state or home_cache.changed(vault, active):
-                        try:
+                    try:
+                        if snapshot != dashboard_state or home_cache.changed(vault, active):
                             dashboard.refresh_canvas(
                                 vault,
                                 active=active, cache=home_cache,
@@ -251,11 +251,11 @@ def main():
                                 circuit=data.get("circuit"),
                                 unsupported=data.get("unsupported") or (),
                             )
-                        except (OSError, ValueError, sqlite3.Error) as exc:
-                            error = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
-                            data["dashboard_error"] = error
-                        else:
                             dashboard_state = snapshot
+                    except (OSError, ValueError, sqlite3.Error) as exc:
+                        # 目录或回执暂不可读时，下一轮重试首页，不能中断文章收录。
+                        dashboard_state = None
+                        data["dashboard_error"] = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
                     if args.once:
                         break
                     if data != last:

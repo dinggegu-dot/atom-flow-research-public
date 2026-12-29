@@ -193,7 +193,8 @@ def main():
     print(json.dumps(report, ensure_ascii=False, indent=2))
     counts = report["append_probe_calls"]
     if args.check and (counts["_projections"] or counts["initial_state"] > 8 or counts["remember"] > 40
-                       or counts["_signed_board"] > 8):
+                       or counts["_signed_board"] > 8 or counts["publication_stats"] > 64
+                       or counts["_text_node"] > max(150, (args.articles + args.rounds) // 8 + 40)):
         raise SystemExit("单篇追加触发了过量的历史工作，请核对探针计数。")
 
 
