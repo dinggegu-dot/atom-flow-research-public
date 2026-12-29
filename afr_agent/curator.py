@@ -1159,7 +1159,8 @@ def _run_page(vault, approvals, runner, config, batch_scope, briefs, viewpoint_i
         if any("event_scope" in payload for _, payload in pages):
             instructions += (
                 "\n若含 event_scope，只校读同一主题内的本段事件。维持主题身份、归属与层级。"
-                "如需修订，只用本段列出的文章卡，论述分支按本段事件从 1 编号。剔除仅作用于本段。"
+                "只可修订本段所列事件的原证据，保留版本、卡号、段号和观点编号，论述分支按本段事件从 1 编号。"
+                "linked_draft_events 是别段提供的只读对照，不能抄入本段或对它们作出裁决。剔除仅作用于本段。"
             )
         verdicts, timings = [], []
         decisions = []
@@ -1191,7 +1192,8 @@ def _run_page(vault, approvals, runner, config, batch_scope, briefs, viewpoint_i
                 raise
             if len(pages) > 1 and not cached:
                 _, deferred, issues = knowledge._inspect_topic_updates(
-                    updates, pointers, snapshot_topics, current_catalog, new_sources, reviewed=True,
+                    curator_context.with_dependencies(updates, review_payload.get("linked_draft_events")),
+                    pointers, snapshot_topics, current_catalog, new_sources, reviewed=True,
                 )
                 if not deferred and not issues:
                     try:

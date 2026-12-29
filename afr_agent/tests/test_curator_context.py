@@ -134,7 +134,8 @@ class CuratorContextTests(unittest.TestCase):
             self.assertEqual((result["topics"], result["added_events"], result["deferred_topics"]), (1, 1, 0))
 
     def test_event_groups_preserve_local_references_issues_and_branch_offsets(self):
-        events = [{"sha256": "a"*64, "topic_id": i+1, "claim": "材料" * 240,
+        events = [{"sha256": "a" * 64, "topic_id": 1, "evidence_number": i + 1,
+                   "viewpoint_id": f"v-{i}", "claim": "材料" * 240,
                    "ref": f"r-{i}", "related_event": "r-2" if i == 3 else ""} for i in range(6)]
         arguments = [{"event_number": i+1, "title": f"论点{i}"} for i in range(6)]
         draft = {"topics": [{"object": "材料", "dimension": "应用", "topic_id": "", "category": "other",
@@ -155,6 +156,17 @@ class CuratorContextTests(unittest.TestCase):
         self.assertEqual(curator_context.reviewed_topics(pages, approved), draft)
         with self.assertRaisesRegex(RequestError, "invalid_knowledge_summary"):
             curator_context.validate_segment(approved[0]["topics"][0], approved[-1]["topics"])
+        first = approved[0]["topics"][0]
+        for replacement in ({"evidence_number": 5}, {"viewpoint_id": "v-5"}):
+            changed = [{**first, "events": [{**first["events"][0], **replacement}]}]
+            with self.assertRaisesRegex(RequestError, "invalid_knowledge_summary"):
+                curator_context.validate_segment(first, changed)
+        shorter = {"topics": [{**first, "events": first["events"][1:]}]}
+        reduced, = curator_context.reviewed_topics(pages, [shorter, *approved[1:]])["topics"]
+        self.assertNotIn("main_judgment", reduced)
+        args = reduced["reading_branches"][0]["arguments"]
+        self.assertEqual([(a["title"], a["event_number"]) for a in args],
+                         [(f"论点{i}", i) for i in range(1, 6)])
         last = approved[-1]["topics"][0]
         revised = [*last["events"][:-1], {**last["events"][-1], "claim": "校读后保留的修正"}]
         approved[-1] = {"topics": [{**last, "events": revised}]}
@@ -200,6 +212,9 @@ class CuratorContextTests(unittest.TestCase):
                 topic = update(proposed[0])
                 topic["links"] = [{**update(vid)["links"][0], "estimate": sample * 8,
                                    "to_verify": sample * 6, "extension_label": "样本边界" * 20} for vid in proposed]
+                topic["links"][0]["ref"] = "r-first"
+                for link in topic["links"][1:]:
+                    link.update(relation="进展", related_event="r-first")
                 topic["reading_branches"] = [
                     {"title": f"试验分组{i}", "reason": f"分组范围{i}",
                      "arguments": [{"event_number": j, "title": f"样本{j}", "reason": sample * 6,
@@ -207,7 +222,11 @@ class CuratorContextTests(unittest.TestCase):
                     for i in range(1, count, 6)]
                 return {"action": "commit", "tool_calls": [], "updates": [topic]}
             requests.append(payload["event_scope"]["offset"])
-            self.assertNotIn("draft_validation_issues", payload)
+            self.assertFalse(payload.get("draft_validation_issues"))
+            if requests[-1]:
+                dependency, = payload["linked_draft_events"]
+                self.assertEqual(dependency["viewpoint_id"], proposed[0])
+                self.assertEqual(dependency["ref"], "r-first")
             shown = {vp["id"] for article in payload["new_articles"] for vp in article["viewpoints"]}
             ids = [e["viewpoint_id"] for e in payload["draft"]["topics"][0]["events"]]
             self.assertTrue(set(ids) <= shown)
@@ -221,6 +240,7 @@ class CuratorContextTests(unittest.TestCase):
         topic, = knowledge._state(self.vault / knowledge.STATE / "ledger.json")["topics"].values()
         self.assertEqual([e["claim"] for e in topic["events"]], paragraphs)
         self.assertEqual([e["evidence_number"] for e in topic["events"]], list(range(1, count + 1)))
+        self.assertEqual({e["related_event"] for e in topic["events"][1:]}, {topic["events"][0]["id"]})
 
     def test_oversized_query_prefers_latest_and_keeps_evidence_intact(self):
         briefs = [{"viewpoints": [{"id": "v-signed", "quote_preview": "样本同比变动为−8.5%。"}]}]
