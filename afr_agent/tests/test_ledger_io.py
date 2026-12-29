@@ -1,5 +1,6 @@
 """大账本可被旧版 JSON 读取；局部视图只能用于查询，不能被签发或覆盖整库。"""
 from contextlib import closing
+import errno
 import json
 import os
 from pathlib import Path
@@ -89,8 +90,9 @@ class LedgerTests(unittest.TestCase):
         rows = preview["topics"]['k-b"\n']["events"]
         self.assertEqual(len(rows), 519)
         self.assertEqual(rows[518], {"sha256": f"{518:064x}"})
-        with self.assertRaisesRegex(RequestError, "invalid_knowledge_state"):
-            knowledge._save(self.path, preview)
+        for copy in (preview, preview.copy(), dict(preview)):
+            with self.assertRaisesRegex(RequestError, "invalid_knowledge_state|user_edit_conflict"):
+                knowledge._save(self.path, copy)
         self.assertEqual(original, self.path.read_bytes())
 
     def test_empty_or_legacy_preview_cannot_publish_a_page_or_create_a_ledger(self):
@@ -112,14 +114,15 @@ class LedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(RequestError, "invalid_knowledge_state"):
             knowledge._save(self.path, self.data)
         self.assertFalse(self.path.exists())
-        self.path.write_text(json.dumps(self.data))
-        with self.assertRaisesRegex(RequestError, "invalid_review_receipt"):
-            knowledge._state(self.path)
+        for literal in ("NaN", "Infinity", "-Infinity", "1e400"):
+            self.path.write_text(json.dumps(self.data).replace("NaN", literal))
+            with self.assertRaisesRegex(RequestError, "invalid_review_receipt"):
+                knowledge._state(self.path)
 
     def test_malformed_topic_does_not_block_real_admission(self):
         with tempfile.TemporaryDirectory() as drop:
             inbox = Path(drop).resolve()
-            for i, bad in enumerate(({"events": [None]}, [])):
+            for i, bad in enumerate(({"events": [None]}, [], {"events": [{"id": "e-1"}]})):
                 self.data["topics"]["k-a"] = bad
                 self.path.write_bytes(knowledge._json_bytes(self.data))
                 (inbox / f"第{i}篇.md").write_text(f"新材料 {i}")
@@ -153,6 +156,91 @@ class LedgerTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), external)
         self.assertEqual(list(self.path.parent.iterdir()), [self.path])
 
+    def test_same_size_same_mtime_inplace_edit_before_install_survives_both_paths(self):
+        knowledge._save(self.path, self.data)
+        exchange = native_files.exchange
+        replace = os.replace
+
+        for portable in (False, True):
+            with self.subTest(portable=portable):
+                state = knowledge._state(self.path)
+                state["extra"]["new"] = 1
+                current = self.path.read_bytes()
+                a, b = (b"e-1", b"r-1") if b"e-1" in current else (b"r-1", b"e-1")
+                expected = current.replace(a, b)
+                self.assertNotEqual(current, expected)
+                previous = self.path.stat()
+                edited = False
+
+                def change():
+                    nonlocal edited
+                    if edited:
+                        return
+                    edited = True
+                    self.path.write_bytes(expected)
+                    os.utime(self.path, ns=(previous.st_atime_ns, previous.st_mtime_ns))
+
+                def exchange_with_edit(*args):
+                    if portable:
+                        raise OSError(errno.ENOTSUP, "no swap")
+                    change()
+                    return exchange(*args)
+
+                def move_with_edit(source, target, **opts):
+                    if source == self.path.name:
+                        change()
+                    return replace(source, target, **opts)
+
+                with (patch.object(native_files, "exchange", side_effect=exchange_with_edit),
+                      patch.object(os, "replace", side_effect=move_with_edit)):
+                    with self.assertRaisesRegex(RequestError, "user_edit_conflict"):
+                        knowledge._save(self.path, state)
+                self.assertTrue(edited)
+                self.assertEqual(self.path.read_bytes(), expected)
+                self.assertEqual(self.path.stat().st_ino, previous.st_ino)
+                self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_interrupted_portable_move_cannot_be_misread_as_a_new_vault(self):
+        knowledge._save(self.path, self.data)
+        state = knowledge._state(self.path)
+        original = self.path.read_bytes()
+        state["extra"]["new"] = 1
+        move = os.replace
+
+        def stop_after_move(*args, **kwargs):
+            move(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with (patch.object(native_files, "exchange", side_effect=OSError(errno.ENOTSUP, "no swap")),
+              patch.object(os, "replace", side_effect=stop_after_move)):
+            with self.assertRaises(KeyboardInterrupt):
+                knowledge._save(self.path, state)
+        self.assertFalse(self.path.exists())
+        with self.assertRaisesRegex(RequestError, "knowledge_write_interrupted"):
+            knowledge._state(self.path)
+        with self.assertRaisesRegex(RequestError, "knowledge_write_interrupted"):
+            knowledge._save(self.path, self.data)
+        self.assertEqual([entry.read_bytes() for entry in self.path.parent.iterdir()], [original])
+
+    def test_inplace_edit_immediately_after_replacement_is_never_signed(self):
+        knowledge._save(self.path, self.data)
+        state = knowledge._state(self.path)
+        state["extra"]["new"] = 1
+        external = knowledge._json_bytes({**self.data, "external_update": "外部保存"})
+        install = storage._install_existing
+
+        def edit_after_publish(*args):
+            original = install(*args)
+            self.path.write_bytes(external)
+            return original
+
+        with patch.object(storage, "_install_existing", side_effect=edit_after_publish):
+            with self.assertRaisesRegex(RequestError, "user_edit_conflict"):
+                knowledge._save(self.path, state)
+        with self.assertRaisesRegex(RequestError, "user_edit_conflict"):
+            knowledge._save(self.path, state)
+        self.assertEqual(self.path.read_bytes(), external)
+
     def test_late_replacement_cannot_sign_a_foreign_inode_or_erase_it_on_retry(self):
         knowledge._save(self.path, self.data)
         state = knowledge._state(self.path)
@@ -177,6 +265,7 @@ class LedgerTests(unittest.TestCase):
     def test_interrupt_and_record_limit_leave_last_good_file(self):
         knowledge._save(self.path, self.data)
         original = self.path.read_bytes()
+        self.data = knowledge._state(self.path)
         self.data["batches"]["new"] = {"topic_ids": ["k-a"]}
 
         def interrupted(state):

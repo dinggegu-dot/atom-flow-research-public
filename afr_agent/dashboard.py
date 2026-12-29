@@ -451,7 +451,7 @@ class DashboardCache:
             merged = header.get("merged_into", {})
             if any(merged.get(raw, raw) == key for raw in visible):
                 return None
-            return ("source_path", "source_modified_ns", "recorded_at", "admitted_at", "id")
+            return ("sha256", "source_path", "source_modified_ns", "recorded_at", "admitted_at", "id")
 
         ledger = knowledge._state(path, select=fields)
         topics = ledger["topics"]

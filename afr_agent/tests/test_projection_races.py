@@ -166,6 +166,21 @@ class ProjectionRaceTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), self.manual)
         self.assertEqual(list(self.root.iterdir()), [self.path])
 
+    def test_interruption_right_after_hard_link_keeps_the_original_exception(self):
+        self.enterContext(patch.object(native_files, "exchange", side_effect=OSError(errno.ENOTSUP, "no swap")))
+        link = os.link
+
+        def after_hard_link(src, dest, **kwargs):
+            link(src, dest, **kwargs)
+            if dest == self.path.name:
+                raise KeyboardInterrupt
+
+        with patch.object(os, "link", side_effect=after_hard_link):
+            with self.assertRaises(KeyboardInterrupt):
+                self.write()
+        self.assertEqual(self.path.read_bytes(), self.target)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
     def test_portable_install_without_hard_link_support_never_moves_original(self):
         self.enterContext(patch.object(native_files, "exchange", side_effect=OSError(errno.ENOTSUP, "no swap")))
         with patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "no hard link")):

@@ -1,6 +1,8 @@
 """本机总账仍是一个标准 JSON 对象。按记录读写，避免上传文件的大小上限和整库字符串副本。"""
 from contextlib import contextmanager
+import hashlib
 import json
+import math
 import os
 import stat
 
@@ -22,15 +24,30 @@ class Snapshot(dict):
     """签名跟随读出的这一代，不能以旧快照覆盖其他进程已更新的账本。"""
 
     generation = None
+    checksum = None
     partial = False
+
+    def copy(self):
+        other = Snapshot(self)
+        other.generation = self.generation
+        other.checksum = self.checksum
+        other.partial = self.partial
+        return other
 
 
 def _invalid_number(value):
     raise ValueError("invalid JSON number")
 
 
+def _finite_number(value):
+    result = float(value)
+    if not math.isfinite(result):
+        raise ValueError("number out of range")
+    return result
+
+
 def _decode(data):
-    return json.loads(data, parse_constant=_invalid_number)
+    return json.loads(data, parse_constant=_invalid_number, parse_float=_finite_number)
 
 
 def _encode(data):
@@ -60,7 +77,7 @@ def _rows(state):
     yield b"}"
 
 
-def _lines(stream, size):
+def _lines(stream, size, hasher):
     remaining = size
     while remaining:
         raw = stream.readline(min(_MAX_LINE, remaining) + 1)
@@ -69,6 +86,8 @@ def _lines(stream, size):
         if len(raw) > _MAX_LINE:
             raise ValueError("noncanonical")
         remaining -= len(raw)
+        if hasher is not None:
+            hasher.update(raw)
         yield raw.removesuffix(b"\n")
 
 
@@ -115,8 +134,8 @@ def _entries(rows, table, state, select):
     raise ValueError("noncanonical")
 
 
-def _segmented(stream, size, select):
-    rows = _lines(stream, size)
+def _segmented(stream, size, select, hasher):
+    rows = _lines(stream, size, hasher)
     start = next(rows)
     if not start.startswith(_HEADER):
         raise ValueError("legacy")
@@ -142,9 +161,10 @@ def _stable(path):
 
 def read(path, *, select=None):
     """select 为某个母题指定必需的事件字段。裁剪后的快照永远不能回写。"""
+    hasher = hashlib.sha256() if select is None else None
     with _stable(path) as (stream, info):
         try:
-            state = _segmented(stream, info.st_size, select)
+            state = _segmented(stream, info.st_size, select, hasher)
         except RequestError:
             raise
         except (ValueError, KeyError, TypeError, StopIteration, RecursionError):
@@ -153,7 +173,11 @@ def read(path, *, select=None):
                 raise RequestError("knowledge_record_too_large") from None
             stream.seek(0)
             try:
-                data = _decode(stream.read(info.st_size + 1))
+                raw = stream.read(info.st_size + 1)
+                if hasher is not None:
+                    hasher = hashlib.sha256(raw)
+                data = _decode(raw)
+                del raw
             except (ValueError, RecursionError):
                 raise RequestError("invalid_review_receipt") from None
             if not isinstance(data, dict):
@@ -166,25 +190,35 @@ def read(path, *, select=None):
                     if isinstance(topic, dict) and isinstance(topic.get("events"), list):
                         topic["events"] = _selected(topic["events"], select(state, key))
         state.generation = _file_stamp(info)
+        state.checksum = hasher.digest() if hasher is not None else None
         state.partial = select is not None
         return state
+
+
+def _check_interrupted(path):
+    # 不支持交换的文件系统上，若旧件刚被取走就断电，绝不能误认空库并从头写入。
+    if any(path.parent.glob(".afr-write-*")):
+        raise RequestError("knowledge_write_interrupted")
 
 
 def _generation(path):
     try:
         info = path.lstat()
     except FileNotFoundError:
+        _check_interrupted(path)
         return None
     if not stat.S_ISREG(info.st_mode):
         raise RequestError("unsupported_file")
     return _file_stamp(info)
 
 
-def _encoded_rows(state):
+def _encoded_rows(state, hasher):
     for line in _rows(state):
         if len(line) + 1 > _MAX_LINE:
             raise RequestError("knowledge_record_too_large")
-        yield line + b"\n"
+        row = line + b"\n"
+        hasher.update(row)
+        yield row
 
 
 def _copy_prefix(current, target, remaining):
@@ -223,16 +257,19 @@ def require_current(path, state):
     if getattr(state, "partial", False):
         raise RequestError("invalid_knowledge_state")
     before = _generation(path)
-    if isinstance(state, Snapshot) and state.generation != before:
+    # 普通字典只可用于创建。既有文件必须由同一代完整快照更新。
+    if getattr(state, "generation", None) != before:
         raise RequestError("user_edit_conflict")
     return before
 
 
 def save(path, state):
     before = require_current(path, state)
+    expected = storage.FileVersion(before, state.checksum) if before is not None else None
+    hasher = hashlib.sha256()
 
     def prepare(stream):
-        rows = _encoded_rows(state)
+        rows = _encoded_rows(state, hasher)
         if before is not None:
             try:
                 return _write_changes(path, before, rows, stream)
@@ -245,9 +282,10 @@ def save(path, state):
         stream.writelines(rows)
         return True
 
-    installed = storage.write_checked(path, before, prepare)
+    installed = storage.write_checked(path, expected, prepare, checksum=hasher.digest)
     committed = before if installed is None else _file_stamp(installed)
     if committed != _generation(path):
         raise RequestError("user_edit_conflict")
     if isinstance(state, Snapshot):
         state.generation = committed
+        state.checksum = hasher.digest()

@@ -2278,6 +2278,7 @@ def _scope(version_ids, new_version_ids):
 
 def _state(path, *, select=None):
     if not path.is_file():
+        ledger_io._check_interrupted(path)
         empty = ledger_io.Snapshot(contract=CONTRACT, view_revision=VIEW_REVISION,
                                    topics={}, batches={}, projections={})
         empty.partial = select is not None
@@ -2288,7 +2289,8 @@ def _state(path, *, select=None):
         raise RequestError("invalid_knowledge_state")
     for topic in state["topics"].values():
         if (not isinstance(topic, dict) or not isinstance(topic.get("events"), list)
-                or any(not isinstance(event, dict) for event in topic["events"])
+                or any(not isinstance(event, dict) or not isinstance(event.get("sha256"), str)
+                       for event in topic["events"])
                 or type(topic.get("color_index", 0)) is not int):
             raise RequestError("invalid_knowledge_state")
     assigned = {topic["color_index"] for topic in state["topics"].values() if "color_index" in topic}

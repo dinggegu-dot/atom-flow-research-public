@@ -1,5 +1,7 @@
 """共用的本机 SQLite 连接配置与原子投影写入工具。"""
+from dataclasses import dataclass
 import errno
+import hashlib
 import os
 from pathlib import Path
 import secrets
@@ -67,14 +69,40 @@ def replace_cache(path, data):
             staged.unlink(missing_ok=True)
 
 
+@dataclass(frozen=True)
+class FileVersion:
+    stamp: tuple
+    checksum: bytes
+
+
+def _check_version(name, expected, directory, moved):
+    from .intake import _file_stamp
+
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory)
+    with os.fdopen(fd, "rb") as stream:
+        before = _file_stamp(os.fstat(fd))
+        if not moved:
+            return before == expected.stamp
+        # 交换会改变 ctime。必须再比较内容，才能识别原位等长另存且保留了原 mtime 的文件。
+        if before[:4] != expected.stamp[:4]:
+            return False
+        hasher = hashlib.sha256()
+        remaining = before[2]
+        while remaining:
+            chunk = stream.read(min(remaining, 256 * 1024))
+            if not chunk:
+                return False
+            hasher.update(chunk)
+            remaining -= len(chunk)
+        return hasher.digest() == expected.checksum and _file_stamp(os.fstat(fd)) == before
+
+
 def _verify(name, expected, directory, *, moved=False):
-    from .intake import _file_stamp, source_bytes
+    from .intake import source_bytes
 
     try:
-        # 小页面按字节核验。总账可能超过原件上限，使用稳定读到的设备、inode、长度和修改时间。
-        if isinstance(expected, tuple):
-            current = _file_stamp(os.stat(name, dir_fd=directory, follow_symlinks=False))
-            if (current[:4] == expected[:4] if moved else current == expected):
+        if isinstance(expected, FileVersion):
+            if _check_version(name, expected, directory, moved):
                 return
         elif source_bytes(name, dir_fd=directory) == expected:
             return
@@ -142,8 +170,12 @@ def _portable_install(staged, name, directory, original):
             _link(directory, staged, name)
         except BaseException:
             # 有人占用了原路径时不能再覆盖。未核实的旧件交给发布检查报告。
-            _link(directory, displaced, name)
-            disposable = previous
+            try:
+                _link(directory, displaced, name)
+                disposable = previous
+            except RequestError:
+                # 可能正好在硬链接成功后中断。原路径已被占用，保留最初的异常与未确认的文件。
+                pass
             raise
     finally:
         _cleanup(directory, displaced, disposable)
@@ -174,7 +206,7 @@ def _install_existing(staged, name, directory, original, target, editable):
     return previous
 
 
-def write_checked(path, original, prepare, *, content=None, editable=True):
+def write_checked(path, original, prepare, *, content=None, checksum=None, editable=True):
     """prepare 将数据写入临时流，返回是否需要发布。返回实际安装的文件描述符状态。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -192,20 +224,25 @@ def write_checked(path, original, prepare, *, content=None, editable=True):
                 _cleanup(directory, staged, _generation(os.fstat(stream.fileno())))
                 raise
 
-            disposable = _generation(os.fstat(stream.fileno()))
+            generated = disposable = _generation(os.fstat(stream.fileno()))
             try:
                 if not changed:
                     _verify(path.name, original, directory)
                     return None
+                target = FileVersion(generated, checksum()) if checksum else content
                 if original is None:
                     _link(directory, staged, path.name)
                 else:
-                    target = disposable if content is None else content
                     disposable = _install_existing(staged, path.name, directory, original, target, editable)
             finally:
                 _cleanup(directory, staged, disposable)
-            # 写后又有外部替换时，仍然只给本次生成的 inode 签收。
-            return os.fstat(stream.fileno())
+            # 写后还可能原地修改同一 inode。只签收本次刷盘时的内容和身份。
+            installed = os.fstat(stream.fileno())
+            if _generation(installed) != generated:
+                raise RequestError("user_edit_conflict")
+            if checksum:
+                _verify(path.name, target, directory, moved=True)
+            return installed
     finally:
         os.close(directory)
 
