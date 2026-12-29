@@ -271,14 +271,42 @@ def _archive_columns_board(evidence, groups, preview, *, palette, root_color, es
     return {"nodes": nodes, "edges": edges}
 
 
+_SOURCE_ROWS = "FROM articles a JOIN receipts r ON r.sha=a.sha WHERE a.sha"
+
+
+class EvidenceBatch:
+    """只在一次跨文档查询内复用数据库回执。读取正文前结束只读事务，不阻塞写入。"""
+    def __init__(self, vault, identifiers):
+        self.vault = vault
+        self.mapping = locations.load(vault)
+        self._rows = {}
+        with reading_store.reader(vault, ".afr/intake.sqlite") as db:
+            if db is None:
+                return
+            for index in range(0, len(identifiers), 256):
+                part = identifiers[index:index+256]
+                marks = ",".join("?" for _ in part)
+                sql = f"SELECT a.sha,a.folder,r.evidence,r.reading {_SOURCE_ROWS} IN ({marks})"
+                for sha, folder, evidence, reading in db.execute(sql, part):
+                    self._rows[sha] = folder, evidence, reading
+
+    def read(self, identifier):
+        return _check_evidence(self.vault, identifier, self._rows.get(identifier), self.mapping)
+
+
 def evidence_for(vault, identifier, *, mapping=None):
-    if not re.fullmatch(r"[0-9a-f]{64}",identifier):
+    if not re.fullmatch(r"[0-9a-f]{64}", identifier):
         raise RequestError("invalid_request")
-    db=inside(vault,".afr/intake.sqlite")
+    db = inside(vault, ".afr/intake.sqlite")
     if not db.exists():
         raise RequestError("not_found")
     with contextlib.closing(storage.connect(db, readonly=True)) as conn:
-        row=conn.execute("SELECT a.folder,r.evidence,r.reading FROM articles a JOIN receipts r ON r.sha=a.sha WHERE a.sha=?",(identifier,)).fetchone()
+        sql = f"SELECT a.folder,r.evidence,r.reading {_SOURCE_ROWS}=?"
+        row = conn.execute(sql, (identifier,)).fetchone()
+    return _check_evidence(vault, identifier, row, mapping)
+
+
+def _check_evidence(vault, identifier, row, mapping):
     if not row:
         raise RequestError("not_found")
     moved = locations.load(vault) if mapping is None else mapping
@@ -305,7 +333,7 @@ def evidence_for(vault, identifier, *, mapping=None):
         raise RequestError("evidence_changed")
     if source_digest(inside(vault, actual + "/原件" + evidence["suffix"])) != identifier:
         raise RequestError("evidence_changed")
-    return path,evidence
+    return path, evidence
 
 
 def publish(vault, identifier, plan):

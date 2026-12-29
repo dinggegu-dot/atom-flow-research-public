@@ -16,7 +16,7 @@ from . import (anchor_views, entities, evidence_quality, fast_index, knowledge, 
 from .intake import inside
 from .knowledge_access import quote_only, visible_events
 from .library import RequestError
-from .presentation import evidence_for
+from .presentation import EvidenceBatch, evidence_for
 from .semantic import reviewed_plan
 
 
@@ -194,11 +194,12 @@ class ResearchTools:
 
     def list_articles(self, access, args):
         versions, legacy, cursor = access.page(self.vault, **args)
+        batch = EvidenceBatch(self.vault, versions) if len(versions) > 1 else None
         articles = []
         unavailable = []
         for sha in versions:
             try:
-                article = self.article_summary(sha)
+                article = self.article_summary(sha, batch=batch)
             except DATA_ERRORS:
                 unavailable.append(sha)
             else:
@@ -220,9 +221,9 @@ class ResearchTools:
             result["unavailable"] = unavailable
         return result
 
-    def article_summary(self, sha):
+    def article_summary(self, sha, *, batch=None):
         try:
-            folder, evidence = evidence_for(self.vault, sha)
+            folder, evidence = batch.read(sha) if batch else evidence_for(self.vault, sha)
         except RequestError as exc:
             if str(exc) == "not_found":
                 return None
@@ -230,7 +231,8 @@ class ResearchTools:
         topics = []
         state = "review_pending" if evidence["parts"] else "requires_ocr"
         try:
-            plan = reviewed_plan(self.vault, sha, source=(folder, evidence))
+            plan = reviewed_plan(self.vault, sha, source=(folder, evidence),
+                                 stored_locations=batch.mapping if batch else None)
         except RequestError as exc:
             if str(exc) != "review_required":
                 raise
@@ -563,9 +565,11 @@ class ResearchTools:
             if len(ranked) > limit:
                 ranked.pop()
 
-        for sha in sorted(access.versions):
+        versions = sorted(access.versions)
+        batch = EvidenceBatch(self.vault, versions) if len(versions) > 1 else None
+        for sha in versions:
             try:
-                folder, evidence = evidence_for(self.vault, sha)
+                folder, evidence = batch.read(sha) if batch else evidence_for(self.vault, sha)
             except DATA_ERRORS:
                 continue
             rel_folder = folder.relative_to(self.vault).as_posix()
@@ -577,7 +581,9 @@ class ResearchTools:
             plan = board_rel = None
             if scope != "source":
                 try:
-                    plan, paths = semantic.reviewed_article(self.vault, sha, source=(folder, evidence))
+                    plan, paths = semantic.reviewed_article(
+                        self.vault, sha, source=(folder, evidence), stored_locations=batch.mapping if batch else None,
+                    )
                     board_rel = paths["canvas"]
                 except DATA_ERRORS:
                     # 校读回执不可用时，只使用上面已核对的固定原文。
@@ -699,11 +705,13 @@ class ResearchTools:
         validate_arguments(TOOLS[name]["inputSchema"], args)
         access = self._article_access()
         versions = access.versions
-        if name == "list_articles":
-            return self.list_articles(access, args)
-        if name == "search_articles":
-            return self.search_articles(access, args["query"], args.get("limit", 10),
-                                        scope=args.get("scope", "all"))
+        if name in ("list_articles", "search_articles"):
+            guard = locations.stable(self.vault) if versions or access.allow_legacy else contextlib.nullcontext()
+            with guard:
+                if name == "list_articles":
+                    return self.list_articles(access, args)
+                return self.search_articles(access, args["query"], args.get("limit", 10),
+                                            scope=args.get("scope", "all"))
         if name == "get_workflow_status":
             return self.get_workflow_status(access)
         if name == "build_research_pack":

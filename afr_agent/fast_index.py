@@ -631,7 +631,8 @@ def _rebuild_articles_and_topics(
         try:
             plan = semantic.take_publication(vault, sha, folder, evidence, proof=proof)
             if plan is None:
-                plan = reviewed_plan(vault, sha, source=(folder, evidence), proof=proof)
+                plan = reviewed_plan(vault, sha, source=(folder, evidence), proof=proof,
+                                     stored_locations=mapping)
             state = "reviewed"
         except RequestError:
             plan = None

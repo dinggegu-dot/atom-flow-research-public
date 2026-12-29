@@ -147,6 +147,11 @@ def note_kind(vault, path):
 
 
 def search(vault, query, limit, scope="all"):
+    with locations.stable(vault):
+        return _search(vault, query, limit, scope)
+
+
+def _search(vault, query, limit, scope):
     words = query.casefold().split()
     if not words or not 1 <= limit <= 100 or scope not in {"all", "article", "topic", "source", "note"}:
         raise RequestError("invalid_request")
@@ -174,6 +179,11 @@ def search(vault, query, limit, scope="all"):
 
 
 def read(vault, ref, revision, *, path=None):
+    with locations.stable(vault):
+        return _read(vault, ref, revision, path)
+
+
+def _read(vault, ref, revision, path):
     if not all(re.fullmatch(r"[0-9a-f]{64}", v) for v in (ref, revision)):
         raise RequestError("invalid_request")
     if not vault.is_dir():

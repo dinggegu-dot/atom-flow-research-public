@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 from uuid import UUID
 
-from afr_agent import intake, legacy_mcp, mcp, presentation, semantic
+from afr_agent import intake, legacy_mcp, locations, mcp, presentation, semantic, storage
 from afr_agent.library import RequestError
 
 
@@ -177,3 +177,46 @@ class ArticlePageTests(unittest.TestCase):
 
         with patch.object(legacy_mcp, "read_record", changed), self.assertRaisesRegex(RequestError, "revision_changed"):
             self.listing(limit=1)
+
+    def test_one_catalog_read_per_native_page_and_no_grant_means_no_access(self):
+        with patch.object(locations, "load", wraps=locations.load) as mapping, \
+                patch.object(storage, "connect", wraps=storage.connect) as database, \
+                patch.object(presentation, "source_digest", wraps=presentation.source_digest) as original:
+            self.assertEqual(len(self.listing()["articles"]), 50)
+            self.assertEqual((mapping.call_count, database.call_count, original.call_count), (1, 1, 50))
+            self.tools.call("search_articles", {"query": "样本编号", "scope": "source"})
+            self.assertEqual((mapping.call_count, database.call_count, original.call_count), (2, 2, 103))
+            self.enable([])
+            self.assertEqual(self.listing()["articles"], [])
+            self.assertEqual(self.tools.call("search_articles", {"query": "样本编号"})["hits"], [])
+            self.assertEqual((mapping.call_count, database.call_count, original.call_count), (2, 2, 103))
+        broken = self.versions[0]
+        file = self.folders[broken] / "原件.md"
+        copy = file.with_suffix(".new")
+        copy.write_bytes(file.read_bytes().replace(b"0", b"X") + b" ")
+        copy.replace(file)
+        self.enable(self.versions)
+        self.assertEqual(self.listing()["unavailable"], [broken])
+        result = self.tools.call("search_articles", {"query": "样本编号", "limit": 60, "scope": "source"})
+        self.assertEqual(len(result["hits"]), 52)
+        self.assertNotIn(broken, {item["sha256"] for item in result["hits"]})
+
+    def test_replacing_the_mapping_during_a_query_cannot_mix_two_catalogs(self):
+        manifest = self.vault / locations.MANIFEST
+        manifest.write_text(json.dumps(dict(version=1, folders={})))
+        read = presentation.source_digest
+
+        def replace(path):
+            if not called:
+                called.append(True)
+                copy = manifest.with_suffix(".swap")
+                copy.write_bytes(manifest.read_bytes())
+                copy.replace(manifest)
+            return read(path)
+
+        for name, request in (("list_articles", {}), ("search_articles", {"query": "样本编号"})):
+            called = []
+            with patch.object(presentation, "source_digest", replace), self.assertRaisesRegex(RequestError, "revision_changed"):
+                self.tools.call(name, request)
+            self.assertTrue(called)
+        self.assertEqual(self.listing(limit=2)["articles"][0]["sha256"], self.versions[0])

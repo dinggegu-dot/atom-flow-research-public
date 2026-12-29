@@ -500,7 +500,7 @@ class DashboardCache:
             if cached is not None and key is not None and key == cached[0]:
                 _, board, suggested = cached
             else:
-                board = _signed_board(vault, sha, prior, f"{folder}/文章白板.canvas")
+                board = _signed_board(vault, sha, prior, f"{folder}/文章白板.canvas", mapping)
                 suggested = None
                 if need_category:
                     try:
@@ -625,7 +625,7 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         name = folder.rsplit("/", 1)[-1].rsplit(" · ", 1)[0]
         board = f"{folder}/文章白板.canvas"
         if as_canvas and row["phase"] == "ready":
-            board = _signed_board(vault, sha, row["folder"], board)
+            board = _signed_board(vault, sha, row["folder"], board, mapping)
         moments = dict(db.execute("SELECT kind,min(at) FROM workflow_events WHERE scope=? GROUP BY kind", (sha,)))
         status = _phase(row, moments, active, now, vault=vault)
         if row["phase"] == "ready" and inside(vault, board).is_file():
@@ -887,8 +887,8 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
     return {"path": reading_canvas.HOME, "protected_paths": list(publication.protected)}
 
 
-def _signed_board(vault, sha, folder, fallback):
+def _signed_board(vault, sha, folder, fallback, mapping):
     try:
-        return semantic.publication_paths(vault, sha, folder)["canvas"]
+        return semantic.publication_paths(vault, sha, folder, stored_locations=mapping)["canvas"]
     except (RequestError, OSError):
         return fallback

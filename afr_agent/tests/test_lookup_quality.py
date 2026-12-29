@@ -10,7 +10,7 @@ import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlparse
 
-from afr_agent import evidence_quality, library, mcp, semantic
+from afr_agent import evidence_quality, library, locations, mcp, semantic
 from afr_agent.tests import test_questions
 
 
@@ -80,6 +80,24 @@ class LocalLookupTests(unittest.TestCase):
         self.assertEqual(direct["path"], new + "/固定原文.md")
         self.assertEqual(direct["text"], "## 记录\n批次一。\n^e1")
         self.assertEqual(library.read(self.vault, hit["ref"], hit["revision"]), direct)
+
+    def test_large_manifest_keeps_all_versions_and_rejects_ambiguous_or_invalid_moves(self):
+        folders = {f"资料档案/早期收录原始标题 · {n:016x}": f"资料档案/科技与产业/新版标题 · {n:016x}"
+                   for n in range(10000)}
+        manifest = self.note(locations.MANIFEST,
+                             json.dumps(dict(version=1, folders=folders), ensure_ascii=False))
+        self.assertGreater(manifest.stat().st_size, 1024**2)
+        self.assertEqual(locations.load(self.vault), folders)
+        original, target = next(iter(folders.items()))
+        for invalid in ({original: target + "e"}, {original: "../" + target},
+                        {original: target, original.replace("早期", "另一个"): target}):
+            manifest.write_text(json.dumps(dict(version=1, folders=invalid)))
+            with self.assertRaisesRegex(library.RequestError, "invalid_article_locations"):
+                locations.load(self.vault)
+        with manifest.open("wb") as output:
+            output.truncate(locations._LIMIT + 1)
+        with self.assertRaisesRegex(library.RequestError, "invalid_article_locations"):
+            locations.load(self.vault)
 
     def test_paths_outside_searchable_notes_fail_even_with_correct_reference(self):
         text = "不应读到。"
