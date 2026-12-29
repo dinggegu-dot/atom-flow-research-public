@@ -422,6 +422,56 @@ class LiveInventoryTests(unittest.TestCase):
                         jobs.schedule_knowledge(self.vault, self.policy, knowledge_mode=mode, db=db)
                     submit.assert_called_once()
 
+    def test_full_slots_and_retry_delay_do_not_probe_quota_or_leave_an_old_local_only_label(self):
+        shas = [intake.digest(self.add(n).read_bytes()) for n in range(5)]
+        self.cycle()
+        self.permit(*shas[:4])
+        with closing(workflow.database(self.vault)) as db, workflow.WatchJobs(article_workers=1) as jobs, \
+                patch.object(jobs, "_effective_article_limit", return_value=1) as quota, \
+                patch.object(jobs._article_pool, "submit") as submit:
+            with db:
+                db.execute("UPDATE workflow SET next_at=?,error='codex_timeout' WHERE sha256=?",
+                           (time.time() + 600, shas[0]))
+            for _ in range(4):
+                jobs.schedule_articles(self.vault, db, self.policy, True)
+            quota.assert_called_once()
+            submit.assert_called_once()
+            self.assertEqual(submit.call_args.args[2], shas[1])
+            self.assertEqual(dict(db.execute("SELECT sha256,error FROM workflow")),
+                             dict(zip(shas, ["codex_timeout", None, None, None, "local_only"])))
+            jobs.articles.clear()
+            self.permit(shas[0])
+            jobs.schedule_articles(self.vault, db, self.policy, True)
+            quota.assert_called_once()
+            self.assertGreater(jobs._next_retry, time.time())
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM workflow WHERE error='local_only'").fetchone()[0], 4)
+
+    def test_knowledge_grace_uses_only_the_last_eligible_source(self):
+        shas = [f"{n:064x}" for n in range(8)]
+        allowed = set(shas[:-1])
+        with closing(workflow.database(self.vault)) as db, \
+                patch.object(workflow, "_in_final_review", return_value=True) as reviewer:
+            with db:
+                db.executemany("INSERT INTO workflow(sha256,folder,admitted,error) VALUES(?,'',1,?)",
+                               zip(shas, (None, None, None, 'requires_ocr', 'review_requires_human',
+                                          'codex_timeout', 'invalid_request', None)))
+                db.execute("UPDATE workflow SET next_at=90 WHERE sha256=?", (shas[5],))
+                db.execute("UPDATE workflow SET attempts=99 WHERE sha256=?", (shas[6],))
+            self.assertFalse(workflow._knowledge_rows(db, allowed))
+            with db:
+                db.execute("UPDATE workflow SET phase='ready' WHERE sha256=?", (shas[0],))
+            ready = workflow._knowledge_rows(db, allowed)
+            self.assertEqual(len(ready), 1)
+            def release_at(now):
+                return workflow._new_knowledge_at(self.vault, db, allowed, ready, "curator", now)
+            self.assertEqual(release_at(31), 31)
+            reviewer.assert_not_called()
+            allowed.remove(shas[2])
+            self.assertEqual(release_at(31), 36)
+            reviewer.assert_called_once_with(self.vault, shas[1])
+            allowed.remove(shas[1])
+            self.assertEqual(release_at(15), 15)
+
     def test_bound_listener_does_not_sleep_on_a_second_file_still_being_written(self):
         workflow.seed_baseline(self.vault, self.inbox)
         self.add(1)

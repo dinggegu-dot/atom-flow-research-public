@@ -136,6 +136,7 @@ def _create_schema(db):
     if "detail" not in columns:
         db.execute("ALTER TABLE workflow_events ADD COLUMN detail TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS workflow_admitted ON workflow(admitted)")
+    db.execute("CREATE INDEX IF NOT EXISTS workflow_ready ON workflow(admitted) WHERE phase='ready'")
     db.execute("CREATE INDEX IF NOT EXISTS workflow_events_scope ON workflow_events(kind,scope,id)")
     db.execute("CREATE INDEX IF NOT EXISTS workflow_events_timeline ON workflow_events(scope,kind,at)")
     # 首次迁移会写入一行版本标识，不把写锁带给调用者。
@@ -542,38 +543,41 @@ def _in_final_review(vault, sha):
 
 
 def _knowledge_rows(db, allowed, *, unassigned_only=False):
+    """只读可供知识总结使用的签发稿。等待中的原文不查签发时间，不读目录。"""
     if not allowed:
         return []
-    where = "WHERE s.sha256 IS NULL OR w.phase!='ready'" if unassigned_only else ""
-    rows = db.execute(f"""SELECT w.sha256,w.folder,w.phase,w.error,w.attempts,w.next_at, s.scope,
+    where = "AND s.sha256 IS NULL" if unassigned_only else ""
+    rows = db.execute(f"""SELECT w.sha256,w.folder,s.scope,
         COALESCE((SELECT e.at FROM workflow_events e WHERE e.kind='article_signed' AND e.scope=w.sha256
                   ORDER BY e.id DESC LIMIT 1), w.admitted) AS signed_at
-        FROM workflow w LEFT JOIN knowledge_sources s USING(sha256) {where} ORDER BY w.admitted,w.rowid""").fetchall()
+        FROM workflow w LEFT JOIN knowledge_sources s USING(sha256)
+        WHERE w.phase='ready' {where} ORDER BY w.admitted,w.rowid""")
     return [row for row in rows if row["sha256"] in allowed]
 
 
-def _new_knowledge_at(vault, approved, knowledge_mode, now):
-    """派发和领取共享一个等待条件。等待凑批时不向线程池反复提交空任务。"""
-    earliest = min((row["signed_at"] for row in approved
-                    if row["phase"] == "ready" and row["scope"] is None), default=None)
+def _new_knowledge_at(vault, db, allowed, approved, knowledge_mode, now):
+    """派发和领取共享同一等待条件。只须区分还有零篇、一篇或多篇可签发。"""
+    earliest = min((row["signed_at"] for row in approved if row["scope"] is None), default=None)
     if earliest is None:
         return None
-    # 失败退避、耗尽重试或需要人工处理的文章不拖住已签发批次，迟签材料在后续批次补入。
-    active_pending = [
-        row for row in approved
-        if row["phase"] != "ready"
-        and row["error"] not in ARTICLE_NEEDS_RETRY
-        and row["attempts"] < retry_limit_for(row["error"])
-        and not (row["error"] not in (None, "local_only") and row["next_at"] > now)
-    ]
-    if not active_pending:
-        return now
     ready_at = earliest + (KNOWLEDGE_CURATOR_WAIT_SECONDS if knowledge_mode == "curator"
                            else KNOWLEDGE_MAX_WAIT_SECONDS)
-    if (ready_at <= now < ready_at + KNOWLEDGE_FINAL_REVIEW_GRACE_SECONDS and len(active_pending) == 1
-            and _in_final_review(vault, active_pending[0]["sha256"])):
-        ready_at += KNOWLEDGE_FINAL_REVIEW_GRACE_SECONDS
-    return ready_at
+    if now >= ready_at + KNOWLEDGE_FINAL_REVIEW_GRACE_SECONDS:
+        return ready_at
+    # 退避、耗尽重试、需要人工处理或未获准的文章均不能拖住已签发批次。
+    last = None
+    for row in db.execute("SELECT sha256,error,attempts,next_at FROM workflow WHERE phase!='ready'"):
+        error = row["error"]
+        if (row["sha256"] not in allowed or error in ARTICLE_NEEDS_RETRY
+                or row["attempts"] >= retry_limit_for(error)
+                or (error not in (None, "local_only") and row["next_at"] > now)):
+            continue
+        if now < ready_at or last is not None:
+            return ready_at
+        last = row["sha256"]
+    if last is None:
+        return now
+    return ready_at + KNOWLEDGE_FINAL_REVIEW_GRACE_SECONDS if _in_final_review(vault, last) else ready_at
 
 
 def _claim_knowledge_batch(vault, db, approvals, *, runtime_config=None, knowledge_mode="batch",
@@ -583,8 +587,8 @@ def _claim_knowledge_batch(vault, db, approvals, *, runtime_config=None, knowled
     allowed = semantic.approved_versions(approvals, destination=config.required_destinations(runtime.KNOWLEDGE_ROLES))
     approved = _knowledge_rows(db, allowed)
     now = time.time()
-    ready_at = _new_knowledge_at(vault, approved, knowledge_mode, now)
-    versions = [row["sha256"] for row in approved if row["phase"] == "ready"]
+    ready_at = _new_knowledge_at(vault, db, allowed, approved, knowledge_mode, now)
+    versions = [row["sha256"] for row in approved]
     folders = {row["sha256"]: row["folder"] for row in approved}
     state, manifest = _knowledge_batch(
         vault, db, versions, folders,
@@ -975,9 +979,11 @@ class WatchJobs:
                 db.execute(f"UPDATE workflow SET error='local_only' WHERE phase!='ready' "
                            f"AND (error IS NULL OR error NOT IN ({placeholders}))", blocked)
             return
-        worker_cap = self._effective_article_limit(config)
-        rows = db.execute("SELECT * FROM workflow WHERE phase!='ready' ORDER BY admitted,rowid").fetchall()
-        local = []
+        slots = self.article_workers - len(self.articles)
+        candidates, local, authorized = [], [], []
+        # 许可本轮重新读取。只保留空位能消费的任务，不批量加载历史计划、文件夹和待办详情。
+        rows = db.execute("SELECT sha256,error,attempts,next_at FROM workflow WHERE phase!='ready' "
+                          "ORDER BY admitted,rowid")
         for row in rows:
             sha, error = row["sha256"], row["error"]
             if sha in running or (attempted is not None and sha in attempted) or error in ARTICLE_NEEDS_RETRY:
@@ -986,19 +992,30 @@ class WatchJobs:
                 if error != "local_only":
                     local.append((sha,))
                 continue
+            if error == "local_only" and not row["attempts"]:
+                authorized.append((sha,))
+            if len(candidates) >= slots:
+                continue
             if error != "local_only" and row["attempts"] >= retry_limit_for(error):
                 continue
-            if len(self.articles) >= worker_cap:
-                continue
-            if not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
-                wakeup = self.breaker.next_wakeup(now=now)
-                if wakeup is not None and (self._next_retry is None or wakeup < self._next_retry):
-                    self._next_retry = wakeup
-                break
             if error != "local_only" and row["next_at"] > now:
                 if self._next_retry is None or row["next_at"] < self._next_retry:
                     self._next_retry = row["next_at"]
                 continue
+            candidates.append(row)
+        if local or authorized:
+            with db:
+                db.executemany("UPDATE workflow SET error='local_only' WHERE sha256=? AND phase!='ready'", local)
+                db.executemany("UPDATE workflow SET error=NULL,next_at=0 "
+                               "WHERE sha256=? AND phase!='ready' AND error='local_only' AND attempts=0", authorized)
+        # 查询额度可能启动供应商 CLI。仅在确有获准任务、到期且有执行名额时查询。
+        if not candidates or not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
+            return
+        worker_cap = self._effective_article_limit(config)
+        for row in candidates:
+            if len(self.articles) >= worker_cap or not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
+                break
+            sha = row["sha256"]
             with db:
                 _event(db, sha, "article_started")
             if attempted is not None:
@@ -1009,10 +1026,6 @@ class WatchJobs:
             future = self._article_pool.submit(process_article, vault, sha, approvals, **kwargs)
             self.articles[future] = row
             self.breaker.mark_probe_dispatched()
-        if local:
-            # 同批新收录只需一次提交，避免每个未授权版本分别写事务日志。
-            with db:
-                db.executemany("UPDATE workflow SET error='local_only' WHERE sha256=? AND phase!='ready'", local)
 
     def complete_knowledge(self, db):
         for future, lane in list(self._knowledge_lanes.items()):
@@ -1067,7 +1080,7 @@ class WatchJobs:
                               for row in pending)
                     if not due:
                         rows = _knowledge_rows(db, allowed, unassigned_only=True)
-                        ready_at = _new_knowledge_at(vault, rows, knowledge_mode, now)
+                        ready_at = _new_knowledge_at(vault, db, allowed, rows, knowledge_mode, now)
                         if ready_at is None:
                             return
                         if ready_at > now:
