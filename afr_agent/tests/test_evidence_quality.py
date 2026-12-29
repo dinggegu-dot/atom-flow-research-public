@@ -153,6 +153,17 @@ class FactIdentity(unittest.TestCase):
         self.assertEqual(quality.fact_key("同比≥8%"), quality.fact_key("同比>=8%"))
         self.assertEqual(quality.fact_key("合计1,200万元"), quality.fact_key("合计1200万元"))
 
+    def test_alternate_exact_quotes_preserve_one_event_and_one_source(self):
+        left = validated(event("样本共900台"))
+        right = validated({**event("样本共900台"), "quote": "共有900台在保设备"})
+        self.assertEqual(left["id"], right["id"])
+        merged, = consolidate._dedupe_events([left, right, right])
+        self.assertEqual(merged["quote"], "样本共900台")
+        self.assertEqual(merged["additional_quotes"], [{"quote": "共有900台在保设备", "origin": right["origin"]}])
+        history, new, proofs = knowledge._merge_events([left], [right, right], set(), "today")
+        self.assertEqual((history, new, proofs), ([merged], [], []))
+        self.assertEqual(consolidate._dedupe_events([merged, left, right]), [merged])
+
     def test_legacy_event_replays_in_place_without_overwriting_old_id(self):
         same = validated(event("同比变动为−8%"))
         previous = {**same, "id": "e-" + semantic.fingerprint([

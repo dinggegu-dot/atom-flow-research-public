@@ -127,13 +127,7 @@ def _dedupe_events(raw_events):
     for raw in ordered:
         ev = dict(raw)
         eid = ev.get("id", "")
-        sig = (
-            ev.get("sha256", ""),
-            ev.get("topic_id", 0),
-            ev.get("evidence_number", 0),
-            ev.get("stage", ""), ev.get("kind", ""), ev.get("date", ""),
-            knowledge.fact_key(ev.get("claim", "")), knowledge.fact_key(ev.get("quote", "")),
-        )
+        sig = knowledge.event_signature(ev)
         # 旧 ID 去掉过数字符号，不能据此吞掉相反的结论。预检失败时原账本和手写区尚未写入。
         if not eid or signatures.setdefault(eid, sig) != sig:
             raise RequestError("conflicting_event_identity")
@@ -145,7 +139,7 @@ def _dedupe_events(raw_events):
 
         if existing_id is not None:
             aliases[eid] = existing_id
-            prev = by_id[existing_id]
+            prev = by_id[existing_id] = knowledge.preserve_quotes(by_id[existing_id], ev)
             # 若合并来源带有 extension_label 或额外佐证链接，保留补全。
             if ev.get("extension_label") and not prev.get("extension_label"):
                 prev["extension_label"] = ev["extension_label"]

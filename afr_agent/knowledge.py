@@ -611,7 +611,7 @@ def _validated_event_with_reason(event, pointers, prior_events):
         return None, "invalid_ref_format"
     if event["independence"] == "独立" and not _normalized(event["origin"]):
         return None, "missing_independent_origin"
-    stable_fields = [*pointer, event["stage"], event["kind"], event["date"], fact_key(event["claim"])]
+    stable_fields = list(event_signature(event))
     if event.get("relation") in EVIDENCE_RELATIONS:
         stable_fields.extend((_normalized(event["origin"]), fact_key(event["quote"])))
     return {**event, "id": "e-" + semantic.fingerprint(stable_fields)[:24], "article_title": article_title}, None
@@ -871,12 +871,29 @@ def _evidence_key(event):
     return event["sha256"], event["topic_id"], event["evidence_number"]
 
 
+def event_signature(event):
+    """普通事件的同一主张可以有多条同段原文，不能据此改编号或增加独立来源。"""
+    return (event.get("sha256", ""), event.get("topic_id", 0), event.get("evidence_number", 0),
+            event.get("stage", ""), event.get("kind", ""), event.get("date", ""), fact_key(event.get("claim", "")))
+
+
+def preserve_quotes(prior, incoming):
+    def citation(record):
+        return {key: record[key] for key in ("quote", "origin", "viewpoint_id") if record.get(key)}
+
+    first = citation(prior)
+    extra = list(prior.get("additional_quotes", ()))
+    for quote in (citation(incoming), *incoming.get("additional_quotes", ())):
+        if quote.get("quote") and quote != first and quote not in extra:
+            extra.append(quote)
+    return {**prior, "additional_quotes": extra} if extra else prior
+
+
 def _recorded_event(event, history):
     return next((previous for previous in history.values() if event["id"] == previous["id"] or (
         _evidence_key(event) == _evidence_key(previous)
         and event["stage"] == previous["stage"] and event["kind"] == previous["kind"]
         and event["date"] == previous["date"]
-        and fact_key(event["quote"]) == fact_key(previous["quote"])
         and fact_key(event["claim"]) == fact_key(previous["claim"])
     )), None)
 
@@ -920,7 +937,10 @@ def _merge_events(history, fresh, comparable, stamp):
             continue
         recorded = _recorded_event(event, history)
         if recorded:
+            if event_signature(recorded) != event_signature(event):
+                raise RequestError("conflicting_event_identity")
             aliases[event["id"]] = recorded["id"]
+            history[recorded["id"]] = preserve_quotes(recorded, event)
             continue
         linked_before = next((previous["id"] for previous in history.values()
                               for proof in previous.get("evidence_links", ())
@@ -1036,7 +1056,7 @@ def _apply(vault, state, updates, new_sources):
         event_ids.extend(new_records)
         evidence_links.extend({"topic_id": identifier, **link} for link in links)
         if len(history) == previous_count:
-            if links:
+            if links or history != previous:
                 state["topics"][identifier] = {**prior, "events": history}
         else:
             added += len(history) - previous_count
