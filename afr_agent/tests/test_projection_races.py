@@ -134,6 +134,46 @@ class ProjectionRaceTests(unittest.TestCase):
         self.assertEqual(self.path.read_bytes(), self.target)
         self.assertEqual(list(self.root.iterdir()), [self.path])
 
+    def test_portable_install_rechecks_the_bytes_it_actually_moved(self):
+        self.enterContext(patch.object(native_files, "exchange", side_effect=OSError(errno.ENOTSUP, "no swap")))
+        replace = os.replace
+
+        def racing_save(src, dest, **kwargs):
+            if src == self.path.name:
+                other = self.root / "新手稿"
+                other.write_bytes(self.manual)
+                replace(other, self.path)
+            return replace(src, dest, **kwargs)
+
+        with patch.object(os, "replace", side_effect=racing_save):
+            with self.assertRaisesRegex(RequestError, "user_edit_conflict"):
+                self.write()
+        self.assertEqual(self.path.read_bytes(), self.manual)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_portable_install_does_not_overwrite_a_new_file_when_the_path_is_vacant(self):
+        self.enterContext(patch.object(native_files, "exchange", side_effect=OSError(errno.ENOTSUP, "no swap")))
+        link = os.link
+
+        def saved_in_between(src, dest, **kwargs):
+            if dest == self.path.name and not self.path.exists():
+                self.path.write_bytes(self.manual)
+            return link(src, dest, **kwargs)
+
+        with patch.object(os, "link", side_effect=saved_in_between):
+            with self.assertRaisesRegex(RequestError, "user_edit_conflict"):
+                self.write()
+        self.assertEqual(self.path.read_bytes(), self.manual)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
+    def test_portable_install_without_hard_link_support_never_moves_original(self):
+        self.enterContext(patch.object(native_files, "exchange", side_effect=OSError(errno.ENOTSUP, "no swap")))
+        with patch.object(os, "link", side_effect=OSError(errno.ENOTSUP, "no hard link")):
+            with self.assertRaises(OSError):
+                self.write()
+        self.assertEqual(self.path.read_bytes(), self.original)
+        self.assertEqual(list(self.root.iterdir()), [self.path])
+
     def test_internal_json_and_first_write_do_not_require_native_exchange(self):
         path = self.root / "内部记录.json"
         with patch.object(native_files, "exchange", side_effect=AssertionError("不应交换")):

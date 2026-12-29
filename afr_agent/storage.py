@@ -98,15 +98,62 @@ def _generation(stat):
     return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
 
 
+def _temporary_name():
+    return ".afr-write-" + secrets.token_hex(12)
+
+
+def _cleanup(directory, name, disposable):
+    if disposable is not None:
+        try:
+            current = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            if _generation(current) == disposable:
+                os.unlink(name, dir_fd=directory)
+        except FileNotFoundError:
+            pass
+
+
+def _link(directory, source, name):
+    try:
+        os.link(source, name, src_dir_fd=directory, dst_dir_fd=directory, follow_symlinks=False)
+    except FileExistsError as exc:
+        raise RequestError("user_edit_conflict") from exc
+
+
+def _portable_install(staged, name, directory, original):
+    """无原子交换时先取得旧件，再用不覆盖的硬链接发布。中间原路径可能短暂不可见。"""
+    displaced = _temporary_name()
+    # 先用本次生成物预留临时名，同时验证同卷硬链接可用；无法安全发布时不动旧件。
+    _link(directory, staged, displaced)
+    disposable = _generation(os.stat(staged, dir_fd=directory, follow_symlinks=False))
+    try:
+        try:
+            os.replace(name, displaced, src_dir_fd=directory, dst_dir_fd=directory)
+        except FileNotFoundError as exc:
+            raise RequestError("user_edit_conflict") from exc
+        previous = _generation(os.stat(displaced, dir_fd=directory, follow_symlinks=False))
+        try:
+            _verify_bytes(displaced, original, directory)
+            disposable = previous
+            _link(directory, staged, name)
+        except BaseException:
+            # 有人占用了原路径时不能再覆盖。未核实的旧件交给发布检查报告。
+            _link(directory, displaced, name)
+            disposable = previous
+            raise
+    finally:
+        _cleanup(directory, displaced, disposable)
+
+
 def _install_existing(staged, name, directory, original, target, editable):
     """归还已核对、可以清理的旧代文件身份。发生冲突时调用方只清理自己生成的那一代。"""
     _verify_bytes(name, original, directory)
-    if not editable or not _exchange(staged, name, directory):
-        # 不支持交换的卷沿用原子替换。尝试交换期间也可能有人保存，必须重新核验。
-        if editable:
-            _verify_bytes(name, original, directory)
+    if not editable:
         os.replace(staged, name, src_dir_fd=directory, dst_dir_fd=directory)
         return None
+    if not _exchange(staged, name, directory):
+        _verify_bytes(name, original, directory)
+        _portable_install(staged, name, directory, original)
+        return _generation(os.stat(staged, dir_fd=directory, follow_symlinks=False))
 
     # 交换后暂存名可能是用户最后一刻保存的版本。未经核实绝不能在 finally 中删除。
     try:
@@ -130,7 +177,7 @@ def write_projection(path, original, target):
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         # 创建、交换和清理全部使用同一个目录描述符，途中父目录被移动也不会串到其他目录。
-        staged = ".afr-write-" + secrets.token_hex(12)
+        staged = _temporary_name()
         fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
         with os.fdopen(fd, "wb") as stream:
             try:
@@ -144,22 +191,13 @@ def write_projection(path, original, target):
             disposable = _generation(os.fstat(stream.fileno()))
             try:
                 if original is None:
-                    try:
-                        os.link(staged, path.name, src_dir_fd=directory, dst_dir_fd=directory)
-                    except FileExistsError as exc:
-                        raise RequestError("user_edit_conflict") from exc
+                    _link(directory, staged, path.name)
                 else:
                     disposable = _install_existing(
                         staged, path.name, directory, original, target,
                         path.suffix.lower() in (".md", ".canvas", ".base"),
                     )
             finally:
-                if disposable is not None:
-                    try:
-                        current = os.stat(staged, dir_fd=directory, follow_symlinks=False)
-                        if _generation(current) == disposable:
-                            os.unlink(staged, dir_fd=directory)
-                    except FileNotFoundError:
-                        pass
+                _cleanup(directory, staged, disposable)
     finally:
         os.close(directory)
