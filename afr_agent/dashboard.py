@@ -38,6 +38,7 @@ ERRORS = {
     "requires_ocr": "没有可读正文，请核对原件或补充文字版",
     "oversized_unit": "历史固定段超过研读长度，请核对原文",
     "review_requires_human": "校读后仍有内容需要判断",
+    "retry_pending": "等待上次处理的重试时间",
     "knowledge_concurrent_conflict": "知识策展并发冲突，正在自动重合并",
     "local_io_failed": "读写失败",
 }
@@ -56,6 +57,8 @@ def _duration(start, end):
     if start is None or end is None or end < start:
         return "缺少计时回执"
     seconds = round(end - start)
+    if seconds == 0:
+        return "不足 1 秒"
     minutes, seconds = divmod(seconds, 60)
     days, minutes = divmod(minutes, 24 * 60)
     hours, minutes = divmod(minutes, 60)
@@ -142,7 +145,7 @@ def _phase(row, moments, active, now, *, vault=None):
         return f"正在整理或校读（{detail}）" if detail else "正在整理或校读"
     error = row["error"]
     if error == "local_only":
-        return "已收录原文，等待研读许可"
+        return "仅本机阅读"
     if error:
         reason = ERRORS.get(error, f"处理遇到问题（{plain(error)}）")
         retry = row["next_at"]
@@ -152,6 +155,52 @@ def _phase(row, moments, active, now, *, vault=None):
     if moments.get("article_started") is not None:
         return "等待续跑"
     return "排队中"
+
+
+def _reading_counts(total, readable, pending, local, blocked):
+    if not total:
+        return ""
+    parts = [f"**已收录 {total} 篇**"]
+    for count, label in ((readable, "白板可读"), (pending, "处理中"),
+                         (local, "仅本机阅读"), (blocked, "待处理")):
+        if count:
+            parts.append(f"{count} 篇{label}")
+    return " · ".join(parts)
+
+
+def _progress_line(vault, row, folder, name, status, started, *, only_local):
+    """先给原文入口。等待授权属于正常阅读状态，尚未开始的步骤没有用时。"""
+    label = f"**{plain(name)}**"
+    notes = []
+    if row["phase"] != "ready":
+        source = f"{folder}/固定原文.md"
+        preview = f"{folder}/快速预览.md"
+        try:
+            if inside(vault, source).is_file():
+                label = f"[[{source}|{_alias(name)}]]"
+            else:
+                notes.append("原文入口待核对")
+            if inside(vault, preview).is_file():
+                notes.append(f"[[{preview}|快速预览（未校读）]]")
+        except RequestError:
+            notes.append("资料路径待核对")
+    if not only_local:
+        notes.insert(0, status)
+    if status == "排队中":
+        notes.append(f"{_clock(row['admitted'])} 入队")
+    elif started is not None and started >= row["admitted"]:
+        notes.append("排队 " + _duration(row["admitted"], started))
+    if row["attempts"]:
+        notes.append(f"此前失败 {row['attempts']} 次")
+    return "- " + " · ".join([label, *notes])
+
+
+def _batch_timing(begin, first, all_readable, first_index, published):
+    milestones = (("首篇白板可读", first), ("全部白板可读", all_readable),
+                  ("首篇进入索引", first_index), ("知识发布", published))
+    elapsed = [f"{label} {_duration(begin, at)}" for label, at in milestones
+               if begin is not None and at is not None and at >= begin]
+    return " · ".join(["从入队起", *elapsed]) if elapsed else ""
 
 
 def _changes(vault, result, topics, mapping, protected, topic_paths, as_canvas=False, *, state=None):
@@ -542,7 +591,10 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
     visible_times = []
     indexed_times = []
     pending = 0
-    blocked = local_only = earlier_local
+    blocked = 0
+    local_only = earlier_local
+    only_local = bool(articles) and not active and all(
+        row["phase"] != "ready" and row["error"] == "local_only" for row in articles)
     for position, row in enumerate(articles):
         sha = row["sha256"]
         if row["phase"] != "ready":
@@ -550,10 +602,10 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
                     or row["next_at"] and row["attempts"] < workflow.retry_limit_for(row["error"])
                     and row["error"] != "local_only"):
                 pending += 1
+            elif row["error"] == "local_only":
+                local_only += 1
             else:
                 blocked += 1
-                if row["error"] == "local_only":
-                    local_only += 1
             # 首页进度只展示末 20 篇。更早的待办参与统计，不逐条查时间和预览文件。
             if as_canvas and position < len(articles) - 20:
                 continue
@@ -577,18 +629,9 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         elif row["phase"] == "ready":
             status = "已签发，白板文件待核对"
             blocked += 1
-        start = moments.get("article_started")
-        wait = (f"自{_clock(row['admitted'])}起（仍在排队）" if status == "排队中"
-                else _duration(row["admitted"], start))
-        preview_note = ""
-        if row["phase"] != "ready":
-            preview_rel = f"{folder}/快速预览.md"
-            try:
-                if inside(vault, preview_rel).is_file():
-                    preview_note = f" · [[{preview_rel}|快速预览（未校读）]]"
-            except RequestError:
-                pass
-        progress.append(f"- **{plain(name)}**　{status}{preview_note} · 排队 {wait} · 返工与重试记录 {row['attempts']} 次")
+        if not as_canvas or position >= len(articles) - 20:
+            progress.append(_progress_line(vault, row, folder, name, status, moments.get("article_started"),
+                                           only_local=only_local))
     if warning:
         label = "投放目录需要重新核对，当前只收录原文"
     elif isinstance(circuit, dict) and circuit.get("state") == "open":
@@ -609,8 +652,8 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         label = "知识总结待处理"
     elif not articles and not posted:
         label = "将资料放入投放目录，收录后可在这里打开原文。"
-    elif local_only and local_only == article_count:
-        label = "原文已保存在本机。当前未授权研读，可先从资料档案打开原文。"
+    elif only_local:
+        label = "当前未授权研读。点材料标题可打开固定原文。"
     elif newer or not posted:
         label = "等待可总结的签发材料"
     else:
@@ -625,10 +668,12 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         recent += f" · {_clock(completed)}发布"
     if newer and not topic_links:
         recent = "主题变化"
-    details = ["> [!afr-progress]- 逐篇进度与批次耗时",
-               f"> 从入队起 · 首篇可读 {_duration(begin, first)} · 全部可读 {_duration(begin, all_readable)}"
-               f" · 首篇进入索引 {_duration(begin, first_index)}"
-               f" · 知识发布 {_duration(begin, completed if topic_links and not newer else None)}"]
+    counts = _reading_counts(article_count, len(readable), pending, local_only, blocked)
+    progress_title = "本机原文" if only_local else "逐篇进度与批次耗时"
+    details = [f"> [!afr-progress]- {progress_title}"]
+    timing = _batch_timing(begin, first, all_readable, first_index, completed if topic_links and not newer else None)
+    if timing:
+        details.append(f"> {timing}")
     if posted:
         context = "上一批" if newer else ""
         details.append("> " + context + _receipt_line(vault, result))
@@ -673,7 +718,8 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
     if as_canvas and article_count > 20:
         details.append(f"> 最近 20 篇的进度，共 {article_count} 篇。全部原文可从资料档案打开。")
         progress = progress[-20:]
-    details.extend([">", *[f"> {line}" for line in progress]])
+    if progress:
+        details.extend([">", *[f"> {line}" for line in reversed(progress)]])
     destinations = []
     if anchor_mode:
         destinations += [(anchor_views.BRIEF_PATH, "每日知识动态"), (anchor_views.BASE_PATH, "全局看板"),
@@ -685,11 +731,14 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
     links = [f"[[{path}|{label}]]" for path, label in destinations if inside(vault, path).is_file()]
     if as_canvas:
         links.append(f"[[{reading_canvas.ARCHIVE}|资料档案]]")
+    status_lines = [line for line in (counts, label) if line]
     lines = ["# AFR 阅读首页", "", " · ".join(links), "",
-             "> [!afr-status] 最近投放",
-             f"> **{len(readable)} 篇可读** · {pending} 篇处理中 · {blocked} 篇待处理　　{label}", "",
-             *details, "", "## 这批可以读的文章", ""]
-    lines += [item for _, item in sorted(readable, reverse=True)] or ["签发后，文章白板会出现在这里。"]
+             "> [!afr-status] 最近投放", *[f"> {line}" for line in status_lines], ""]
+    if len(details) > 1:
+        lines.extend(details)
+    if readable:
+        lines.extend(["", "## 这批已签发的文章", ""])
+        lines.extend(item for _, item in sorted(readable, reverse=True))
     if topic_links:
         recent_lines = topic_links
     elif missing_updates:
@@ -699,8 +748,10 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         recent_lines = ["本批材料校读后没有形成可持续跟踪的主题。"]
     elif posted and not newer:
         recent_lines = ["本批没有新增判断或补充出处。"]
-    else:
+    elif posted or current or readable:
         recent_lines = ["签发并发布后的知识变化会出现在这里。"]
+    else:
+        recent_lines = []
     if as_canvas:
         progress_detail = [line.removeprefix("> ") for line in details[1:] if line != ">"]
         current_readings = [item for _, item in sorted(readable, reverse=True)]
@@ -709,15 +760,15 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
                 f"[[{reading_canvas.ARCHIVE}|最近列出 20 篇，打开资料档案查看全部]]"
             ]
         sections = [
-            ("最近投放", [f"**{len(readable)} 篇可读** · {pending} 篇处理中 · {blocked} 篇待处理",
-                          label]),
-            ("这批可以读的文章", current_readings),
+            ("最近投放", status_lines),
+            ("这批已签发的文章", current_readings),
             (recent, recent_lines),
-            ("逐篇进度与批次耗时", progress_detail),
+            (progress_title, progress_detail),
         ]
         return reading_canvas.home_page(sections, knowledge._text_node, knowledge._json_bytes,
                                         knowledge._card_height, links=links)
-    lines += ["", f"## {recent}", "", *recent_lines]
+    if recent_lines:
+        lines += ["", f"## {recent}", "", *recent_lines]
     if protected:
         lines += ["", "### 保留手改的入口", ""]
         for relative in sorted(protected):

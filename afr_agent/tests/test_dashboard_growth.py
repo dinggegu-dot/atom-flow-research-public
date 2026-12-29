@@ -43,12 +43,56 @@ class ReadingHomeTests(unittest.TestCase):
         self.assertNotIn(knowledge.OVERVIEW, page)
         self.assertIn("快速预览", page)
         self.assertIn("当前未授权研读", page)
+        self.assertIn("已收录 1 篇", page)
+        self.assertIn("1 篇仅本机阅读", page)
+        self.assertIn("固定原文.md|", page)
+        for word in ("缺少计时回执", "待处理", "0 篇可读", "等待研读许可", "排队", "这批有哪些变化"):
+            self.assertNotIn(word, page)
         self.assertTrue((self.vault / reading_canvas.ARCHIVE).is_file())
         index = domain_index.index_path(self.vault, "科技与产业")
         self.assertTrue(index.is_file())
         index.unlink()
         self.run_watch()
         self.assertFalse(index.exists())
+
+    def test_empty_and_local_only_pages_show_available_entries_and_never_link_to_missing_files(self):
+        self.assertFalse(self.run_watch()["articles"])
+        self.assertIn("将资料放入投放目录", self.home.read_text())
+        self.assertNotIn("计时回执", self.home.read_text())
+        (self.fixture.inbox / "合成.md").write_text("待核实的观察结果。")
+        row, = self.run_watch()["articles"]
+        folder = self.vault / row["folder"]
+        fixed = folder / "固定原文.md"
+        fixed.rename(folder / "人工核对.md")
+        self.refresh()
+        page = self.home.read_text()
+        self.assertIn("原文入口待核对", page)
+        self.assertNotIn("固定原文.md|", page)
+        self.assertIn("快速预览（未校读）", page)
+        with closing(workflow.database(self.vault)) as db:
+            markdown = dashboard.render(self.vault, db).decode()
+        self.assertNotIn("缺少计时回执", markdown)
+        self.assertNotIn("固定原文.md|", markdown)
+        self.assertIn("1 篇仅本机阅读", markdown)
+
+    def test_progress_uses_available_timing_and_keeps_the_last_article_first(self):
+        self.assertEqual(dashboard._batch_timing(None, 10, 20, 30, 40), "")
+        self.assertEqual(dashboard._batch_timing(5, 10, None, 11, 4),
+                         "从入队起 · 首篇白板可读 5 秒 · 首篇进入索引 6 秒")
+        for n in range(3):
+            (self.fixture.inbox / f"试验{n}.md").write_text(f"第 {n} 组测量。")
+        self.run_watch()
+        with closing(workflow.database(self.vault)) as db, db:
+            db.execute("UPDATE workflow SET error='requires_ocr' WHERE rowid=1")
+            db.execute("UPDATE workflow SET error=NULL WHERE rowid=2")
+            folder = db.execute("SELECT folder FROM workflow WHERE rowid=3").fetchone()[0]
+        self.refresh()
+        page = self.home.read_text()
+        self.assertIn("已收录 3 篇", page)
+        for part in ("1 篇仅本机阅读", "1 篇待处理", "1 篇处理中", "补充文字版", "排队中"):
+            self.assertIn(part, page)
+        self.assertNotIn("缺少计时回执", page)
+        self.assertLess(page.index(f"{folder}/固定原文.md|"), page.index("补充文字版"))
 
     def test_protect_first_write_unknown_data_and_subsequent_edits(self):
         with closing(workflow.database(self.vault)):
@@ -77,7 +121,8 @@ class ReadingHomeTests(unittest.TestCase):
             self.assertEqual([r["folder"] for r in rows], [f"合成文件{n:03d}" for n in range(160, 180)])
         self.refresh()
         content = self.home.read_text()
-        self.assertIn("121 篇待处理", content)
+        self.assertIn("121 篇仅本机阅读", content)
+        self.assertNotIn("篇待处理", content)
         self.assertIn("共 121 篇", content)
         self.assertIn("合成文件160", content)
         self.assertNotIn("合成文件159", content)
@@ -146,7 +191,8 @@ class ReadingHomeTests(unittest.TestCase):
         self.assertIn("需人工复核 9 篇", page)
         self.assertIn("以下为最近 6 篇", page)
         self.assertIn("最近 20 篇的进度，共 25 篇", page)
-        self.assertIn("25 篇待处理", page)
+        self.assertIn("9 篇待处理", page)
+        self.assertIn("16 篇仅本机阅读", page)
         entries = reading_canvas.archive_entries(self.vault, {}, {})
         self.assertEqual(len(entries), 25)
 
@@ -396,4 +442,4 @@ class ReadingHomeTests(unittest.TestCase):
         workflow.cycle(self.vault, self.fixture.inbox, settle_seconds=0)
         self.assertFalse(self.refresh()["protected_paths"])
         self.assertEqual([item["id"] for item in json.loads(self.home.read_bytes())["nodes"]], ids)
-        self.assertIn("2 篇待处理", self.home.read_text())
+        self.assertIn("2 篇仅本机阅读", self.home.read_text())
