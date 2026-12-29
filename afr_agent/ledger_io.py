@@ -2,10 +2,9 @@
 from contextlib import contextmanager
 import json
 import os
-from pathlib import Path
 import stat
-import tempfile
 
+from . import storage
 from .intake import _file_stamp
 from .library import RequestError
 
@@ -26,8 +25,19 @@ class Snapshot(dict):
     partial = False
 
 
+def _invalid_number(value):
+    raise ValueError("invalid JSON number")
+
+
+def _decode(data):
+    return json.loads(data, parse_constant=_invalid_number)
+
+
 def _encode(data):
-    return json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    try:
+        return json.dumps(data, ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode("utf-8")
+    except (TypeError, ValueError, RecursionError):
+        raise RequestError("invalid_knowledge_state") from None
 
 
 def _rows(state):
@@ -68,6 +78,14 @@ def _field(line, more):
     return line[1:] if more else line
 
 
+def _selected(group, keep):
+    if keep is None:
+        return group
+    if any(not isinstance(row, dict) for row in group):
+        raise RequestError("invalid_knowledge_state")
+    return [{k: row[k] for k in keep if k in row} for row in group]
+
+
 def _entries(rows, table, state, select):
     if next(rows) != b"," + _encode(table) + b":{":
         raise ValueError("noncanonical")
@@ -77,7 +95,7 @@ def _entries(rows, table, state, select):
             return {} if select and table == "batches" else records
         line = _field(line, bool(records))
         paged = table == "topics" and line.endswith(_EVENT_START)
-        fields = json.loads(b"{" + line + (b"]}" if paged else b"") + b"}")
+        fields = _decode(b"{" + line + (b"]}" if paged else b"") + b"}")
         if len(fields) != 1:
             raise ValueError("noncanonical")
         key, value = fields.popitem()
@@ -89,11 +107,8 @@ def _entries(rows, table, state, select):
             for page in rows:
                 if page == b"]}":
                     break
-                group = json.loads(b"[" + _field(page, bool(events)) + b"]")
-                if keep is None:
-                    events.extend(group)
-                else:
-                    events.extend({k: row[k] for k in keep if k in row} for row in group)
+                group = _decode(b"[" + _field(page, bool(events)) + b"]")
+                events.extend(_selected(group, keep))
             else:
                 raise ValueError("noncanonical")
         records[key] = None if select and table == "batches" else value
@@ -105,7 +120,7 @@ def _segmented(stream, size, select):
     start = next(rows)
     if not start.startswith(_HEADER):
         raise ValueError("legacy")
-    state = Snapshot(json.loads(start + b"}"))
+    state = Snapshot(_decode(start + b"}"))
     for table in _TABLES:
         state[table] = _entries(rows, table, state, select)
     if next(rows) != b"}" or next(rows, None) is not None:
@@ -138,12 +153,18 @@ def read(path, *, select=None):
                 raise RequestError("knowledge_record_too_large") from None
             stream.seek(0)
             try:
-                data = json.loads(stream.read(info.st_size + 1))
+                data = _decode(stream.read(info.st_size + 1))
             except (ValueError, RecursionError):
                 raise RequestError("invalid_review_receipt") from None
             if not isinstance(data, dict):
                 raise RequestError("invalid_review_receipt")
             state = Snapshot(data)
+            if select is not None and isinstance(state.get("topics"), dict):
+                if isinstance(state.get("batches"), dict):
+                    state["batches"] = {}
+                for key, topic in state["topics"].items():
+                    if isinstance(topic, dict) and isinstance(topic.get("events"), list):
+                        topic["events"] = _selected(topic["events"], select(state, key))
         state.generation = _file_stamp(info)
         state.partial = select is not None
         return state
@@ -159,52 +180,74 @@ def _generation(path):
     return _file_stamp(info)
 
 
-def _same(path, staged):
-    if path.stat().st_size != staged.stat().st_size:
-        return False
-    with _stable(path) as (current, info), staged.open("rb") as candidate:
-        remaining = info.st_size
-        while remaining:
-            chunk = current.read(min(remaining, 256 * 1024))
-            if not chunk or chunk != candidate.read(len(chunk)):
-                # 读到稳定文件末尾后再比对代次。
-                current.seek(info.st_size)
-                return False
-            remaining -= len(chunk)
+def _encoded_rows(state):
+    for line in _rows(state):
+        if len(line) + 1 > _MAX_LINE:
+            raise RequestError("knowledge_record_too_large")
+        yield line + b"\n"
+
+
+def _copy_prefix(current, target, remaining):
+    current.seek(0)
+    while remaining:
+        chunk = current.read(min(remaining, 256 * 1024))
+        if not chunk:
+            raise RequestError("file_in_progress")
+        target.write(chunk)
+        remaining -= len(chunk)
+
+
+def _write_changes(path, before, rows, target):
+    # 无变化重放不重写整份总账。遇到第一处变化再复制已匹配的前缀。
+    with _stable(path) as (current, info):
+        if _file_stamp(info) != before:
+            raise RequestError("user_edit_conflict")
+        matched = 0
+        for row in rows:
+            if current.read(len(row)) == row:
+                matched += len(row)
+                continue
+            _copy_prefix(current, target, matched)
+            target.write(row)
+            target.writelines(rows)
+            current.seek(info.st_size)
+            return True
+        if matched == info.st_size:
+            return False
+        _copy_prefix(current, target, matched)
+        current.seek(info.st_size)
         return True
 
 
-def save(path, state):
+def require_current(path, state):
     if getattr(state, "partial", False):
         raise RequestError("invalid_knowledge_state")
     before = _generation(path)
     if isinstance(state, Snapshot) and state.generation != before:
         raise RequestError("user_edit_conflict")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, prefix=".afr-write-", delete=False) as stream:
-        staged = Path(stream.name)
-        try:
-            for line in _rows(state):
-                if len(line) + 1 > _MAX_LINE:
-                    raise RequestError("knowledge_record_too_large")
-                stream.write(line)
-                stream.write(b"\n")
-            stream.flush()
-            equal = before is not None and _same(path, staged)
-            if not equal:
-                os.fsync(stream.fileno())
-            if _generation(path) != before:
-                raise RequestError("user_edit_conflict")
-            if equal:
-                return
-            if before is None:
-                try:
-                    os.link(staged, path)
-                except FileExistsError as exc:
+    return before
+
+
+def save(path, state):
+    before = require_current(path, state)
+
+    def prepare(stream):
+        rows = _encoded_rows(state)
+        if before is not None:
+            try:
+                return _write_changes(path, before, rows, stream)
+            except FileNotFoundError as exc:
+                raise RequestError("user_edit_conflict") from exc
+            except RequestError as exc:
+                if str(exc) == "file_in_progress":
                     raise RequestError("user_edit_conflict") from exc
-            else:
-                os.replace(staged, path)
-        finally:
-            staged.unlink(missing_ok=True)
+                raise
+        stream.writelines(rows)
+        return True
+
+    installed = storage.write_checked(path, before, prepare)
+    committed = before if installed is None else _file_stamp(installed)
+    if committed != _generation(path):
+        raise RequestError("user_edit_conflict")
     if isinstance(state, Snapshot):
-        state.generation = _generation(path)
+        state.generation = committed

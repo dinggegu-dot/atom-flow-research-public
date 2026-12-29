@@ -1,6 +1,7 @@
 """无损存量知识主题归并迁移器：将平铺碎片主题收敛为核心产业链母题底座（anchor-tree-v1）。"""
 
 from collections import defaultdict
+from copy import copy
 import fcntl
 from pathlib import Path
 
@@ -456,7 +457,9 @@ def _prepare_consolidation(vault, state, plan):
     # 3. 在内存核对全部新旧去向。共享路径沿用原来的手写区和白板摘要。
     old_projections = state["projections"]
     old_bounds = state.get("markdown_boundaries", {})
-    updated = dict(state, view_mode=anchor_views.VIEW_MODE, view_revision=knowledge.VIEW_REVISION,
+    # 保留读取时的账本代次，防止规划归并期间外部替换账本后被旧计划覆盖。
+    updated = copy(state)
+    updated.update(view_mode=anchor_views.VIEW_MODE, view_revision=knowledge.VIEW_REVISION,
                    topics=new_topics, merged_into=merged_into, archived_topics=archived_topics)
     destinations = set(knowledge._projections(vault, new_topics, state=updated))
     if old_topics and not destinations:

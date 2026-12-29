@@ -67,11 +67,16 @@ def replace_cache(path, data):
             staged.unlink(missing_ok=True)
 
 
-def _verify_bytes(name, expected, directory):
-    from .intake import source_bytes
+def _verify(name, expected, directory, *, moved=False):
+    from .intake import _file_stamp, source_bytes
 
     try:
-        if source_bytes(name, dir_fd=directory) == expected:
+        # 小页面按字节核验。总账可能超过原件上限，使用稳定读到的设备、inode、长度和修改时间。
+        if isinstance(expected, tuple):
+            current = _file_stamp(os.stat(name, dir_fd=directory, follow_symlinks=False))
+            if (current[:4] == expected[:4] if moved else current == expected):
+                return
+        elif source_bytes(name, dir_fd=directory) == expected:
             return
     except (FileNotFoundError, IsADirectoryError, RequestError):
         pass
@@ -132,7 +137,7 @@ def _portable_install(staged, name, directory, original):
             raise RequestError("user_edit_conflict") from exc
         previous = _generation(os.stat(displaced, dir_fd=directory, follow_symlinks=False))
         try:
-            _verify_bytes(displaced, original, directory)
+            _verify(displaced, original, directory, moved=True)
             disposable = previous
             _link(directory, staged, name)
         except BaseException:
@@ -146,33 +151,31 @@ def _portable_install(staged, name, directory, original):
 
 def _install_existing(staged, name, directory, original, target, editable):
     """归还已核对、可以清理的旧代文件身份。发生冲突时调用方只清理自己生成的那一代。"""
-    _verify_bytes(name, original, directory)
+    _verify(name, original, directory)
     if not editable:
         os.replace(staged, name, src_dir_fd=directory, dst_dir_fd=directory)
         return None
     if not _exchange(staged, name, directory):
-        _verify_bytes(name, original, directory)
+        _verify(name, original, directory)
         _portable_install(staged, name, directory, original)
         return _generation(os.stat(staged, dir_fd=directory, follow_symlinks=False))
 
     # 交换后暂存名可能是用户最后一刻保存的版本。未经核实绝不能在 finally 中删除。
     try:
         previous = _generation(os.stat(staged, dir_fd=directory, follow_symlinks=False))
-        _verify_bytes(staged, original, directory)
+        _verify(staged, original, directory, moved=True)
     except (RequestError, OSError):
         # 第三次写入或回换失败，两个版本都保留。禁止用旧版盖掉后一次手改。
-        _verify_bytes(name, target, directory)
+        _verify(name, target, directory, moved=True)
         if not _exchange(staged, name, directory):
             raise RequestError("user_edit_conflict") from None
-        _verify_bytes(staged, target, directory)
+        _verify(staged, target, directory, moved=True)
         raise
     return previous
 
 
-def write_projection(path, original, target):
-    """发布派生文件。对可编辑页面，交换后再核对实际换下的字节，发现抢先保存就换回。"""
-    if original == target:
-        return
+def write_checked(path, original, prepare, *, content=None, editable=True):
+    """prepare 将数据写入临时流，返回是否需要发布。返回实际安装的文件描述符状态。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -181,23 +184,39 @@ def write_projection(path, original, target):
         fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
         with os.fdopen(fd, "wb") as stream:
             try:
-                stream.write(target)
+                changed = prepare(stream)
                 stream.flush()
-                os.fsync(stream.fileno())
+                if changed:
+                    os.fsync(stream.fileno())
             except BaseException:
-                os.unlink(staged, dir_fd=directory)
+                _cleanup(directory, staged, _generation(os.fstat(stream.fileno())))
                 raise
 
             disposable = _generation(os.fstat(stream.fileno()))
             try:
+                if not changed:
+                    _verify(path.name, original, directory)
+                    return None
                 if original is None:
                     _link(directory, staged, path.name)
                 else:
-                    disposable = _install_existing(
-                        staged, path.name, directory, original, target,
-                        path.suffix.lower() in (".md", ".canvas", ".base"),
-                    )
+                    target = disposable if content is None else content
+                    disposable = _install_existing(staged, path.name, directory, original, target, editable)
             finally:
                 _cleanup(directory, staged, disposable)
+            # 写后又有外部替换时，仍然只给本次生成的 inode 签收。
+            return os.fstat(stream.fileno())
     finally:
         os.close(directory)
+
+
+def write_projection(path, original, target):
+    """发布派生文件。对可编辑页面，交换后再核对实际换下的字节，发现抢先保存就换回。"""
+    if original == target:
+        return
+
+    def prepare(stream):
+        stream.write(target)
+        return True
+
+    write_checked(path, original, prepare, content=target, editable=path.suffix.lower() in (".md", ".canvas", ".base"))

@@ -313,7 +313,7 @@ def _signed_knowledge_terms(vault, db, versions, folders):
 
 
 def _related_knowledge_sources(vault, db, new, candidates, folders, limit):
-    from .knowledge import STATE, _words
+    from .knowledge import STATE, _state, _words
 
     if not candidates or not limit:
         return []
@@ -323,8 +323,7 @@ def _related_knowledge_sources(vault, db, new, candidates, folders, limit):
     terms = _signed_knowledge_terms(vault, db, candidates, folders)
     labels = defaultdict(list)
     try:
-        from . import ledger_io
-        ledger = ledger_io.read(inside(vault, f"{STATE}/ledger.json"), select=lambda *_: ("sha256",))
+        ledger = _state(inside(vault, f"{STATE}/ledger.json"), select=lambda *_: ("sha256",))
     except (OSError, RequestError):
         ledger = {}
     eligible = set(candidates) & terms.keys()

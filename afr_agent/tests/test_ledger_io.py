@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from afr_agent import anchor_views, intake, knowledge, ledger_io, storage
+from afr_agent import anchor_views, intake, knowledge, ledger_io, native_files, storage, workflow
 from afr_agent.library import RequestError
 
 
@@ -92,6 +92,87 @@ class LedgerTests(unittest.TestCase):
         with self.assertRaisesRegex(RequestError, "invalid_knowledge_state"):
             knowledge._save(self.path, preview)
         self.assertEqual(original, self.path.read_bytes())
+
+    def test_empty_or_legacy_preview_cannot_publish_a_page_or_create_a_ledger(self):
+        view = knowledge._state(self.path, select=lambda *_: ())
+        with self.assertRaisesRegex(RequestError, "invalid_knowledge_state"):
+            knowledge._save(self.path, view)
+        self.assertFalse(self.path.exists())
+        self.path.write_bytes(knowledge._json_bytes(self.data))
+        view = knowledge._state(self.path, select=lambda *_: ("sha256",))
+        self.assertEqual(view["batches"], {})
+        self.assertEqual(view["topics"]["k-c"]["events"], [{"sha256": "a" * 64}])
+        with self.assertRaisesRegex(RequestError, "invalid_knowledge_state"):
+            knowledge._publish(self.vault, self.path, view)
+        self.assertFalse((self.vault / knowledge.VIEWS_DIRTY).exists())
+        self.assertFalse((self.vault / knowledge.ROOT).exists())
+
+    def test_nonfinite_numbers_are_rejected_on_read_and_write(self):
+        self.data["extra"]["bad"] = float("nan")
+        with self.assertRaisesRegex(RequestError, "invalid_knowledge_state"):
+            knowledge._save(self.path, self.data)
+        self.assertFalse(self.path.exists())
+        self.path.write_text(json.dumps(self.data))
+        with self.assertRaisesRegex(RequestError, "invalid_review_receipt"):
+            knowledge._state(self.path)
+
+    def test_malformed_topic_does_not_block_real_admission(self):
+        with tempfile.TemporaryDirectory() as drop:
+            inbox = Path(drop).resolve()
+            for i, bad in enumerate(({"events": [None]}, [])):
+                self.data["topics"]["k-a"] = bad
+                self.path.write_bytes(knowledge._json_bytes(self.data))
+                (inbox / f"第{i}篇.md").write_text(f"新材料 {i}")
+                with workflow.WatchJobs() as jobs:
+                    result = workflow.cycle(self.vault, inbox, jobs=jobs, settle_seconds=0)
+                self.assertIn("invalid_knowledge_state", {issue["error"] for issue in result["errors"]})
+                self.assertEqual(result["collected"], 1)
+                self.assertEqual(len(result["articles"]), i + 1)
+
+    def test_stale_ledger_before_swap_is_restored_and_rejected(self):
+        knowledge._save(self.path, self.data)
+        state = knowledge._state(self.path)
+        state["extra"]["new"] = 1
+        external = knowledge._json_bytes({**self.data, "external_update": True})
+        exchange = native_files.exchange
+        made_edit = False
+
+        def replace_and_exchange(*args):
+            nonlocal made_edit
+            if not made_edit:
+                made_edit = True
+                incoming = self.vault / "外部账本"
+                incoming.write_bytes(external)
+                os.replace(incoming, self.path)
+            return exchange(*args)
+
+        with patch.object(native_files, "exchange", side_effect=replace_and_exchange):
+            with self.assertRaisesRegex(RequestError, "user_edit_conflict"):
+                knowledge._save(self.path, state)
+        self.assertTrue(made_edit)
+        self.assertEqual(self.path.read_bytes(), external)
+        self.assertEqual(list(self.path.parent.iterdir()), [self.path])
+
+    def test_late_replacement_cannot_sign_a_foreign_inode_or_erase_it_on_retry(self):
+        knowledge._save(self.path, self.data)
+        state = knowledge._state(self.path)
+        state["extra"]["new"] = 1
+        external = knowledge._json_bytes({**self.data, "external_update": True})
+        publish = storage.write_checked
+
+        def replace_after_publish(*args, **kwargs):
+            installed = publish(*args, **kwargs)
+            incoming = self.vault / "外部账本"
+            incoming.write_bytes(external)
+            os.replace(incoming, self.path)
+            return installed
+
+        with patch.object(storage, "write_checked", side_effect=replace_after_publish):
+            with self.assertRaisesRegex(RequestError, "user_edit_conflict"):
+                knowledge._save(self.path, state)
+        with self.assertRaisesRegex(RequestError, "user_edit_conflict"):
+            knowledge._save(self.path, state)
+        self.assertEqual(self.path.read_bytes(), external)
 
     def test_interrupt_and_record_limit_leave_last_good_file(self):
         knowledge._save(self.path, self.data)

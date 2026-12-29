@@ -2025,6 +2025,7 @@ def _migrate_topic_paths(vault, path, state, moves):
 
 
 def _publish(vault, path, state, previous=None, *, selected=None, categories=()):
+    ledger_io.require_current(path, state)
     dirty = inside(vault, VIEWS_DIRTY)
     try:
         dirty.touch(exist_ok=False)
@@ -2277,12 +2278,19 @@ def _scope(version_ids, new_version_ids):
 
 def _state(path, *, select=None):
     if not path.is_file():
-        return ledger_io.Snapshot(contract=CONTRACT, view_revision=VIEW_REVISION,
-                                  topics={}, batches={}, projections={})
+        empty = ledger_io.Snapshot(contract=CONTRACT, view_revision=VIEW_REVISION,
+                                   topics={}, batches={}, projections={})
+        empty.partial = select is not None
+        return empty
     state = ledger_io.read(path, select=select)
     if (not isinstance(state, dict) or state.get("contract") != CONTRACT
             or any(not isinstance(state.get(key), dict) for key in ("topics", "batches", "projections"))):
         raise RequestError("invalid_knowledge_state")
+    for topic in state["topics"].values():
+        if (not isinstance(topic, dict) or not isinstance(topic.get("events"), list)
+                or any(not isinstance(event, dict) for event in topic["events"])
+                or type(topic.get("color_index", 0)) is not int):
+            raise RequestError("invalid_knowledge_state")
     assigned = {topic["color_index"] for topic in state["topics"].values() if "color_index" in topic}
     next_color = max(assigned, default=-1) + 1
     for topic in state["topics"].values():

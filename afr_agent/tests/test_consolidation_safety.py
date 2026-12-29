@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from afr_agent import consolidate, knowledge
+from afr_agent.library import RequestError
 from afr_agent.tests import test_knowledge
 
 
@@ -27,6 +28,24 @@ class ConsolidationSafetyTests(unittest.TestCase):
             "dimension": topic["dimension"], "category": topic["category"], "short_title": title,
         }]}
         self.target = self.vault / knowledge.ROOT / knowledge.CATEGORIES[topic["category"]] / (title + ".md")
+
+    def test_external_ledger_replacement_after_planning_stops_before_publication(self):
+        prepare = consolidate._prepare_consolidation
+        external = knowledge._json_bytes({**self.state, "external": "新增状态"})
+
+        def replace_after_planning(*args):
+            ready = prepare(*args)
+            incoming = self.vault / "外部账本"
+            incoming.write_bytes(external)
+            incoming.replace(self.ledger)
+            return ready
+
+        with patch.object(consolidate, "_prepare_consolidation", side_effect=replace_after_planning):
+            with self.assertRaisesRegex(RequestError, "user_edit_conflict"):
+                self.migrate()
+        self.assertEqual(self.ledger.read_bytes(), external)
+        self.assertFalse(self.target.exists())
+        self.assertTrue(self.note.is_file())
 
     def migrate(self):
         return consolidate.run(self.vault, self.plan, rebuild_outputs=False, refresh_home=False)
