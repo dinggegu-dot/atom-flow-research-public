@@ -76,6 +76,52 @@ class TopicGrowth(unittest.TestCase):
         self.assertEqual([e["id"] for e in preloaded[0]["events"]], [event(i)["id"] for i in range(514, 519)])
         self.assertNotIn(SECRET, json.dumps([headers, preloaded], ensure_ascii=False))
 
+    def test_curation_follows_actual_pages_when_query_results_exceed_byte_limit(self):
+        items = {identifier(n): topic(n) for n in range(1, 50)}
+        items[identifier(1)]["events"] = [event(n) for n in range(1, 31)]
+        for tool, field, expected in (
+            ("list_knowledge_topics", "topics", list(items)),
+            ("read_knowledge_topic", "events", [event(i)["id"] for i in range(30, 0, -1)]),
+        ):
+            call = {"tool": tool, "limit": 20, "topic_id": identifier(1)}
+            actual = []
+            for _ in range(50):
+                with patch.object(curator, "MAX_TOOL_RESULT_BYTES", 2200):
+                    results, _ = curator._execute_tool_calls(
+                        self.vault, self.policy, "OpenAI Codex", [call], {}, snapshot={"topics": items},
+                    )
+                body = results[0]["result"]
+                actual += [item.get("id", item.get("topic_id")) for item in body[field]]
+                if not body["next"]:
+                    break
+                self.assertEqual(body["next"]["start"], len(actual) + 1)
+                call["start"] = body["next"]["start"]
+            self.assertEqual(actual, expected)
+
+    def test_review_keeps_old_evidence_for_every_proposed_topic_beyond_ten(self):
+        items = {identifier(n): topic(n) for n in range(1, 21)}
+        first = {**event(1), "claim": "试验边界" * 60 + "仅一号线，下降8%。"}
+        items[identifier(12)]["events"] = [event(n) for n in range(25, 1, -1)] + [first]
+        draft = {"topics": [{"topic_id": identifier(i), "events": []} for i in range(1, 13)]}
+        draft["topics"][-1]["events"] = [{"supersedes": first["id"]}, {"related_event": event(2)["id"]}]
+        selected = curator._referenced_topics(draft["topics"], {})
+        items[identifier(20)] = None  # 未被本批触及的条目不应在核对阶段再次展开。
+        catalog = curator._authorized_catalog({"topics": items}, {PUBLIC}, selected=selected)
+        self.assertEqual(len(catalog), 12)
+        old = curator._related_existing_for_review(draft, catalog, set(), [])
+        self.assertEqual(len(old), 12)
+        records = old[-1]["events"]
+        self.assertEqual(records[0]["claim"], first["claim"])
+        self.assertEqual([r["id"] for r in records if r.get("referenced")], [first["id"], event(2)["id"]])
+        self.assertEqual([r["id"] for r in records[-8:]], [event(n)["id"] for n in range(18, 26)])
+
+    def test_unreviewed_overflow_is_never_silently_published(self):
+        draft = {"topics": [{}] * knowledge.MAX_TOPICS}
+        verdict = {"approved_topic_numbers": list(range(1, knowledge.MAX_TOPICS + 1)),
+                   "dropped_topic_numbers": [], "patched_topics": [], "added_topics": [{}]}
+        with self.assertRaisesRegex(RequestError, "knowledge_scope_too_large"):
+            curator._merge_delta_review(draft, verdict)
+
     def test_snapshot_keeps_content_but_never_grants_access_to_unapproved_sources(self):
         mixed = {**topic(1), "main_judgment": SECRET, "object": SECRET, "dimension": SECRET,
                  "events": [{**event(1), "origin": SECRET, "claim": SECRET, "related_event": event(3)["id"],
