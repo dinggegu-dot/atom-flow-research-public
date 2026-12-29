@@ -1,0 +1,167 @@
+"""只读工作流概况。摘要不读取原件、正文、模型回执文件或工作区配置。"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from . import locations, reading_store, workflow
+from .library import RequestError
+
+
+ACTIONS = {
+    "human_review": "用 human-reviews 核对原文和最后一轮校读意见。",
+    "source_required": "核对原件。扫描件请补充带文字层的版本，长段请核对固定原文。",
+    "index_pending": "检查领域索引是否存在或被手改。恢复索引后监听器会单独补写。",
+    "local_only": "原文留在本机，可先阅读快速预览。研读需单独授权。",
+    "retry_exhausted": "检查错误原因。修复后按单篇版本或批次重试。",
+    "retry": "已进入重试队列。监听器运行时会在到期且有空位后处理。",
+    "needs_retry": "校读没有通过，核对这批资料的证据与校读回执。",
+    "deferred": "部分主题未通过校读。先核对批次回执中的退回原因。",
+    "protected": "已保留手改。核对批次回执中的受保护入口，再决定如何整理。",
+}
+
+
+def _tables(db):
+    return {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} if db else set()
+
+
+def _page(db, sql, limit, offset):
+    records = [dict(row) for row in db.execute(sql + " LIMIT ? OFFSET ?", (limit + 1, offset))]
+    return {"items": records[:limit], "has_more": len(records) > limit}
+
+
+def _source(record, mapping):
+    folder = locations.resolve(record.pop("folder"), mapping)
+    record["source_path"] = f"{folder}/固定原文.md"
+
+
+def _materials(vault, report, attention, mapping, limit, offset):
+    totals = dict(versions=0, readable=0, without_text=0, measured=0, with_warnings=0,
+                  ocr_pages=0, tables=0, fragments=0, protected_previews=0)
+    report["intake"] = totals
+    with reading_store.reader(vault, ".afr/intake.sqlite") as db:
+        tables = _tables(db)
+        if "receipts" not in tables:
+            return
+        totals["versions"], totals["readable"] = db.execute(
+            "SELECT count(*),coalesce(sum(readable=1),0) FROM receipts"
+        ).fetchone()
+        totals["readable"] = int(totals["readable"])
+        totals["without_text"] = totals["versions"] - totals["readable"]
+        if "material_quality" not in tables:
+            return
+        row = db.execute("""SELECT count(*) AS measured, sum(warning_count>0) AS with_warnings,
+            sum(json_array_length(ocr_pages)) AS ocr_pages, sum(table_count) AS tables,
+            sum(split_count) AS fragments, sum(preview_protected) AS protected_previews FROM material_quality""").fetchone()
+        totals.update({key: row[key] or 0 for key in row.keys()})
+        if attention is not None and "articles" in tables:
+            page = _page(db, """SELECT q.sha AS sha256, a.folder, q.part_count, q.warning_count,
+                    q.ocr_pages, q.preview_protected FROM material_quality q JOIN articles a USING(sha)
+                WHERE q.warning_count>0 OR q.part_count=0 OR q.preview_protected
+                ORDER BY q.part_count=0 DESC, q.rowid DESC""", limit, offset)
+            for record in page["items"]:
+                _source(record, mapping)
+                record["ocr_pages"] = json.loads(record["ocr_pages"])
+                record["preview_protected"] = bool(record["preview_protected"])
+            attention["materials"] = page
+
+
+def _articles(db, tables, report, attention, mapping, limit, offset):
+    totals = dict.fromkeys(("total", "ready", "navigation_verified", "index_pending", "queued_or_running",
+                            "local_only", "source_required", "human_review", "retry", "retry_exhausted"), 0)
+    report["articles"] = totals
+    if "workflow" not in tables:
+        return
+    verified = ("EXISTS(SELECT 1 FROM domain_navigation_verified n WHERE n.sha256=w.sha256)"
+                if "domain_navigation_verified" in tables else "0")
+    # 计数和待办共用同一个分组，重试上限取实际调度规则。已签发未进索引仍计入可读。
+    queue = f"""WITH queue AS (
+        SELECT rowid AS seq, sha256,folder,error,attempts,next_at,
+        CASE WHEN phase='ready' THEN CASE WHEN {verified} THEN 'navigation_verified' ELSE 'index_pending' END
+             WHEN error='local_only' THEN 'local_only'
+             WHEN error='review_requires_human' THEN 'human_review'
+             WHEN error IN ('requires_ocr','oversized_unit') THEN 'source_required'
+             WHEN attempts>=afr_retry_limit(error) THEN 'retry_exhausted'
+             WHEN error IS NOT NULL THEN 'retry' ELSE 'queued_or_running' END AS reason FROM workflow w
+    ) """
+    for reason, count, wake in db.execute(queue + "SELECT reason,count(*),min(next_at) FROM queue GROUP BY reason"):
+        totals[reason] = count
+        totals["total"] += count
+        if reason == "retry" and wake:
+            report["next_retry_at"] = wake
+    totals["ready"] = totals["navigation_verified"] + totals["index_pending"]
+    if attention is not None:
+        page = _page(db, queue + """SELECT sha256,folder,reason,error,attempts,next_at FROM queue
+            WHERE reason NOT IN ('navigation_verified','queued_or_running')
+            ORDER BY CASE reason WHEN 'human_review' THEN 1 WHEN 'source_required' THEN 2
+                WHEN 'retry_exhausted' THEN 3 WHEN 'index_pending' THEN 4 WHEN 'retry' THEN 5 ELSE 6 END,
+                seq DESC""", limit, offset)
+        for record in page["items"]:
+            _source(record, mapping)
+            record["action"] = ACTIONS[record["reason"]]
+        attention["articles"] = page
+
+
+def _knowledge(db, tables, report, attention, limit, offset):
+    summary = dict(unassigned_ready=report["articles"]["ready"], batches={}, outcomes={})
+    report["knowledge"] = summary
+    if {"workflow", "knowledge_sources"}.issubset(tables):
+        summary["unassigned_ready"] = db.execute("""SELECT count(*) FROM workflow w
+            WHERE w.phase='ready' AND NOT EXISTS (SELECT 1 FROM knowledge_sources s WHERE s.sha256=w.sha256)
+        """).fetchone()[0]
+    if "knowledge_batches" not in tables:
+        return
+    queue = """WITH batches AS (
+        SELECT rowid AS seq, scope,error,attempts,next_at,
+            CASE WHEN state='no_common_topic' THEN 'no_common_topic'
+                 WHEN state='ready' AND json_valid(result) THEN
+                     CASE WHEN json_array_length(result,'$.protected_paths')>0 THEN 'protected'
+                          WHEN json_extract(result,'$.deferred_topics')>0 THEN 'deferred'
+                          WHEN json_extract(result,'$.added_events')>0
+                               OR json_extract(result,'$.added_evidence_links')>0 THEN 'with_increment'
+                          ELSE 'no_recorded_increment' END
+                 WHEN state='ready' THEN 'unknown' END AS outcome,
+            CASE WHEN state='pending' AND attempts>=afr_retry_limit(error) THEN 'retry_exhausted'
+                 WHEN state='pending' AND error IS NOT NULL THEN 'retry'
+                 WHEN state IN ('pending','working','ready','needs_retry','no_common_topic','superseded')
+                 THEN state ELSE 'unknown' END AS reason
+        FROM knowledge_batches
+    ) """
+    for reason, outcome, count, wake in db.execute(
+            queue + "SELECT reason,outcome,count(*),min(next_at) FROM batches GROUP BY reason,outcome"):
+        summary["batches"][reason] = summary["batches"].get(reason, 0) + count
+        if outcome:
+            summary["outcomes"][outcome] = count
+        if reason == "retry" and wake:
+            report["next_retry_at"] = min(report["next_retry_at"] or wake, wake)
+    if attention is not None:
+        page = _page(db, queue + """SELECT scope,coalesce(outcome,reason) AS reason,error,attempts,next_at FROM batches
+            WHERE reason IN ('needs_retry','retry_exhausted','retry') OR outcome IN ('deferred','protected')
+            ORDER BY reason='retry',seq DESC""",
+                     limit, offset)
+        for record in page["items"]:
+            record["action"] = ACTIONS[record["reason"]]
+        attention["knowledge"] = page
+
+
+def summary(vault: Path, *, attention=False, limit=10, offset=0):
+    """两个库分别使用已提交的只读快照。待办按组分页，不从回执推断模型仍在运行。"""
+    if type(limit) is not int or not 1 <= limit <= 100 or type(offset) is not int or not 0 <= offset <= 2**31-1:
+        raise RequestError("invalid_request")
+    report = {"next_retry_at": None}
+    pages = None
+    mapping = {}
+    if attention:
+        pages = {key: {"items": [], "has_more": False} for key in ("materials", "articles", "knowledge")}
+        mapping = locations.load(vault)
+    _materials(vault, report, pages, mapping, limit, offset)
+    report["intake"]["unmeasured"] = report["intake"]["versions"] - report["intake"]["measured"]
+    with reading_store.reader(vault, ".afr/workflow.sqlite") as db:
+        if db is not None:
+            db.create_function("afr_retry_limit", 1, workflow.retry_limit_for, deterministic=True)
+        tables = _tables(db)
+        _articles(db, tables, report, pages, mapping, limit, offset)
+        _knowledge(db, tables, report, pages, limit, offset)
+    if pages is not None:
+        report["attention"] = dict(limit=limit, offset=offset, **pages)
+    return report

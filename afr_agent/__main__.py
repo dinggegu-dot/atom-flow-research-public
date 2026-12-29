@@ -93,7 +93,12 @@ def main():
     rebind.add_argument("--old-device", type=int, required=True)
     rebind.add_argument("--new-device", type=int, required=True)
     watch.add_argument("--interpret", action="store_true", help="试用经独立校读的整理论述")
-    status = actions.add_parser("status", help="查看文章签发和知识总结状态")
+    status = actions.add_parser("status", help="只读查看收录、签发、索引和知识总结状态")
+    status_format = status.add_mutually_exclusive_group()
+    status_format.add_argument("--summary", action="store_true", help="只返回统计，不输出文章标题、路径或正文")
+    status_format.add_argument("--attention", action="store_true", help="同时列出需要核对的原文、文章和知识批次")
+    status.add_argument("--limit", type=int, help="待办每组返回 1–100 条，默认 10")
+    status.add_argument("--offset", type=int, help="待办每组跳过的条数，默认 0")
     dashboard = actions.add_parser("dashboard", help="更新 Obsidian 阅读首页")
     views = actions.add_parser("refresh-views", help="从本机知识记录重绘知识白板和时间线")
     views.add_argument("--topic", action="append", help="仅重绘指定知识主题和相关导航，可重复")
@@ -280,8 +285,15 @@ def main():
             from .dashboard import refresh_canvas
             data = refresh_canvas(vault)
         elif args.action == "status":
-            from .workflow import status as progress
-            data = progress(vault)
+            if not args.attention and (args.limit is not None or args.offset is not None):
+                raise library.RequestError("invalid_request")
+            if args.summary or args.attention:
+                from .progress import summary
+                data = summary(vault, attention=args.attention, limit=10 if args.limit is None else args.limit,
+                               offset=0 if args.offset is None else args.offset)
+            else:
+                from .workflow import status
+                data = status(vault)
         elif args.action == "retry":
             from .workflow import retry as requeue
             data = requeue(
