@@ -12,7 +12,7 @@ import sqlite3
 import sys
 import unicodedata
 
-from . import anchor_views, knowledge_hierarchy, locations, reading_canvas, reading_store, runtime, semantic, storage
+from . import anchor_views, knowledge_hierarchy, ledger_io, locations, reading_canvas, reading_store, runtime, semantic, storage
 from .board_style import ROOT_COLOR, branch_color
 from .codex import measured, run_structured
 from .material_quality import reading_limits
@@ -1866,11 +1866,7 @@ def _publish_projection(path, content, expected, previous=None):
 
 
 def _save(path, state):
-    try:
-        original = source_bytes(path)
-    except FileNotFoundError:
-        original = None
-    _write_projection(path, original, _json_bytes(state))
+    ledger_io.save(path, state)
 
 
 class SourceDateIndex:
@@ -2177,6 +2173,20 @@ def refresh_on_startup(vault, *, nonblocking=False):
     return clock
 
 
+def _date_snapshot(vault, path):
+    """只读快查。确实要改日期或补视图时，必须从完整账本重新计算并发布。"""
+    def fields(header, _):
+        return ("sha256", "source_modified_ns") if anchor_views.is_anchor_mode(header) else None
+
+    state = _state(path, select=fields)
+    if (not anchor_views.is_anchor_mode(state) or state.get("view_revision") != VIEW_REVISION
+            or state.get("topic_view_pending") or state.get("pending_topic_moves")
+            or any("pending" in entry for entry in state.get("markdown_boundaries", {}).values())
+            or _source_time_updates(vault, state["topics"])):
+        return None
+    return state
+
+
 def refresh_views(vault, *, source_dates_changed=False, force=False, selected=None, nonblocking=False,
                   _on_published=None, date_index=None, changed_sources=()):
     """启动监听器时用本机证据更新历史展示，保留用户手写内容。"""
@@ -2194,8 +2204,15 @@ def refresh_views(vault, *, source_dates_changed=False, force=False, selected=No
         only_dates = source_dates_changed and selected is None and not force and date_index is not None
         if only_dates:
             signature = (path, _file_stamp(path.stat()))
-            if date_index.unaffected(signature, changed_sources) and not inside(vault, VIEWS_DIRTY).exists():
-                return
+            if not inside(vault, VIEWS_DIRTY).exists():
+                if date_index.unaffected(signature, changed_sources):
+                    return
+                current = _date_snapshot(vault, path)
+                if current is not None:
+                    date_index.remember(signature, current["topics"])
+                    if _on_published is not None:
+                        _on_published(current)
+                    return
         state = _state(path)
         topics = state["topics"]
         if selected is not None:
@@ -2258,11 +2275,11 @@ def _scope(version_ids, new_version_ids):
     return scope, frozenset(new_version_ids)
 
 
-def _state(path):
+def _state(path, *, select=None):
     if not path.is_file():
-        return {"contract": CONTRACT, "view_revision": VIEW_REVISION,
-                "topics": {}, "batches": {}, "projections": {}}
-    state = semantic.read_json(path)
+        return ledger_io.Snapshot(contract=CONTRACT, view_revision=VIEW_REVISION,
+                                  topics={}, batches={}, projections={})
+    state = ledger_io.read(path, select=select)
     if (not isinstance(state, dict) or state.get("contract") != CONTRACT
             or any(not isinstance(state.get(key), dict) for key in ("topics", "batches", "projections"))):
         raise RequestError("invalid_knowledge_state")

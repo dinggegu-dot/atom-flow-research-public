@@ -442,7 +442,18 @@ class DashboardCache:
         if (key == self.key and all(stamp(inside(vault, name)) == prior
                                     for name, prior in self.dependencies.items())):
             return self.summary
-        ledger = knowledge._state(path)
+        # 只有本批变动的母题需要原段、观点与论据。其余用于归类与父子母题的排序。
+        visible = result.get("topic_ids", ())
+
+        def fields(header, key):
+            if not anchor_views.is_anchor_mode(header):
+                return None
+            merged = header.get("merged_into", {})
+            if any(merged.get(raw, raw) == key for raw in visible):
+                return None
+            return ("source_path", "source_modified_ns", "recorded_at", "admitted_at", "id")
+
+        ledger = knowledge._state(path, select=fields)
         topics = ledger["topics"]
         anchor_mode = anchor_views.is_anchor_mode(ledger)
         paths = knowledge._topic_path_map(topics, state=ledger)

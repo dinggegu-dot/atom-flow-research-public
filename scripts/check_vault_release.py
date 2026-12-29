@@ -13,7 +13,7 @@ import sys
 # 口径沿用发布器的账本命名和 Markdown 转义，其余检查直接读取产物。
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from afr_agent import anchor_views, article_argument_boards as article, knowledge, locations
+from afr_agent import anchor_views, article_argument_boards as article, knowledge, ledger_io, locations
 from afr_agent.vault_links import WIKI, Vault, normalized, refs, split_ref
 
 CARD = re.compile(r"(?m)^#{1,6} \[\[([^\[\]|\n]*(?:/篇内论述|\./篇内论述)[^\[\]|\n]*\.canvas)\|([^\]\n]+)\]\]")
@@ -208,7 +208,7 @@ def _anchor_knowledge_checks(vault, args, ledger, errors, counts):
 
 
 def knowledge_checks(vault, args, errors, counts):
-    ledger = json.loads((vault.root / knowledge.STATE / "ledger.json").read_bytes())
+    ledger = ledger_io.read(vault.root / knowledge.STATE / "ledger.json")
     if "pending_consolidation" in ledger:
         errors.append("知识归并尚未完成，请先核对受保护文件并用原方案续跑")
     if anchor_views.is_anchor_mode(ledger):

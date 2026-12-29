@@ -323,7 +323,8 @@ def _related_knowledge_sources(vault, db, new, candidates, folders, limit):
     terms = _signed_knowledge_terms(vault, db, candidates, folders)
     labels = defaultdict(list)
     try:
-        ledger = semantic.read_json(inside(vault, f"{STATE}/ledger.json"))
+        from . import ledger_io
+        ledger = ledger_io.read(inside(vault, f"{STATE}/ledger.json"), select=lambda *_: ("sha256",))
     except (OSError, RequestError):
         ledger = {}
     eligible = set(candidates) & terms.keys()
