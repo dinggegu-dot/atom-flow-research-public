@@ -96,7 +96,8 @@ def proposal(articles, headers, total, preloaded, history, remaining, limit):
 
 
 def _cited_articles(articles, events):
-    cards = {(e.get("sha256"), e.get("topic_id")) for e in events}
+    known = {vp["id"] for article in articles for vp in article["viewpoints"]}
+    cards = {(e.get("sha256"), e.get("topic_id")) for e in events if e.get("viewpoint_id") not in known}
     viewpoints = {e.get("viewpoint_id") for e in events}
     result = []
     for article in articles:
@@ -109,12 +110,34 @@ def _cited_articles(articles, events):
     return result
 
 
+def _event_cut(events, left, right):
+    """同批引用的更正、佐证和分歧必须留在同一段，不能仅按长度切开。"""
+    cuts = set(range(left + 1, right))
+    refs = {ev["ref"]: i for i, ev in enumerate(events) if ev.get("ref")}
+    for i, event in enumerate(events):
+        for key in ("supersedes", "related_event"):
+            target = refs.get(event.get(key))
+            if target is not None:
+                cuts.difference_update(range(min(i, target) + 1, max(i, target) + 1))
+    if not cuts:
+        raise RequestError("knowledge_scope_too_large")
+    return min(cuts, key=lambda i: (abs(2 * i - left - right), i))
+
+
+def _event_slice(topic, left, right):
+    part = {**topic, "events": topic["events"][left:right]}
+    numbers = {n + 1: n + 1 - left for n in range(left, right)}
+    branches = knowledge._remap_reading_branches(topic.get("reading_branches", []), numbers)
+    part["reading_branches"] = [b for b in branches if isinstance(b, dict) and b.get("arguments")]
+    return part
+
+
 def review_pages(draft, articles, issues, related_for, conflict_ids, limit):
-    """普通稿只校读一次。超长稿按整母题拆开，编号和问题位置都换成本段内的位置。"""
+    """先按母题拆分。单个母题仍超限时才按独立的事件组拆分，编号换成本段内位置。"""
     topics = draft["topics"]
 
-    def split(start, end):
-        section = {"topics": topics[start:end]}
+    def split(start, end, span=None):
+        section = {"topics": topics[start:end] if span is None else [_event_slice(topics[start], *span)]}
         rows = [{"topic_number": i, **topic} for i, topic in enumerate(section["topics"], 1)]
         history = related_for(section)
         payload = {
@@ -128,6 +151,12 @@ def review_pages(draft, articles, issues, related_for, conflict_ids, limit):
             payload["review_scope"] = {"offset": start, "total": len(topics)}
         local = [{**issue, "topic_index": issue["topic_index"] - start}
                  for issue in issues if start < issue["topic_index"] <= end]
+        if span is not None:
+            left, right = span
+            payload["event_scope"] = {"topic_number": start + 1, "offset": left,
+                                      "total": len(topics[start]["events"])}
+            local = [{**issue, "event_index": issue["event_index"] - left} if "event_index" in issue else issue
+                     for issue in local if "event_index" not in issue or left < issue["event_index"] <= right]
         if local:
             payload["draft_validation_issues"] = local
         if conflict_ids:
@@ -155,6 +184,78 @@ def review_pages(draft, articles, issues, related_for, conflict_ids, limit):
                 if cited:
                     payload["new_articles"] = cited
                     payload["cited_cards_only"] = True
+                if knowledge._payload_size(payload) > limit:
+                    events = topics[start]["events"]
+                    if len(events) > knowledge.MAX_EVENTS:
+                        raise RequestError("knowledge_scope_too_large")
+                    left, right = span or (0, len(events))
+                    middle = _event_cut(events, left, right)
+                    yield from split(start, end, (left, middle))
+                    yield from split(start, end, (middle, right))
+                    return
         yield section, checked(payload, limit)
 
     return list(split(0, len(topics)))
+
+
+def validate_segment(original, reviewed):
+    """每一段只允许修改本段的证据。提前拒绝，避免把不兼容的决定写入续跑回执。"""
+    if not reviewed:
+        return
+    if len(reviewed) != 1 or not isinstance(reviewed[0].get("events"), list) or not reviewed[0]["events"]:
+        raise RequestError("invalid_knowledge_summary")
+    topic = reviewed[0]
+    keys = ("topic_id", "object", "dimension", "category", *knowledge.TOPIC_ANCHOR_FIELDS)
+    if any(topic.get(k, "") != original.get(k, "") for k in keys):
+        raise RequestError("invalid_knowledge_summary")
+    cards = {(item.get("sha256"), item.get("topic_id")) for item in original["events"]}
+    if any(not isinstance(item, dict) or not isinstance(item.get("sha256"), str)
+           or type(item.get("topic_id")) is not int or (item["sha256"], item["topic_id"]) not in cards
+           for item in topic["events"]):
+        raise RequestError("invalid_knowledge_summary")
+
+
+def _join_event_segments(sections):
+    """校读后按原始顺序还原母题。部分剔除时不继承整组的综合判断。"""
+    accepted = [reviewed[0] for reviewed in sections if reviewed]
+    if not accepted:
+        return []
+    merged = {**accepted[0], "events": [], "reading_branches": []}
+    for key in knowledge.TOPIC_CARD_FIELDS:
+        if len(accepted) != len(sections) or any(t.get(key) != merged.get(key) for t in accepted):
+            merged.pop(key, None)
+    branches = {}
+    for topic in accepted:
+        offset = len(merged["events"])
+        numbers = {i: offset + i for i in range(1, len(topic["events"]) + 1)}
+        merged["events"].extend(topic["events"])
+        raw = topic.get("reading_branches")
+        if not isinstance(raw, list):
+            continue
+        for branch in knowledge._remap_reading_branches(raw, numbers):
+            if not isinstance(branch, dict) or not isinstance(branch.get("arguments"), list):
+                continue
+            key = (branch.get("title"), branch.get("reason"))
+            if all(isinstance(value, str) for value in key):
+                item = branches.setdefault(key, {**branch, "arguments": []})
+                item["arguments"].extend(branch["arguments"])
+    merged["reading_branches"] = list(branches.values())
+    return [merged]
+
+
+def reviewed_topics(pages, decisions):
+    result = []
+    fragments = []
+    for (section, payload), updates in zip(pages, decisions, strict=True):
+        scope = payload.get("event_scope")
+        if scope is None:
+            result.extend(updates["topics"])
+            continue
+        topic, = section["topics"]
+        fragments.append(updates["topics"])
+        if scope["offset"] + len(topic["events"]) == scope["total"]:
+            result.extend(_join_event_segments(fragments))
+            fragments = []
+    if fragments:
+        raise RequestError("invalid_knowledge_summary")
+    return {"topics": result}

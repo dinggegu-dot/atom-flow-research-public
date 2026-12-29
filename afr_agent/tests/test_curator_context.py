@@ -1,8 +1,9 @@
 """合成高密度长文、超限差量校读、分段中断与重放。"""
+import json
 import unittest
 from unittest.mock import patch
 
-from afr_agent import curator, curator_context, dashboard, knowledge
+from afr_agent import curator, curator_context, dashboard, intake, knowledge, semantic
 from afr_agent.library import RequestError
 from afr_agent.tests import test_questions
 
@@ -97,6 +98,129 @@ class CuratorContextTests(unittest.TestCase):
         self.assertEqual(reviewed[1], reviewed[2])
         self.assertEqual(completed, dimensions)
         self.assertEqual(result["topics"], len(dimensions))
+
+    def test_single_large_topic_is_assembled_once_and_reuses_checked_events_after_interrupt(self):
+        sha, _ = self.fixture.article("机柜样本", "机柜散热试验在同一时段完成，实测温度为32摄氏度。", viewpoints=True)
+        proposed, calls, approved = [], [], []
+        limit = 5100
+
+        def reply(_instructions, payload, schema):
+            self.assertLessEqual(knowledge._payload_size(payload), limit)
+            if schema == curator.CURATOR_TURN_SCHEMA:
+                proposed.append(True)
+                vid = payload["new_articles"][0]["viewpoints"][0]["id"]
+                topic = update(vid)
+                link, = topic["links"]
+                topic["links"] = [{**link, "ref": f"r-{i}", "context": "试验记录" * 60} for i in range(10)]
+                return {"action": "commit", "tool_calls": [], "updates": [topic]}
+            item, = payload["draft"]["topics"]
+            offset = payload["event_scope"]["offset"]
+            self.assertEqual(payload["event_scope"]["total"], 10)
+            self.assertEqual(item["events"][0]["ref"], f"r-{offset}")
+            calls.append(offset)
+            if len(calls) == 2:
+                raise OSError("synthetic single-topic interruption")
+            approved.extend(row["ref"] for row in item["events"])
+            return accept(payload)
+
+        with patch.object(curator, "MAX_PAYLOAD_CHARS", limit):
+            with self.assertRaisesRegex(OSError, "interruption"):
+                curator.run(self.vault, [sha], self.policy, reply)
+            self.assertFalse(knowledge._state(self.vault / knowledge.STATE / "ledger.json")["topics"])
+            result = curator.run(self.vault, [sha], self.policy, reply)
+            self.assertEqual(len(proposed), 1)
+            self.assertEqual(calls[1], calls[2])
+            self.assertEqual(approved, [f"r-{i}" for i in range(10)])
+            self.assertEqual((result["topics"], result["added_events"], result["deferred_topics"]), (1, 1, 0))
+
+    def test_event_groups_preserve_local_references_issues_and_branch_offsets(self):
+        events = [{"sha256": "a"*64, "topic_id": i+1, "claim": "材料" * 240,
+                   "ref": f"r-{i}", "related_event": "r-2" if i == 3 else ""} for i in range(6)]
+        arguments = [{"event_number": i+1, "title": f"论点{i}"} for i in range(6)]
+        draft = {"topics": [{"object": "材料", "dimension": "应用", "topic_id": "", "category": "other",
+                             "events": events, "main_judgment": "整组的判断",
+                             "reading_branches": [{"title": "分支", "reason": "口径", "arguments": arguments}]}]}
+        issues = [{"topic_index": 1, "event_index": 4, "reason": "invalid_source_pointer"}]
+        pages = curator_context.review_pages(draft, [], issues, lambda _: [], (), 2400)
+        self.assertGreater(len(pages), 1)
+        for section, payload in pages:
+            refs = {e["ref"] for e in section["topics"][0]["events"]}
+            if "r-3" in refs:
+                self.assertIn("r-2", refs)
+                issue, = payload["draft_validation_issues"]
+                self.assertEqual(issue["event_index"] + payload["event_scope"]["offset"], 4)
+            else:
+                self.assertFalse(payload.get("draft_validation_issues"))
+        approved = [section for section, _ in pages]
+        self.assertEqual(curator_context.reviewed_topics(pages, approved), draft)
+        with self.assertRaisesRegex(RequestError, "invalid_knowledge_summary"):
+            curator_context.validate_segment(approved[0]["topics"][0], approved[-1]["topics"])
+        last = approved[-1]["topics"][0]
+        revised = [*last["events"][:-1], {**last["events"][-1], "claim": "校读后保留的修正"}]
+        approved[-1] = {"topics": [{**last, "events": revised}]}
+        approved[0] = {"topics": []}
+        kept, = curator_context.reviewed_topics(pages, approved)["topics"]
+        self.assertNotIn("main_judgment", kept)
+        self.assertEqual(kept["events"][-1]["claim"], "校读后保留的修正")
+        self.assertEqual(kept["reading_branches"][0]["arguments"][0]["event_number"], 1)
+
+    def test_dense_signed_events_at_default_limit_are_all_checked_and_published(self):
+        count = knowledge.MAX_EVENTS
+        sample = "合成测量仅覆盖机柜热循环试验，环境控制与负载相同，各阶段有独立复核记录。"
+        paragraphs = [f"机柜第{i}组。" + (sample * 14)[:459] for i in range(1, count + 1)]
+        (self.fixture.inbox / "密集测量.md").write_text("\n\n".join(paragraphs))
+        sha = intake.scan(self.vault, self.fixture.inbox)["added"][0]["sha256"]
+        self.policy.touch(mode=0o600)
+        self.policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": [sha]}))
+
+        def sign(_instructions, payload, schema):
+            if schema == semantic.REVIEW_SCHEMA:
+                return {"passed": True, "issues": []}
+            groups = []
+            for part in payload["evidence"]:
+                n, text = part["n"], part["text"]
+                vp = {"judgment": text, "speaker": "虚构记录人", "kind": "reported_fact",
+                      "grounds": [text[j:j+140] for j in range(0, 320, 80)],
+                      "conditions": [text[j:j+120] for j in range(0, 320, 80)],
+                      "evidence": [{"number": n, "quote": text[:210]}, {"number": n, "quote": text[-210:]}]}
+                groups.append({"start": n, "end": n, "title": f"测量组{n}", "branch": "合成样本",
+                               "summary": text, "argument": text, "viewpoints": [vp]})
+            return {"groups": groups}
+
+        with patch.object(semantic.codex, "run_structured", side_effect=sign):
+            self.assertEqual(semantic.process(self.vault, sha, self.policy)["state"], "published")
+        proposed, checked, requests = [], [], []
+
+        def reply(_instructions, payload, schema):
+            self.assertLessEqual(knowledge._payload_size(payload), curator.MAX_PAYLOAD_CHARS)
+            if schema == curator.CURATOR_TURN_SCHEMA:
+                views = payload["new_articles"][0]["viewpoints"]
+                self.assertEqual(len(views), count)
+                proposed.extend(vp["id"] for vp in views)
+                topic = update(proposed[0])
+                topic["links"] = [{**update(vid)["links"][0], "estimate": sample * 8,
+                                   "to_verify": sample * 6, "extension_label": "样本边界" * 20} for vid in proposed]
+                topic["reading_branches"] = [
+                    {"title": f"试验分组{i}", "reason": f"分组范围{i}",
+                     "arguments": [{"event_number": j, "title": f"样本{j}", "reason": sample * 6,
+                                    "scope": sample * 4} for j in range(i, i + 6)]}
+                    for i in range(1, count, 6)]
+                return {"action": "commit", "tool_calls": [], "updates": [topic]}
+            requests.append(payload["event_scope"]["offset"])
+            self.assertNotIn("draft_validation_issues", payload)
+            shown = {vp["id"] for article in payload["new_articles"] for vp in article["viewpoints"]}
+            ids = [e["viewpoint_id"] for e in payload["draft"]["topics"][0]["events"]]
+            self.assertTrue(set(ids) <= shown)
+            checked.extend(ids)
+            return accept(payload)
+
+        result = curator.run(self.vault, [sha], self.policy, reply)
+        self.assertGreater(len(requests), 1)
+        self.assertEqual(proposed, checked)
+        self.assertEqual((result["topics"], result["added_events"], result["deferred_topics"]), (1, count, 0))
+        topic, = knowledge._state(self.vault / knowledge.STATE / "ledger.json")["topics"].values()
+        self.assertEqual([e["claim"] for e in topic["events"]], paragraphs)
+        self.assertEqual([e["evidence_number"] for e in topic["events"]], list(range(1, count + 1)))
 
     def test_oversized_query_prefers_latest_and_keeps_evidence_intact(self):
         briefs = [{"viewpoints": [{"id": "v-signed", "quote_preview": "样本同比变动为−8.5%。"}]}]

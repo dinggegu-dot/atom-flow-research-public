@@ -745,6 +745,15 @@ def _execute_tool_calls(vault, approvals, destination, calls, pointers, *, snaps
     return results, touched_topic_ids
 
 
+def _card_text(value, budget):
+    """只用于展示字段。省略号也计入上限，不拼接上下文，不切断数字和单位。"""
+    text = " ".join(value.split())
+    if len(text) <= budget:
+        return text
+    prefix = excerpt(text, budget - 1)
+    return prefix + "…" if prefix else ""
+
+
 def _hydrate_updates(raw_updates, viewpoint_index, catalog, *, anchor_mode=False, merged_into=None):
     """将策展 Agent 的轻量 viewpoint_id 引用确定性还原为标准 knowledge.TOPIC 结构，零抄写漂移。"""
     topics = []
@@ -763,7 +772,7 @@ def _hydrate_updates(raw_updates, viewpoint_index, catalog, *, anchor_mode=False
         category = prior["category"] if prior else (raw_topic.get("category") or "unclassified")
         if category not in knowledge.CATEGORIES:
             category = "unclassified"
-        topic_ext = knowledge._short((raw_topic.get("extension_label") or "").strip(), 80)
+        topic_ext = _card_text((raw_topic.get("extension_label") or "").strip(), 80)
 
         events = []
         for link in raw_topic.get("links") or ():
@@ -830,37 +839,31 @@ def _hydrate_updates(raw_updates, viewpoint_index, catalog, *, anchor_mode=False
                 "related_event": (link.get("related_event") or "").strip(),
                 "ref": (link.get("ref") or "").strip(),
                 "viewpoint_id": vid,
-                "headline": knowledge._short(headline, knowledge.EVENT_CARD_FIELDS["headline"]),
+                "headline": _card_text(headline, knowledge.EVENT_CARD_FIELDS["headline"]),
                 "context": excerpt(context, knowledge.EVENT_CARD_FIELDS["context"]),
-                "estimate": knowledge._short((link.get("estimate") or "").strip(), knowledge.EVENT_CARD_FIELDS["estimate"]),
-                "to_verify": knowledge._short((link.get("to_verify") or "").strip(), knowledge.EVENT_CARD_FIELDS["to_verify"]),
+                "estimate": _card_text(link.get("estimate") or "", knowledge.EVENT_CARD_FIELDS["estimate"]),
+                "to_verify": _card_text(link.get("to_verify") or "", knowledge.EVENT_CARD_FIELDS["to_verify"]),
             }
-            link_ext = knowledge._short((link.get("extension_label") or "").strip(), 80) or topic_ext
+            link_ext = _card_text((link.get("extension_label") or "").strip(), 80) or topic_ext
             if anchor_mode or link_ext:
                 ev_entry["extension_label"] = link_ext
             events.append(ev_entry)
 
         topic_entry = {
             "topic_id": topic_id,
-            "object": knowledge._short(obj, 100),
-            "dimension": knowledge._short(dim, 100),
+            "object": obj,
+            "dimension": dim,
             "category": category,
-            "main_judgment": knowledge._short((raw_topic.get("main_judgment") or "").strip(),
-                                              knowledge.TOPIC_CARD_FIELDS["main_judgment"]),
-            "overview": knowledge._short((raw_topic.get("overview") or "").strip(),
-                                         knowledge.TOPIC_CARD_FIELDS["overview"]),
-            "follow_up": knowledge._short((raw_topic.get("follow_up") or "").strip(),
-                                          knowledge.TOPIC_CARD_FIELDS["follow_up"]),
-            "change_summary": knowledge._short((raw_topic.get("change_summary") or "").strip(),
-                                               knowledge.TOPIC_CARD_FIELDS["change_summary"]),
+            **{key: _card_text(raw_topic.get(key) or "", limit)
+               for key, limit in knowledge.TOPIC_CARD_FIELDS.items()},
             "reading_branches": raw_topic.get("reading_branches") if isinstance(raw_topic.get("reading_branches"), list) else [],
             "events": events,
         }
         if anchor_mode or any(raw_topic.get(k) for k in ("short_title", "tier", "parent_topic_id", "extension_label")):
             raw_tier = (raw_topic.get("tier") or "").strip()
-            topic_entry["short_title"] = knowledge._short((raw_topic.get("short_title") or "").strip(), 40)
+            topic_entry["short_title"] = _card_text((raw_topic.get("short_title") or "").strip(), 40)
             topic_entry["tier"] = raw_tier if raw_tier in anchor_views.TIER_LABELS else ("anchor" if prior else "observation")
-            topic_entry["parent_topic_id"] = knowledge._short((raw_topic.get("parent_topic_id") or "").strip(), 26)
+            topic_entry["parent_topic_id"] = (raw_topic.get("parent_topic_id") or "").strip()
             topic_entry["extension_label"] = topic_ext
         topics.append(topic_entry)
     if len(topics) > knowledge.MAX_TOPICS:
@@ -1150,11 +1153,16 @@ def _run_page(vault, approvals, runner, config, batch_scope, briefs, viewpoint_i
         review_schema = ANCHOR_DELTA_REVIEW_SCHEMA if anchor_mode else DELTA_REVIEW_SCHEMA
         if len(pages) > 1:
             instructions += (
-                "\n本批按完整主题分段校读，每段重新从 1 编号。只核对本段主题，逐个批准、修订或剔除。"
+                "\n本批分段校读，每段重新从 1 编号。只核对本段主题，逐个批准、修订或剔除。"
                 "不跨段添加主题。若 cited_cards_only 为真，只附了本段引用的文章卡。"
             )
+        if any("event_scope" in payload for _, payload in pages):
+            instructions += (
+                "\n若含 event_scope，只校读同一主题内的本段事件。维持主题身份、归属与层级。"
+                "如需修订，只用本段列出的文章卡，论述分支按本段事件从 1 编号。剔除仅作用于本段。"
+            )
         verdicts, timings = [], []
-        merged = {"topics": []}
+        decisions = []
         for section, review_payload in pages:
             authorized_versions(review_route.destination)
             segment = semantic.fingerprint([instructions, review_payload])
@@ -1172,6 +1180,8 @@ def _run_page(vault, approvals, runner, config, batch_scope, briefs, viewpoint_i
                 updates = _merge_delta_review(section, verdict)
                 if len(pages) > 1 and verdict["added_topics"]:
                     raise RequestError("invalid_knowledge_summary")
+                if "event_scope" in review_payload:
+                    curator_context.validate_segment(section["topics"][0], updates["topics"])
             except RequestError:
                 knowledge._archive_rejected(
                     directory, f"{batch}-{checkpoint}-delta-verdict",
@@ -1190,7 +1200,8 @@ def _run_page(vault, approvals, runner, config, batch_scope, briefs, viewpoint_i
                         pass
             verdicts.append(verdict)
             timings.append(review_timing)
-            merged["topics"].extend(updates["topics"])
+            decisions.append(updates)
+        merged = curator_context.reviewed_topics(pages, decisions)
         for topic in merged["topics"]:
             tid = topic.get("topic_id")
             if tid and tid in current_catalog and not current_catalog[tid]["partial_scope"]:
