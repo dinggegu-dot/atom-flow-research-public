@@ -11,6 +11,7 @@ from .board_style import ROOT_COLOR, branch_color
 from .intake import _file_stamp, inside, plain, source_bytes
 from .library import RequestError
 from .presentation import text_width
+from .watch_inventory import stamp as path_stamp
 
 HOME = "AFR 阅读首页.canvas"
 ARCHIVE = "资料档案/资料档案.canvas"
@@ -93,15 +94,19 @@ def _directories(root):
         return sorted((e for e in entries if e.is_dir(follow_symlinks=False)), key=lambda e: e.name)
 
 
-def archive_entries(vault, categories, signed_boards, *, cache=None, dirty=None):
+def archive_entries(vault, categories, signed_boards, *, cache=None, dirty=None, containers=None):
     """新目录、签发、路径或分类变化立即重查。热监听另行轮询外部改动，手动刷新全查。"""
     catalog, current = {}, {}
     for top in ("资料档案", "资料库"):
         root = inside(vault, top)
+        if containers is not None:
+            containers[root] = path_stamp(root)
         if not root.is_dir():
             continue
         for item in _directories(root):
             direct = _regular(f"{item.path}/固定原文.md")
+            if not direct and containers is not None:
+                containers[item.path] = path_stamp(item.path)
             folders = (item,) if direct else _directories(item.path)
             for folder in folders:
                 relative = f"{top}/{item.name}" if direct else f"{top}/{item.name}/{folder.name}"
@@ -134,6 +139,12 @@ def archive_entries(vault, categories, signed_boards, *, cache=None, dirty=None)
     return tuple(catalog.values())
 
 
+def empty_area_page(area, index, node, dump):
+    text = f"# {area}\n\n这个分类暂时没有材料。\n\n[[{ARCHIVE}|返回资料档案]]"
+    card = node("root", text, branch_color(index), 0, 0, 1080, 202)
+    return dump({"nodes": [card], "edges": []})
+
+
 COMPACT_AFTER = 120
 ARTICLES_PER_CARD = 12
 
@@ -164,8 +175,9 @@ def _catalog_rows(group, color, node, heights, sizes):
 
 
 def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, entry_cache=None,
-                  heights=None, dirty=None):
-    entries = archive_entries(vault, categories, signed_boards or {}, cache=entry_cache, dirty=dirty)
+                  heights=None, dirty=None, containers=None):
+    entries = archive_entries(vault, categories, signed_boards or {}, cache=entry_cache, dirty=dirty,
+                              containers=containers)
     cards = [node("root", f"# 资料档案\n\n[[{HOME}|返回阅读首页]]", ROOT_COLOR, 0, 0, 1080, 134)]
     pages, sizes = {}, {}
     for index, area in enumerate(AREAS):

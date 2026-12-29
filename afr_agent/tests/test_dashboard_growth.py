@@ -171,6 +171,54 @@ class ReadingHomeTests(unittest.TestCase):
         self.assertIn(page.relative_to(self.vault).as_posix(), self.refresh()["protected_paths"])
         self.assertIn("手写试验批次", page.read_text())
 
+    def test_external_arrival_and_last_removal_leave_a_navigable_empty_category(self):
+        with closing(workflow.database(self.vault)):
+            pass
+        area = self.vault / "资料档案" / "科技与产业"
+        area.mkdir(parents=True)
+        self.refresh()
+        self.refresh()
+        folder = area / "独立试验"
+        folder.mkdir()
+        (folder / "固定原文.md").write_text("合成材料")
+        page = area / f"{area.name}.canvas"
+        self.assertTrue(self.cache.changed(self.vault, ()))
+        self.refresh()
+        self.assertIn("独立试验/固定原文.md", page.read_text())
+        folder.rename(self.vault.parent / "移出")
+        self.assertTrue(self.cache.changed(self.vault, ()))
+        self.refresh()
+        self.assertNotIn("独立试验/固定原文.md", page.read_text())
+        self.assertIn(reading_canvas.ARCHIVE, page.read_text())
+        page.write_text("保留的手写内容")
+        self.assertIn(page.relative_to(self.vault).as_posix(), self.refresh()["protected_paths"])
+        self.assertEqual(page.read_text(), "保留的手写内容")
+
+    def test_earlier_names_arriving_each_round_do_not_starve_republication(self):
+        sha, folder = self.fixture.article("最后一个试验", "合成的两组内容。")
+        relative = folder.relative_to(self.vault).as_posix()
+        with closing(workflow.database(self.vault)) as db, db:
+            db.execute("INSERT INTO workflow(sha256,folder,admitted,phase) VALUES(?,?,1,'ready')", (sha, relative))
+
+        def insert(prefix, count):
+            for i in range(count):
+                item = folder.parent / f"{prefix}-{i:03d}"
+                item.mkdir()
+                (item / "固定原文.md").write_text("模拟外部投放")
+
+        insert("9", 120)
+        self.refresh()
+        receipt = semantic.receipt(self.vault, sha, "publication")
+        page = folder.parent / f"{folder.parent.name}.canvas"
+        paths = {"canvas": f"{relative}/文章白板（本轮校读）.canvas", "reading": f"{relative}/完整阅读（本轮校读）.md"}
+        (folder / "文章白板.canvas").rename(self.vault / paths["canvas"])
+        (folder / "完整阅读.md").rename(self.vault / paths["reading"])
+        receipt.write_text(json.dumps({**json.loads(receipt.read_bytes()), "paths": paths}))
+        for n in (8, 7, 6):
+            insert(n, 64)
+            self.refresh()
+        self.assertIn(paths["canvas"], page.read_text())
+
     def test_legacy_folders_without_a_version_may_share_a_title(self):
         for area in ("科技与产业", "宏观与金融"):
             folder = self.vault / "资料档案" / area / "合成观察"

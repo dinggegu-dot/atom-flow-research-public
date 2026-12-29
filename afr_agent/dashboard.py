@@ -1,5 +1,5 @@
 """把本机签发与知识发布回执投影到 Obsidian。"""
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
 import contextlib
 import fcntl
 from datetime import datetime
@@ -322,8 +322,9 @@ class DashboardCache:
         self.boards = {}
         self.entries = {}
         self.heights = {}
-        self.cursor = 0
-        self.probes = []
+        self.containers = {}
+        self.probes = deque()
+        self.tracked = {}
         self.dirty = set()
         self.progress = ()
 
@@ -337,15 +338,17 @@ class DashboardCache:
             return True
         if any(stamp(inside(vault, name)) != prior for name, prior in self.dependencies.items()):
             return True
+        if any(stamp(path) != prior for path, prior in self.containers.items()):
+            return True
         self._sample()
         return bool(self.dirty)
 
     def _sample(self):
         # 队列持续变化时刷新不会先经过 changed，故两条路径都要推进轮转。
         for _ in range(min(64, len(self.probes))):
-            self.cursor %= len(self.probes)
-            path, prior, key = self.probes[self.cursor]
-            self.cursor += 1
+            path = self.probes.popleft()
+            self.probes.append(path)
+            prior, key = self.tracked[path]
             if stamp(path) != prior:
                 self.dirty.add(key)
 
@@ -355,13 +358,18 @@ class DashboardCache:
                 *(stamp(vault / ".afr" / "analysis" / sha / "progress.json") for sha in sorted(active)))
 
     def track(self, vault):
-        self.probes = [(path, key[0], path) for path, (key, _) in self.entries.items()]
+        tracked = {path: (key[0], path) for path, (key, _) in self.entries.items()}
         root = vault / ".afr" / "analysis"
         for sha, (key, _, _) in self.boards.items():
             if key:
-                self.probes.append((f"{root}/{sha}/publication.json", key[4], sha))
+                tracked[f"{root}/{sha}/publication.json"] = key[4], sha
                 if key[5] is not False:
-                    self.probes.append((f"{root}/{sha}/review.json", key[5], sha))
+                    tracked[f"{root}/{sha}/review.json"] = key[5], sha
+        # 按上次未检查的先后次序保留旧链接，新项排到队尾。持续插入排序靠前的文章也会轮到老稿。
+        if not self.tracked.keys() <= tracked.keys():
+            self.probes = deque(path for path in self.probes if path in tracked)
+        self.probes.extend(path for path in tracked if path not in self.tracked)
+        self.tracked = tracked
         self.dirty.clear()
 
     def history(self, vault, result, mapping, completed, as_canvas):
@@ -737,10 +745,13 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
             ready = db.execute("SELECT sha256,folder FROM workflow WHERE phase='ready'").fetchall()
         cache._sample()
         categories, signed_boards = cache.navigation(vault, ready, locations.load(vault))
+        containers = {}
         pages = reading_canvas.archive_pages(
             vault, categories, knowledge._text_node, _compact_canvas, knowledge._card_height,
             signed_boards=signed_boards, entry_cache=cache.entries, heights=cache.heights, dirty=cache.dirty,
+            containers=containers,
         )
+        cache.containers = containers
         cache.track(vault)
         pages[reading_canvas.HOME] = home
         try:
@@ -748,6 +759,11 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
             saved = json.loads(old)
         except FileNotFoundError:
             old, saved = None, {}
+        # 移走某类最后一篇后，仍在库中的旧生成页不能留下坏链。手写内容同样受下方校验保护。
+        for index, area in enumerate(reading_canvas.AREAS):
+            relative = f"资料档案/{area}/{area}.canvas"
+            if relative in saved and relative not in pages and inside(vault, relative).is_file():
+                pages[relative] = reading_canvas.empty_area_page(area, index, knowledge._text_node, _compact_canvas)
         protected = []
         for relative, content in pages.items():
             path = inside(vault, relative)
