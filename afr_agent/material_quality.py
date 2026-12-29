@@ -29,7 +29,7 @@ def record(db, evidence):
     db.execute("""INSERT OR IGNORE INTO material_quality
                   (sha,part_count,table_count,warning_count,ocr_pages,split_count)
                   VALUES(?,?,?,?,?,?)""",
-               (evidence["sha256"], len(parts), sum(p["kind"] == "table" for p in parts),
+               (evidence["sha256"], len(parts), sum(p["kind"] == "table" and p.get("locator", {}).get("fragment", 1) == 1 for p in parts),
                 len(issues), json.dumps(pages),
                 sum("fragment" in p.get("locator", {}) for p in parts)))
 
