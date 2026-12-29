@@ -30,18 +30,41 @@ def _unchanged(snapshot, name, cursor, budget):
     return True
 
 
-def admission_intact(vault, binding, confirmed, historical):
-    """事务结束后再对照绑定记录。仅工作流行还在，不能证明自动入队也已保留。"""
-    if not binding:
-        return True
-    required = {sha for _, sha in confirmed.values()} - historical
-    if not required:
-        return True
-    path, _, inode = binding
+def track_admissions(db):
+    """只跟踪入队身份。后台任务提交进度、数据库写检查点时不触碰此记录。"""
+    db.execute("CREATE TABLE IF NOT EXISTS admission_revision "
+               "(id INTEGER PRIMARY KEY CHECK(id=1), marker BLOB NOT NULL)")
+    db.execute("INSERT OR IGNORE INTO admission_revision VALUES(1,randomblob(16))")
+    for table, columns in (("workflow", "sha256,folder,admitted"), ("automatic_admission", "sha256,inbox_path,inbox_inode")):
+        for change in ("INSERT", "DELETE", "UPDATE"):
+            action = f"UPDATE OF {columns}" if change == "UPDATE" else change
+            db.execute(f"CREATE TRIGGER IF NOT EXISTS admission_{table}_{change.lower()} "
+                       f"AFTER {action} ON {table} BEGIN "
+                       "UPDATE admission_revision SET marker=randomblob(16) WHERE id=1; END")
+
+
+def admission_revision(db):
+    # 行数相同不能证明入队集合相同。随机值也能区分从同一个恢复点出发的两次提交。
+    row = db.execute("SELECT marker FROM admission_revision WHERE id=1").fetchone()
+    return (db.execute("PRAGMA schema_version").fetchone()[0], row[0]) if row else None
+
+
+def admission_intact(vault, revision, binding=None, confirmed=None, historical=None):
+    """事务结束后复核。入队标识仅证明清单可复用，不能代替每次调度和调用的许可校验。"""
+    if not revision:
+        return False
     with reading_store.reader(vault, ".afr/workflow.sqlite") as db:
         if db is None or not db.execute(
-                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='automatic_admission'").fetchone():
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='admission_revision'").fetchone():
             return False
+        if admission_revision(db) != revision:
+            return False
+        if not binding:
+            return True
+        required = {sha for _, sha in confirmed.values()} - historical
+        if not required:
+            return True
+        path, _, inode = binding
         required.difference_update(sha for sha, in db.execute(
             "SELECT sha256 FROM automatic_admission WHERE inbox_path=? AND inbox_inode=?", (path, inode)))
     return not required
@@ -112,6 +135,7 @@ class Inventory:
     binding: tuple
     inputs: tuple
     databases: tuple
+    revision: tuple
     observed: dict
     unsupported: tuple
     complete: bool
@@ -120,9 +144,15 @@ class Inventory:
     def matches(self, vault, inbox, options, binding, inputs):
         prior = self.observed["dirs"].get(inbox)
         actual = stamp(inbox)
-        return (self.options == options and self.binding == tuple(binding or ()) and self.inputs == inputs
-                and prior is not None and actual is not None and prior[:2] == actual[:2]
-                and self.databases == queue_files(vault))
+        if (self.options != options or self.binding != tuple(binding or ()) or self.inputs != inputs
+                or prior is None or actual is None or prior[:2] != actual[:2]):
+            return False
+        current = queue_files(vault)
+        if self.databases == current:
+            return True
+        old, new = self.databases[1][0], current[1][0]
+        return (self.databases[0] == current[0] and old is not None and new is not None
+                and old[:2] == new[:2] and admission_intact(vault, self.revision))
 
     def recheck(self):
         """每次有变化时复查少量旧档案。显式 scan、单次运行和重启仍全量检查。"""
@@ -143,7 +173,7 @@ class Inventory:
                     unsupported=list(self.unsupported))
 
     @classmethod
-    def capture(cls, options, binding, inputs, databases, observed, collected, previous, queued):
+    def capture(cls, options, binding, inputs, databases, revision, observed, collected, previous, queued):
         if not observed.get("dirs"):
             return None
         # 恢复数据库可能恰好落在本轮入队事务和快照记录之间。只复用仍在队列中的投放。
@@ -153,5 +183,5 @@ class Inventory:
         complete = not (observed.get("unstable") or observed.get("has_backlog")
                         or collected["errors"] != source_errors(observed) or collected["settling"]
                         or collected["renamed"])
-        return cls(options, tuple(binding or ()), inputs, databases, observed,
+        return cls(options, tuple(binding or ()), inputs, databases, revision, observed,
                    tuple(collected["unsupported"]), complete, previous.cursor if previous else 0)

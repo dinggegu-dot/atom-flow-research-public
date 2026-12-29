@@ -138,6 +138,9 @@ def _create_schema(db):
     db.execute("CREATE INDEX IF NOT EXISTS workflow_admitted ON workflow(admitted)")
     db.execute("CREATE INDEX IF NOT EXISTS workflow_events_scope ON workflow_events(kind,scope,id)")
     db.execute("CREATE INDEX IF NOT EXISTS workflow_events_timeline ON workflow_events(scope,kind,at)")
+    # 首次迁移会写入一行版本标识，不把写锁带给调用者。
+    with db:
+        watch_inventory.track_admissions(db)
 
 
 def status(vault, *, connection=None, compact=False):
@@ -893,7 +896,7 @@ class RuntimeCircuitBreaker:
 
 
 class WatchJobs:
-    """监听器跨扫描保留正在运行的任务，所有状态库写入均由监听主线程串行完成。"""
+    """跨轮保留任务。单路知识处理可用独立连接提交回执，主线程负责文章和多路调度。"""
 
     def __init__(self, *, article_workers=None, knowledge_workers=None, intake_batch_size=None):
         if intake_batch_size is not None and (type(intake_batch_size) is not int or not 1 <= intake_batch_size <= 256):
@@ -1349,6 +1352,8 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
                 inbox_path, _, inbox_inode = binding
                 db.executemany("INSERT OR IGNORE INTO automatic_admission VALUES (?,?,?)",
                                ((sha, inbox_path, inbox_inode) for sha in admitted if sha not in historical))
+            if incremental:
+                revision = watch_inventory.admission_revision(db)
         if binding is not None:
             admitted_hashes = frozenset(sha for (sha,) in db.execute(
                 "SELECT sha256 FROM automatic_admission WHERE inbox_path=? AND inbox_inode=?",
@@ -1428,19 +1433,22 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     outputs = _watch_outputs(vault)
     if incremental and checked_intake != databases[0]:
         return result
-    if external_write or databases != outputs[0]:
+    if databases != outputs[0]:
         return result
     if incremental:
         # 只有入队事务已提交后才复用本轮文件列表，中断重启会从原件重新核对。
         if (scan_inputs == watch_inventory.context(vault, policy, legacy_db)
-                and watch_inventory.admission_intact(vault, binding, observed["confirmed"], historical)):
+                and watch_inventory.admission_intact(vault, revision, binding, observed["confirmed"], historical)):
             jobs.inventory = watch_inventory.Inventory.capture(
-                options, binding, scan_inputs, databases, observed, collected, inventory, queued,
+                options, binding, scan_inputs, databases, revision, observed, collected, inventory, queued,
             )
         if not jobs.pending_paths:
             jobs._settle_at = observed.get("settle_at")
         if jobs.inventory is None:
             return result
+    if external_write:
+        # 入队身份未变时仍可沿用投放清单。控制请求与知识回执可能已变，不能缓存本轮状态。
+        return result
     # 不完整的账本无法靠重复排版修复。保留明确错误，账本、标记或投放变化立即唤醒。
     stable_errors = watch_inventory.source_errors(observed)
     if invalid_view is not None:

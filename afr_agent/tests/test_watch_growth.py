@@ -121,6 +121,65 @@ class LiveInventoryTests(unittest.TestCase):
         model.assert_not_called()
         self.assertEqual({row["error"] for row in result["articles"]}, {"local_only"})
 
+    def test_peer_commits_in_wal_wake_status_without_reopening_every_archive(self):
+        workflow.seed_baseline(self.vault, self.inbox)
+        for i in range(32):
+            self.add(i)
+        self.cycle(new_articles=True, compact=True)
+        self.cycle(new_articles=True, compact=True)
+        with closing(workflow.database(self.vault)) as peer, \
+                patch.object(intake, "initial_state", wraps=intake.initial_state) as initial:
+            version = watch_inventory.admission_revision(peer)
+            with peer:
+                workflow._event(peer, "sample", "knowledge_finished")
+            self.assertEqual(watch_inventory.admission_revision(peer), version)
+            with patch.object(workflow, "status", wraps=workflow.status) as status:
+                self.cycle(new_articles=True, compact=True)
+            self.assertTrue(status.called)
+            self.assertLessEqual(initial.call_count, 2)
+            # 数量保持不变，但某条绑定换成了错误的目录，必须从收件箱重新确认。
+            with peer:
+                peer.execute("UPDATE automatic_admission SET inbox_inode=inbox_inode+1 WHERE rowid=1")
+            self.assertNotEqual(watch_inventory.admission_revision(peer), version)
+            self.cycle(new_articles=True, compact=True)
+            self.assertGreaterEqual(initial.call_count, 32)
+            self.assertEqual(peer.execute("SELECT count(*) FROM automatic_admission WHERE inbox_inode=?",
+                                          (self.inbox.stat().st_ino,)).fetchone()[0], 32)
+
+    def test_mid_cycle_commit_never_reuses_response_or_discards_unaffected_inventory(self):
+        for i in range(12):
+            self.add(i)
+        self.cycle()
+        self.add(13)
+        normal = workflow.status
+
+        def finish(vault, **options):
+            response = normal(vault, **options)
+            with closing(workflow.database(vault)) as other, other:
+                workflow._event(other, "sample", "knowledge_finished")
+            return response
+
+        with patch.object(workflow, "status", side_effect=finish):
+            self.assertEqual(self.cycle()["collected"], 1)
+        self.assertIsNone(self.jobs.idle)
+        self.assertIsNotNone(self.jobs.inventory)
+        with patch.object(intake, "initial_state", wraps=intake.initial_state) as initial:
+            self.assertEqual(len(self.cycle()["articles"]), 13)
+            self.assertLessEqual(initial.call_count, 2)
+
+    def test_admission_migration_releases_write_lock_and_rollbacks_do_not_invalidate(self):
+        with closing(workflow.database(self.vault)) as db:
+            self.assertFalse(db.in_transaction)
+            before = watch_inventory.admission_revision(db)
+            self.assertIsNotNone(before)
+            with closing(workflow.database(self.vault)) as peer:
+                peer.execute("PRAGMA busy_timeout=100")
+                peer.execute("INSERT INTO workflow(sha256,folder,admitted) VALUES('synthetic','sample',0)")
+                self.assertNotEqual(before, watch_inventory.admission_revision(peer))
+                peer.rollback()
+                self.assertEqual(before, watch_inventory.admission_revision(peer))
+                self.assertEqual(before, watch_inventory.admission_revision(db))
+
     def test_restoring_only_the_binding_table_cannot_freeze_missing_admission(self):
         workflow.seed_baseline(self.vault, self.inbox)
         path = self.add(1)
