@@ -33,7 +33,7 @@ class Output(io.TextIOBase):
         return len(text)
 
 
-def run(root, count, summary=False, batch_size=None):
+def run(root, count, summary=False, batch_size=None, *, busy_rounds=0):
     from afr_agent import __main__ as cli
     from afr_agent import workflow
 
@@ -41,12 +41,18 @@ def run(root, count, summary=False, batch_size=None):
     inbox.mkdir()
     vault.mkdir()
     sources = set()
+    args = ["afr_agent", "watch", "--vault", str(vault), "--inbox", str(inbox),
+            "--settle-seconds", "0", "--interval", "0.2", "--runtime", "codex"]
+    if busy_rounds:
+        workflow.seed_baseline(vault, inbox)
+        policy = root / "synthetic-policy.json"
+        policy.touch(mode=0o600)
+        policy.write_text(json.dumps({"destination": "OpenAI Codex", "allow_new_articles": True}))
+        args += ["--new-articles", "--approvals", str(policy), "--workers", "2"]
     for i in range(count):
         data = f"# 机柜试验记录第{i:05d}号\n\n本组试验温度为{i % 12 + 20}摄氏度，仅覆盖这一批样本。\n".encode()
         (inbox / f"试验-{i:05d}.md").write_bytes(data)
         sources.add(hashlib.sha256(data).hexdigest())
-    args = ["afr_agent", "watch", "--vault", str(vault), "--inbox", str(inbox),
-            "--settle-seconds", "0", "--interval", "0.2", "--runtime", "codex"]
     if summary:
         args += ["--summary"]
     if batch_size is not None:
@@ -54,9 +60,25 @@ def run(root, count, summary=False, batch_size=None):
     output = Output()
     normal_wait = workflow.WatchJobs.wait
     recorded = []
+    samples = []
+    resumed = None
     start = time.perf_counter()
 
+    def hold_article(_vault, sha, approvals, **kwargs):
+        if not busy_rounds or sha not in sources or not approvals.stopping.wait(timeout=180):
+            raise AssertionError("模拟任务不在预期范围内")
+        raise workflow.RequestError("local_only")
+
     def observe(jobs, seconds):
+        nonlocal resumed
+        if resumed is not None:
+            samples.append((time.perf_counter() - resumed) * 1000)
+            if len(jobs.articles) != min(2, count) or any(job.done() for job in jobs.articles):
+                raise AssertionError("在途任务意外结束")
+            if len(samples) == busy_rounds:
+                raise KeyboardInterrupt
+            resumed = time.perf_counter()
+            return
         ms = round((time.perf_counter() - start) * 1000, 3)
         result = output.last
         if not result or any(result.get(key) for key in ("errors", "warning", "dashboard_error", "knowledge_view_error")):
@@ -77,7 +99,10 @@ def run(root, count, summary=False, batch_size=None):
         if queued == count:
             if {row["sha256"] for row in rows} != sources or any(row["phase"] == "ready" for row in rows):
                 raise AssertionError("投放版本与实际入队版本不一致或发生了未授权签发")
-            raise KeyboardInterrupt
+            if not busy_rounds:
+                raise KeyboardInterrupt
+            resumed = time.perf_counter()
+            return
         if len(recorded) > count + 4:
             raise AssertionError("收录进度异常")
         normal_wait(jobs, seconds)
@@ -85,6 +110,7 @@ def run(root, count, summary=False, batch_size=None):
     with (
         patch.object(sys, "argv", args), redirect_stdout(output),
         patch.object(subprocess, "Popen", side_effect=AssertionError("本机收录不能调用外部程序")),
+        patch.object(workflow, "process_article", new=hold_article),
         patch.object(workflow.WatchJobs, "wait", observe),
     ):
         status = cli.main()
@@ -97,7 +123,9 @@ def run(root, count, summary=False, batch_size=None):
         if not (vault / row["folder"] / "快速预览.md").is_file():
             raise AssertionError("缺少预览")
     return {
-        "new_distinct_markdown": count, "mode": "local_only", "settle_seconds": 0, "poll_seconds": 0.2,
+        "new_distinct_markdown": count, "mode": "simulated_workers" if busy_rounds else "local_only",
+        "busy_poll_ms_excluding_wait": bench._stats(samples) if samples else None,
+        "settle_seconds": 0, "poll_seconds": 0.2,
         "ticks": len(recorded), "first_queue_size": recorded[0]["queued"],
         "first_readable_ms": recorded[0]["at_ms"], "all_readable_ms": recorded[-1]["at_ms"],
         "summary": summary, "batch_size_override": batch_size,
@@ -113,13 +141,15 @@ def main():
     parser.add_argument("--articles", type=int, default=200)
     parser.add_argument("--check", action="store_true")
     parser.add_argument("--summary", action="store_true", help="使用 watch --summary，仅测摘要日志")
+    parser.add_argument("--busy-rounds", type=int, default=0, help="用两名模拟研读者占满并发，入队后单测在途轮询")
     parser.add_argument("--intake-batch-size", type=int, help="覆写连续监听每轮的收录上限")
     args = parser.parse_args()
-    if args.articles < 1:
-        parser.error("文件数必须大于零")
+    if args.articles < 1 or not 0 <= args.busy_rounds <= 1000:
+        parser.error("文件数必须大于零，在途轮数须为 0–1000")
     bench.select_source(args.source_root)
     with TemporaryDirectory(prefix="afr-burst-") as temp, bench.isolated_environment(Path(temp)):
-        report = run(Path(temp).resolve(), args.articles, args.summary, args.intake_batch_size)
+        report = run(Path(temp).resolve(), args.articles, args.summary, args.intake_batch_size,
+                     busy_rounds=args.busy_rounds)
     print(json.dumps(dict(python=platform.python_version(), **report), ensure_ascii=False, indent=2))
     if args.check and args.articles > 32 and report["first_queue_size"] > 32:
         raise SystemExit("监听器未能提前交出首批文件")
