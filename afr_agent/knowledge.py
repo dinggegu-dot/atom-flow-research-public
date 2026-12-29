@@ -15,7 +15,7 @@ import unicodedata
 from . import anchor_views, knowledge_hierarchy, locations, reading_canvas, runtime, semantic, storage
 from .board_style import ROOT_COLOR, branch_color
 from .codex import measured, run_structured
-from .evidence_quality import fact_key, valid_date as _valid_date, whole_quote
+from .evidence_quality import fact_key, opposing_values, valid_date as _valid_date, whole_quote
 from .intake import _file_stamp, digest, exclusive_json, inside, plain, source_bytes, source_day
 from .library import RequestError
 from .presentation import card_body, evidence_for
@@ -695,7 +695,8 @@ def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=N
                 if relation in EVIDENCE_RELATIONS:
                     # 显式“佐证/转载”也不能把同一句里的相反方向或小数差异挂成同一判断。
                     prior_claim = target.get("claim", "")
-                    if (_normalized(prior_claim) == _normalized(event["claim"])
+                    if (opposing_values(prior_claim, event["claim"])
+                            or _normalized(prior_claim) == _normalized(event["claim"])
                             and fact_key(prior_claim) != fact_key(event["claim"])):
                         issues.append({"event_index": index, "reason": "conflicting_numeric_evidence"})
                         removed = True

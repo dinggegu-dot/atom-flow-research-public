@@ -102,8 +102,61 @@ def _direction(match: re.Match) -> int:
     return 0
 
 
-def _amount(match: re.Match) -> str:
-    return match["number"].replace(",", "") + (match["decimal"] or "") + match["unit"].strip()
+# 等值写法用于发现歧义，换算结果自身不作确证。只平移十进制小数点，不引入浮点误差。
+_SCALES = {
+    "万亿元": ("元", 12), "亿元": ("元", 8), "万元": ("元", 4),
+    "亿美元": ("美元", 8), "万美元": ("美元", 4),
+    "亿": ("个", 8), "万": ("个", 4),
+    "GW": ("kW", 6), "MW": ("kW", 3), "GWh": ("kWh", 6), "MWh": ("kWh", 3),
+    "‰": ("%", -1), "个百分点": ("%", 0), "基点": ("%", -2),
+    "bp": ("%", -2), "bps": ("%", -2),
+}
+_VERBAL = re.compile(rf"(?:百分之|千分之|万分之)|[零一二三四五六七八九十两百千万亿点]{{1,20}}\s*({_UNIT})")
+
+
+def _amount(match: re.Match):
+    unit = match["unit"].strip()
+    unit, shift = _SCALES.get(unit, (unit, 0))
+    integer = match["number"].replace(",", "")
+    fraction = (match["decimal"] or "")[1:]
+    digits = (integer + fraction).lstrip("0")
+    base = digits.rstrip("0")
+    return unit, base, shift - len(fraction) + len(digits) - len(base) if base else 0
+
+
+def _alternate_units(text):
+    for match in _VERBAL.finditer(text):
+        unit = match[1] or "%"
+        yield _SCALES.get(unit, (unit,))[0]
+
+
+def _metric(match):
+    lead = match.string[max(0, match.start() - 36):match.start()]
+    clause = re.split(r"[，,；;。！!?？\n]", lead)[-1]
+    clause = re.sub(r"(?:变动|变化|变为|增长|上升|增加|上涨|上调|提高|提升|下跌|下降|下滑|下调|降低|减少)"
+                    r"(?:率|幅度)?(?:为|了|约|近)?\s*$", "", clause)
+    return "".join(c for c in clause if c.isalnum())
+
+
+def _signed_values(text):
+    values = defaultdict(set)
+    for match in _numbers(text):
+        if match["unit"]:
+            values[_amount(match)].add((_direction(match), _metric(match)))
+    return values
+
+
+def opposing_values(first, second):
+    """只有相同口径、同一数量且方向各自唯一时，才判为冲突。不同指标留给校读。"""
+    left, right = _signed_values(first), _signed_values(second)
+    for amount in left.keys() & right.keys():
+        if len(left[amount]) != 1 or len(right[amount]) != 1:
+            continue
+        (a, first_metric), = left[amount]
+        (b, second_metric), = right[amount]
+        if a and a == -b and first_metric == second_metric:
+            return True
+    return False
 
 
 def _fields(group):
@@ -124,15 +177,18 @@ def audit_numbers(groups, items):
         start = group["start"]
         seen = {}
         signed = defaultdict(set)
+        ambiguous = set()
         for n in range(start, group["end"] + 1):
-            for match in _numbers(sources.get(n, "")):
+            source_text = sources.get(n, "")
+            ambiguous.update(_alternate_units(source_text))
+            for match in _numbers(source_text):
                 if not match["unit"]:
                     continue
                 token = _token(match)
                 seen.setdefault(token, n)
                 # 只以原文显式正负号为判据。区间、日期与带条件的不等式只供校读。
                 direction = _direction(match) if match["sign"] else 0
-                signed[_amount(match)].add((direction, n, token))
+                signed[_amount(match)].add((direction, n, token, match["unit"].strip()))
         present, conflicts = {}, set()
         for field, text in _fields(group):
             for match in _numbers(text):
@@ -145,8 +201,10 @@ def audit_numbers(groups, items):
                     continue
                 amount = _amount(match)
                 candidates = signed.get(amount, ())
-                if candidates and all(d == -direction for d, _, _ in candidates) and amount not in conflicts:
-                    _, n, original = min(candidates)
+                if (candidates and amount[0] not in ambiguous and amount not in conflicts
+                        and all(d == -direction and unit == match["unit"].strip()
+                                for d, _, _, unit in candidates)):
+                    _, n, original, _ = min(candidates)
                     conflicts.add(amount)
                     issues.append({"start": start, "source": n, "kind": "unsupported",
                                    "detail": f"{field} 的数值方向与第 {n} 段的 {original} 相反，请核对符号和口径。"})

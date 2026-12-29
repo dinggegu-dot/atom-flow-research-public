@@ -73,6 +73,10 @@ class Numbers(unittest.TestCase):
             (TEXT, "同比下降 8%。"), (TEXT, "本月未增长8%。"), (TEXT, "下降幅度相当于8%。"),
             ("本期-8%，上期+8%。", "上期上升8%。"), ("允许误差为5%-8%。", "上限增加8%。"),
             ("一号线共2亿元。", "折合20,000万元。"),
+            ("甲厂故障率同比-8%，乙厂同口径故障率同比增长百分之八", "乙厂同口径故障率同比增长8%，甲厂同比则为-8%。"),
+            ("甲组用量-8%，乙组增长80‰。", "乙组增长8%，甲组下降8%。"),
+            ("主厂收入变动-8亿元，分厂收入增长80,000万元。", "分厂收入增长8亿元。"),
+            ("两次复测分别为−8.0%和+8%。", "后一组增长8.0%。"),
         ):
             with self.subTest(claim=claim):
                 self.assertEqual(quality.audit_numbers([card(claim, source)], [{"n": 1, "text": source}])[1], [])
@@ -148,6 +152,19 @@ class FactIdentity(unittest.TestCase):
         self.assertEqual(len(history), 2)
         self.assertEqual(new, [incoming["id"]])
         self.assertEqual(knowledge._merge_events(history, [same, incoming], set(), "later")[1:], ([], []))
+
+    def test_reworded_support_still_cannot_reverse_the_same_rate(self):
+        for left, right in (("上涨+8%", "下降-8%"), ("甲厂产量同比上涨8%", "甲厂产量同比下降8.0%")):
+            original = validated(event(left))
+            other = event(right, "b"*64, relation="佐证", related_event=original["id"])
+            other["origin"] = "虚构复算小组"
+            pointers = {(other["sha256"], 1, 1): ("合成数据", right)}
+            accepted, issues = knowledge._related_events_isolated([other], pointers, {original["id"]: original})
+            self.assertFalse(accepted)
+            self.assertEqual(issues[0]["reason"], "conflicting_numeric_evidence")
+        self.assertFalse(quality.opposing_values("甲厂良率上升8%", "甲厂成本下降8%"))
+        self.assertFalse(quality.opposing_values("三月上涨8%", "四月下降8%"))
+        self.assertFalse(quality.opposing_values("甲厂同比下降8%，乙厂同比增长8%", "乙厂同比增长8%"))
 
     def test_explicit_support_with_reversed_sign_is_deferred(self):
         original = validated(event("试验同比变动为+8%"))
