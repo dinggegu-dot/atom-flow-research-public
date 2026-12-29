@@ -189,6 +189,25 @@ class LiveInventoryTests(unittest.TestCase):
         self.assertIsNone(self.jobs.idle)
         self.assertEqual(self.cycle(compact=True)["article_totals"]["total"], 12)
 
+    def test_knowledge_commit_between_final_database_stamps_only_invalidates_status(self):
+        for i in range(24):
+            self.add(i)
+        self.cycle()
+        saved = workflow._watch_outputs
+        with closing(workflow.database(self.vault)) as peer:
+            def after_commit(vault):
+                with peer:
+                    workflow._event(peer, "sample", "knowledge_finished")
+                return saved(vault)
+
+            with patch.object(workflow, "_watch_outputs", side_effect=after_commit), \
+                    patch.object(intake, "initial_state", wraps=intake.initial_state) as opened:
+                for _ in range(5):
+                    self.cycle()
+                    self.assertIsNone(self.jobs.idle)
+                    self.assertIsNotNone(self.jobs.inventory)
+                self.assertEqual(opened.call_count, 0)
+
     def test_admission_migration_releases_write_lock_and_rollbacks_do_not_invalidate(self):
         with closing(workflow.database(self.vault)) as db:
             self.assertFalse(db.in_transaction)

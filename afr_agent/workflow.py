@@ -1446,9 +1446,7 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
         external_write = db.execute("PRAGMA data_version").fetchone()[0] != generation
     databases = watch_inventory.queue_files(vault)
     outputs = _watch_outputs(vault)
-    if incremental and checked_intake != databases[0]:
-        return result
-    if databases != outputs[0]:
+    if incremental and (checked_intake != databases[0] or checked_intake != outputs[0][0]):
         return result
     if incremental:
         # 只有入队事务已提交后才复用本轮文件列表，中断重启会从原件重新核对。
@@ -1465,7 +1463,7 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             jobs._settle_at = observed.get("settle_at")
         if jobs.inventory is None:
             return result
-    if external_write:
+    if external_write or databases != outputs[0]:
         # 入队身份未变时仍可沿用投放清单。控制请求与知识回执可能已变，不能缓存本轮状态。
         return result
     # 不完整的账本无法靠重复排版修复。保留明确错误，账本、标记或投放变化立即唤醒。
