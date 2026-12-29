@@ -1,6 +1,7 @@
 """固定原文的读取范围与草稿归属。表内不复制正文、原件文件名或发言人。"""
 import json
 import re
+import time
 
 # 这两项是格式本身的阅读范围说明，不能把每一份 PDF / PPTX 都计成解析失败。
 COVERAGE_NOTES = frozenset({
@@ -16,6 +17,9 @@ def initialize(db):
         sha TEXT PRIMARY KEY, part_count INTEGER NOT NULL, table_count INTEGER NOT NULL,
         warning_count INTEGER NOT NULL, ocr_pages TEXT NOT NULL,
         split_count INTEGER NOT NULL, preview_digest TEXT, preview_protected INTEGER NOT NULL DEFAULT 0
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS pending_previews (
+        sha TEXT PRIMARY KEY, attempts INTEGER NOT NULL, retry_at REAL NOT NULL
     )""")
 
 
@@ -52,3 +56,9 @@ def record(db, evidence):
 
 def mark_preview(db, sha, signature):
     db.execute("UPDATE material_quality SET preview_digest=?,preview_protected=0 WHERE sha=?", (signature, sha))
+
+
+def defer_preview(db, sha, attempts=0):
+    # 第一次失败，下一轮就从固定原文补。连续失败才逐步降频，最长五分钟。
+    retry_at = time.time() + min(300, 2 ** min(attempts, 9)) if attempts else 0
+    db.execute("INSERT OR REPLACE INTO pending_previews VALUES(?,?,?)", (sha, attempts + 1, retry_at))

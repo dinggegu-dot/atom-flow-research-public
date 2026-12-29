@@ -449,7 +449,7 @@ class DashboardCache:
 
 
 def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None, unsupported=(), cache=None,
-           pending_files=0):
+           pending_files=0, previews_pending=0):
     posted = db.execute("""SELECT b.rowid AS batch_rowid, b.*, e.at AS published FROM workflow_events e
         JOIN knowledge_batches b ON b.scope=e.scope WHERE e.kind='knowledge_finished'
         ORDER BY e.at DESC,e.id DESC LIMIT 1""").fetchone()
@@ -644,6 +644,8 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
             details.append(f"> - {title} · `{hsha[:12]}`{top_issue}")
     if pending_files:
         label = f"还有 {pending_files} 个文件待收录。{label}"
+    if previews_pending:
+        label = f"{previews_pending} 篇预览待补写，可先打开固定原文。{label}"
     if as_canvas and len(articles) > 20:
         details.append(f"> 最近 20 篇的进度，共 {len(articles)} 篇。全部原文可从资料档案打开。")
         progress = progress[-20:]
@@ -756,7 +758,8 @@ def _compact_canvas(page):
     return json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
-def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=(), cache=None, pending_files=0):
+def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=(), cache=None, pending_files=0,
+                   previews_pending=0):
     from .workflow import database
 
     cache = cache or DashboardCache()
@@ -767,7 +770,7 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
         with contextlib.closing(database(vault)) as db:
             db.execute("BEGIN")
             home = render(vault, db, active, warning, as_canvas=True, circuit=circuit, unsupported=unsupported,
-                          cache=cache, pending_files=pending_files)
+                          cache=cache, pending_files=pending_files, previews_pending=previews_pending)
             ready = db.execute("SELECT sha256,folder FROM workflow WHERE phase='ready'").fetchall()
         cache._sample()
         categories, signed_boards = cache.navigation(vault, ready, locations.load(vault))

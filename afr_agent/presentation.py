@@ -5,6 +5,7 @@ import contextlib
 import fcntl
 import math
 from itertools import islice
+import os
 import sqlite3
 import json
 from pathlib import Path
@@ -450,28 +451,67 @@ def reading_markdown(evidence, groups, *, canvas_path=None, include_source_text=
 
 
 def write_fast_preview(vault, identifier):
-    """零模型毫秒级快速预览：证据冻结后立即生成带明确草稿徽章的速览页，签发正式白板时原子清理。"""
+    """用已核验的固定原文生成草稿。只有成功新建的草稿才能登记归属。"""
     try:
         folder, evidence = evidence_for(vault, identifier)
+        signature = preview_on_intake(vault, folder, evidence)
     except (RequestError, OSError):
         return None
-    return _write_preview(vault, folder, evidence)
+    if not signature:
+        return None
+    try:
+        path = reading_store.local_path(vault, ".afr/intake.sqlite")
+        with contextlib.closing(storage.connect(path)) as db, db:
+            material_quality.mark_preview(db, identifier, signature)
+    except (OSError, RequestError, sqlite3.Error):
+        # 无法确定归属时，签发阶段按用户文件保留。
+        pass
+    return (folder / PREVIEW_FILENAME).relative_to(vault).as_posix()
 
 
-def preview_on_intake(conn, vault, folder, evidence):
-    """只用于本轮已成功冻结的原文。与收录共用事务，不替代后续研读时的独立校验。"""
-    return _write_preview(vault, inside(vault, folder), evidence, connection=conn)
+def resume_previews(conn, vault, moved):
+    """只重试明确失败的投影，不能把用户主动删除的草稿重新生成。"""
+    import time
+
+    due = conn.execute("SELECT sha,attempts FROM pending_previews WHERE retry_at<=? "
+                       "ORDER BY retry_at,rowid LIMIT 8", (time.time(),)).fetchall()
+    for sha, attempts in due:
+        try:
+            folder, evidence = evidence_for(vault, sha, mapping=moved)
+            signature = preview_on_intake(vault, folder, evidence)
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError):
+            material_quality.defer_preview(conn, sha, attempts)
+            continue
+        if signature:
+            material_quality.mark_preview(conn, sha, signature)
+        conn.execute("DELETE FROM pending_previews WHERE sha=?", (sha,))
 
 
-def _write_preview(vault, folder, evidence, *, connection=None):
+def preview_on_intake(vault, folder, evidence, *, stage=None):
+    """新档案随整个临时目录一起发布。补写旧档案时仍走独占写入，保留未知归属的预览。"""
+    if stage is None and any((folder / name).is_file() for name in
+                             ("文章白板.canvas", "完整阅读.md", PREVIEW_FILENAME)):
+        return None
+    content = _preview_bytes(folder.relative_to(vault).as_posix(), folder.name, evidence)
+    if stage is None:
+        storage.write_projection(folder / PREVIEW_FILENAME, None, content)
+    else:
+        target = stage / PREVIEW_FILENAME
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(content)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+    return digest(content)
+
+
+def _preview_bytes(rel_folder, fallback_title, evidence):
     from . import entities, rotation_genre
 
-    identifier = evidence["sha256"]
-    if (folder / "文章白板.canvas").exists() or (folder / "完整阅读.md").exists():
-        return None
     parts = evidence.get("parts") or []
-    rel_folder = folder.relative_to(vault).as_posix()
-    title = evidence.get("title") or folder.name
+    title = evidence.get("title") or fallback_title
     body_sample = "\n".join(str(p.get("text") or "") for p in parts[:25])
     genre_info = rotation_genre.detect_document_genre(title, body_sample)
     genre_labels = {
@@ -528,23 +568,7 @@ def _write_preview(vault, folder, evidence, *, connection=None):
         for idx, snippet in leads:
             lines.append(f"- {plain(snippet)} · [[{rel_folder}/固定原文.md#^e{idx}|第 {idx} 段]]")
 
-    target = folder / PREVIEW_FILENAME
-    content = ("\n".join(lines) + "\n").encode("utf-8")
-    try:
-        storage.write_projection(target, None, content)
-    except (OSError, RequestError):
-        return None
-    # 只有本次成功创建的文件才登记字节摘要。写回失败时，签发阶段按未知归属保留。
-    try:
-        if connection is not None:
-            material_quality.mark_preview(connection, identifier, digest(content))
-        else:
-            path = reading_store.local_path(vault, ".afr/intake.sqlite")
-            with contextlib.closing(storage.connect(path)) as db, db:
-                material_quality.mark_preview(db, identifier, digest(content))
-    except (OSError, RequestError, sqlite3.Error):
-        pass
-    return target.relative_to(vault).as_posix()
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 def _retire_preview(vault, folder, identifier):

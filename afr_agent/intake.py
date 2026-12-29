@@ -250,7 +250,7 @@ def initial_files(evidence, original):
     }
 
 
-def publish_first(conn, vault, path, data, sha, legacy, receipt, moved, *, on_frozen=None):
+def publish_first(conn, vault, path, data, sha, legacy, receipt, moved, *, previews=False):
     if receipt:
         evidence = json.loads(zlib.decompress(receipt[0]))
         relative = locations.resolve(evidence["folder"], moved)
@@ -271,29 +271,35 @@ def publish_first(conn, vault, path, data, sha, legacy, receipt, moved, *, on_fr
     reading = outputs["固定原文.md"]
     if relative != evidence["folder"]:
         outputs["固定原文.md"] = locations.rewrite(reading.decode(), moved).encode()
+    preview, preview_failed = None, False
     with tempfile.TemporaryDirectory(dir=target.parent, prefix=".afr-") as stage:
         out = Path(stage)
         for name, content in outputs.items():
             (out / name).write_bytes(content)
-        if not target.exists():
-            out.rename(target)
-        else:
+        fresh = not target.exists()
+        if not fresh:
             for name, content in outputs.items():
                 saved = inside(vault, relative + "/" + name)
                 if not saved.exists():
                     os.link(out / name, saved)
                 elif digest(source_bytes(saved)) != digest(content):
                     raise RequestError("evidence_changed")
+        if previews:
+            from . import presentation
+            try:
+                preview = presentation.preview_on_intake(vault, target, evidence, stage=out if fresh else None)
+            except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError):
+                preview_failed = True
+        if fresh:
+            out.rename(target)
     encoded = outputs["证据索引.json"]
     conn.execute("INSERT OR IGNORE INTO receipts VALUES(?,?,?,?,?)",
                  (sha, zlib.compress(encoded), digest(encoded), digest(reading), bool(evidence["parts"])))
     material_quality.record(conn, evidence)
-    if on_frozen is not None:
-        # 预览从刚写入的同一份证据生成，失败也不能撤销原件和固定原文。
-        try:
-            on_frozen(conn, vault, relative, evidence)
-        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError):
-            pass
+    if preview_failed:
+        material_quality.defer_preview(conn, sha)
+    elif preview:
+        material_quality.mark_preview(conn, sha, preview)
     return relative
 
 
@@ -646,7 +652,7 @@ def _scan_versions(conn, vault, moved, present, *, incremental):
 
 
 def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, expected_inbox=None,
-         observations=None, previous_scan=None, recheck=(), window=None, on_frozen=None):
+         observations=None, previous_scan=None, recheck=(), window=None, previews=False):
     """收录稳定文件。previous_scan 仅用于连续监听，省略的旧文件绝不会作为新的入队凭据。"""
     import fcntl
     import time
@@ -664,6 +670,9 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
         with open_inbox(inbox, expected_inbox) as inbox_fd, \
                 contextlib.closing(storage.connect(inside(vault, ".afr/intake.sqlite"))) as conn:
             storage.initialize(conn, state / "intake.sqlite", _create_schema)
+            if previews:
+                from . import presentation
+                presentation.resume_previews(conn, vault, moved)
             if observations is not None:
                 observations.update(dirs={}, files=[], confirmed={}, excluded={}, rejected={})
                 observations.setdefault("dated_sources", set())
@@ -785,8 +794,7 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                         receipt = conn.execute("SELECT payload,evidence,reading FROM receipts WHERE sha=?",
                                                (sha,)).fetchone()
                     t=time.monotonic()
-                    folder = publish_first(conn, vault, p, data, sha, legacy, receipt, moved,
-                                           on_frozen=on_frozen)
+                    folder = publish_first(conn, vault, p, data, sha, legacy, receipt, moved, previews=previews)
                     conn.execute("INSERT OR IGNORE INTO articles VALUES(?,?)",(sha,folder))
                     conn.execute("UPDATE seen SET folder=? WHERE path=? AND sha=?",(folder,str(p),sha))
                     conn.commit()
@@ -812,6 +820,9 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                 finally:
                     data = None
             conn.commit()
+            if previews and observations is not None:
+                count, due = conn.execute("SELECT count(*),min(retry_at) FROM pending_previews").fetchone()
+                observations.update(previews_pending=count, preview_due=due)
             versions, pending = _scan_versions(conn, vault, moved, present, incremental=previous_scan is not None)
             if delta is not None:
                 delta.finish()

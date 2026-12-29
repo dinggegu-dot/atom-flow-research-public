@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -174,13 +175,52 @@ class WatchBurstTests(unittest.TestCase):
         self.assertEqual((report["collected"], report["total"], report["pending_files"]), (25, 25, 0))
         self.assertEqual(report["article_errors"], {"local_only": 25})
 
-    def test_preview_error_keeps_raw_data_and_elapsed_time_cannot_starve_oldest_path(self):
+    def test_preview_error_keeps_raw_data_and_can_be_retried_after_restart(self):
         self.write("一", "正文")
         with workflow.WatchJobs(intake_batch_size=10) as jobs, \
                 patch.object(presentation, "preview_on_intake", side_effect=OSError):
             current = self.tick(jobs)
         row, = current["articles"]
         self.assertTrue((self.vault / row["folder"] / "固定原文.md").is_file())
+        self.assertEqual(current["previews_pending"], 1)
+        self.assertEqual(progress.watch_summary(current)["previews_pending"], 1)
+        dashboard.refresh_canvas(self.vault, previews_pending=1)
+        self.assertIn("1 篇预览待补写", (self.vault / reading_canvas.HOME).read_text())
+        summary = progress.summary(self.vault, attention=True)
+        self.assertEqual(summary["intake"]["previews_pending"], 1)
+        issue, = summary["attention"]["materials"]["items"]
+        self.assertEqual(issue["preview_retry_at"], 0)
+        self.assertIn("固定原文", issue["preview_action"])
+        (self.inbox / "一.md").unlink()
+        # 重启后仍能从已核验档案补出预览。用户后来删除的预览不会被补回去。
+        with workflow.WatchJobs(intake_batch_size=10) as jobs:
+            replay = self.tick(jobs)
+        self.assertNotIn("previews_pending", replay)
+        self.assertEqual(replay["collected"], 0)
+        preview = self.vault / row["folder"] / "快速预览.md"
+        self.assertIn("固定原文", preview.read_text())
+        preview.unlink()
+        with workflow.WatchJobs(intake_batch_size=10) as jobs:
+            self.tick(jobs)
+        self.assertFalse(preview.exists())
+
+    def test_previews_retry_with_backoff_and_preserve_an_intervening_edit(self):
+        self.write("一", "可读原件")
+        with workflow.WatchJobs(intake_batch_size=10) as jobs:
+            with patch.object(presentation, "preview_on_intake", side_effect=OSError) as writer:
+                self.tick(jobs)
+                row, = self.tick(jobs)["articles"]
+                for _ in range(4):
+                    self.assertEqual(self.tick(jobs)["previews_pending"], 1)
+                self.assertEqual(writer.call_count, 2)
+            preview = self.vault / row["folder"] / "快速预览.md"
+            preview.write_text("## 自由笔记\n这是我的补充。")
+            with patch("time.time", return_value=time.time() + 10):
+                self.assertNotIn("previews_pending", self.tick(jobs))
+            self.assertEqual(preview.read_text(), "## 自由笔记\n这是我的补充。")
+            self.assertEqual(progress.summary(self.vault)["intake"]["previews_pending"], 0)
+
+    def test_expired_window_cannot_starve_oldest_path(self):
         with patch("afr_agent.inbox_delta.time.monotonic", side_effect=[0, 1]):
             window = IntakeWindow(4, ("z", "a", "b"))
             self.assertFalse(window.hold("a", 0))

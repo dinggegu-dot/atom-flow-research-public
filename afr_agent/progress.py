@@ -83,7 +83,7 @@ def _source(record, mapping):
 
 def _materials(vault, report, attention, mapping, limit, offset):
     totals = dict(versions=0, readable=0, without_text=0, measured=0, with_warnings=0,
-                  ocr_pages=0, tables=0, fragments=0, protected_previews=0)
+                  ocr_pages=0, tables=0, fragments=0, protected_previews=0, previews_pending=0)
     report["intake"] = totals
     with reading_store.reader(vault, ".afr/intake.sqlite") as db:
         tables = _tables(db)
@@ -100,15 +100,21 @@ def _materials(vault, report, attention, mapping, limit, offset):
             sum(json_array_length(ocr_pages)) AS ocr_pages, sum(table_count) AS tables,
             sum(split_count) AS fragments, sum(preview_protected) AS protected_previews FROM material_quality""").fetchone()
         totals.update({key: row[key] or 0 for key in row.keys()})
+        if "pending_previews" in tables:
+            totals["previews_pending"] = db.execute("SELECT count(*) FROM pending_previews").fetchone()[0]
         if attention is not None and "articles" in tables:
-            page = _page(db, """SELECT q.sha AS sha256, a.folder, q.part_count, q.warning_count,
-                    q.ocr_pages, q.preview_protected FROM material_quality q JOIN articles a USING(sha)
-                WHERE q.warning_count>0 OR q.part_count=0 OR q.preview_protected
+            retries = "pending_previews" if "pending_previews" in tables else "(SELECT NULL AS sha, NULL AS retry_at)"
+            page = _page(db, f"""SELECT q.sha AS sha256, a.folder, q.part_count, q.warning_count,
+                    q.ocr_pages, q.preview_protected, p.retry_at AS preview_retry_at
+                FROM material_quality q JOIN articles a USING(sha) LEFT JOIN {retries} p USING(sha)
+                WHERE q.warning_count>0 OR q.part_count=0 OR q.preview_protected OR p.sha IS NOT NULL
                 ORDER BY q.part_count=0 DESC, q.rowid DESC""", limit, offset)
             for record in page["items"]:
                 _source(record, mapping)
                 record["ocr_pages"] = json.loads(record["ocr_pages"])
                 record["preview_protected"] = bool(record["preview_protected"])
+                if record["preview_retry_at"] is not None:
+                    record["preview_action"] = "预览写入失败，监听器会自动补写。可先打开固定原文。"
             attention["materials"] = page
 
 
@@ -244,7 +250,7 @@ def summary(vault: Path, *, attention=False, limit=10, offset=0):
 def watch_summary(data):
     """常驻监听日志只报数量与错误代码。文章明细从 status 按需读取。"""
     rows = data.get("articles", ())
-    output = {k: data.get(k, 0) for k in ("collected", "settling", "renamed", "pending_files")}
+    output = {k: data.get(k, 0) for k in ("collected", "settling", "renamed", "pending_files", "previews_pending")}
     output.update(total=len(rows), ready=sum(row["phase"] == "ready" for row in rows),
                   unsupported=len(data.get("unsupported", ())))
     output["article_errors"] = dict(Counter(row["error"] for row in rows if row["error"]))

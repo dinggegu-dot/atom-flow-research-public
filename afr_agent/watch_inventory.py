@@ -2,6 +2,7 @@
 from dataclasses import dataclass
 import os
 import stat
+import time
 
 from . import intake, locations, reading_store
 from .inbox_delta import PROBE_COUNT
@@ -134,7 +135,8 @@ class Inventory:
         return selected
 
     def no_change(self):
-        return self.complete and same_inbox(self.observed)
+        due = self.observed.get("preview_due")
+        return self.complete and (due is None or due > time.time()) and same_inbox(self.observed)
 
     def unchanged_result(self):
         return dict(added=[], errors=source_errors(self.observed), versions=[], settling=0, renamed=0, dates_recorded=0,

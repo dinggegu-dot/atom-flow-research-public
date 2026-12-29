@@ -252,6 +252,7 @@ def main():
                                 vault,
                                 active=active, cache=home_cache,
                                 warning=data.get("warning"), pending_files=data.get("pending_files", 0),
+                                previews_pending=data.get("previews_pending", 0),
                                 circuit=data.get("circuit"),
                                 unsupported=data.get("unsupported") or (),
                             )

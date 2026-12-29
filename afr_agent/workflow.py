@@ -1239,9 +1239,7 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     try:
         scan_options = dict(legacy=legacy_db, settle_seconds=settle_seconds, observations=observed,
                             rename_generic=rename_generic and warning is None, expected_inbox=binding)
-        if warning is None:
-            from . import presentation
-            scan_options["on_frozen"] = presentation.preview_on_intake
+        scan_options["previews"] = warning is None
         # 空闲探测一旦发现变化就必须扫描，不能被下一次轮转探测跳过。
         if inventory and snapshot is None and inventory.no_change():
             observed = inventory.observed
@@ -1274,6 +1272,8 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     if warning is not None:
         # 只冻结本地原文。待识别到获准投放目录后，再把仍在其中的版本纳入处理队列。
         return {**result, **status(vault), "warning": warning}
+    if observed.get("previews_pending"):
+        result["previews_pending"] = observed["previews_pending"]
     if window is not None:
         jobs.pending_paths = window.pending()
         if jobs.pending_paths:
@@ -1398,6 +1398,8 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
                 result["errors"].append({"file": "columns", "error": type(exc).__name__})
         wake = _next_work(db, jobs, approvals, runtime_config) if not _busy(jobs) else 0
+        if observed.get("preview_due") is not None:
+            wake = min(wake, observed["preview_due"])
         result.update(status(vault, connection=db))
         external_write = db.execute("PRAGMA data_version").fetchone()[0] != generation
     databases = watch_inventory.queue_files(vault)
