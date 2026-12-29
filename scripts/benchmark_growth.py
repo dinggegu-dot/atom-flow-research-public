@@ -10,6 +10,7 @@ from collections import Counter, defaultdict
 from contextlib import ExitStack, closing
 import hashlib
 import json
+import os
 from pathlib import Path
 import platform
 import resource
@@ -26,13 +27,24 @@ else:
     import benchmark_lowload as bench
 
 
-def measure(fixture, *, rounds, copies):
+def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=False):
     from afr_agent import curator, dashboard, intake, knowledge, runtime, workflow
 
     vault, inbox = fixture.vault, fixture.inbox
     sample = next(inbox.glob("*.md")).read_bytes()
     for i in range(copies):
         (inbox / f"保留的同字节副本-{i:05d}.md").write_bytes(sample)
+    if legacy:
+        imported = vault / "合成迁入"
+        imported.mkdir()
+        originals = []
+        for i in range(legacy):
+            file = imported / f"历史归档-{i:05d}.md"
+            file.write_text(f"旧清单的合成原件 {i:05d}。")
+            originals.append(file.relative_to(vault).as_posix())
+        (vault / "资料导入清单.json").write_text(json.dumps([{"originals": originals}]))
+    if bound:
+        workflow.seed_baseline(vault, inbox)
     samples = defaultdict(list)
     counts = Counter()
     policy = fixture.root / "synthetic-approval.json"
@@ -42,7 +54,8 @@ def measure(fixture, *, rounds, copies):
 
     def cycle():
         return workflow.cycle(vault, inbox, policy, settle_seconds=0, preserve_original=True,
-                              knowledge_mode="curator", jobs=jobs)
+                              knowledge_mode="curator", jobs=jobs, new_articles=bound,
+                              rename_generic=rename_generic)
 
     def home():
         return dashboard.refresh_canvas(vault, **cache)
@@ -68,6 +81,14 @@ def measure(fixture, *, rounds, copies):
             counts[key] += 1
             return func(*args, **kwargs)
         return wrapped
+
+    def filesystem_probe(fn):
+        def measured(path, *args, **kwargs):
+            if not isinstance(path, int) and str(path).endswith("/publication.json"):
+                counts["publication_stats"] += 1
+            counts["python_stat_or_lstat"] += 1
+            return fn(path, *args, **kwargs)
+        return measured
 
     def blocked(*args, **kwargs):
         started.set()
@@ -95,8 +116,12 @@ def measure(fixture, *, rounds, copies):
         # 时间与工作量分开测。计数器不记录路径和正文。
         append(rounds)
         with ExitStack() as probe:
+            counts["publication_stats"] = counts["python_stat_or_lstat"] = 0
+            for name in ("stat", "lstat"):
+                probe.enter_context(patch.object(os, name, new=filesystem_probe(getattr(os, name))))
             for module, name in ((intake, "initial_state"), (knowledge, "_projections"),
-                                 (dashboard, "_signed_board"), (intake, "remember")):
+                                 (dashboard, "_signed_board"), (intake, "remember"),
+                                 (knowledge, "_text_node")):
                 counts[name] = 0
                 probe.enter_context(patch.object(module, name, new=counted(name, getattr(module, name))))
             timed("probe_append", expected=1)
@@ -140,16 +165,25 @@ def main():
     parser.add_argument("--rounds", type=int, default=10)
     parser.add_argument("--retained-copies", type=int, default=0,
                         help="额外保留的同字节文件，仅用于测量大目录，不能算作独立稿件")
+    parser.add_argument("--legacy-originals", type=int, default=0, help="既有导入清单中的独立原件数")
+    parser.add_argument("--bound", action="store_true", help="使用真实投放目录绑定与历史基线，仍不允许真实模型")
+    parser.add_argument("--rename-generic", action="store_true", help="启用未命名文件日期规则，保留其目录核验成本")
     parser.add_argument("--check", action="store_true", help="检测全库扫描、重画历史母题和重复入队")
     args = parser.parse_args()
-    if min(args.articles, args.rounds) < 1 or args.retained_copies < 0:
+    if min(args.articles, args.rounds) < 1 or min(args.retained_copies, args.legacy_originals) < 0:
         parser.error("文章数和轮数必须为正整数，副本数量不能为负")
     root = bench.select_source(args.source_root)
     with TemporaryDirectory(prefix="afr-growth-") as temp:
         fixture = bench.build_fixture(Path(temp), article_count=args.articles)
-        report = measure(fixture, rounds=args.rounds, copies=args.retained_copies)
+        report = measure(fixture, rounds=args.rounds, copies=args.retained_copies, legacy=args.legacy_originals,
+                         bound=args.bound, rename_generic=args.rename_generic)
     report["input"] = {"signed": args.articles, "events": args.articles * bench.EVENTS_PER_ARTICLE,
-                       "additional_duplicate_files": args.retained_copies, "rounds": args.rounds}
+                       "additional_duplicate_files": args.retained_copies, "rounds": args.rounds,
+                       "bound": args.bound, "rename_generic": args.rename_generic, "legacy": args.legacy_originals}
+    report["measurement_notes"] = (
+        "耗时不带探针，probe 单独运行。统计 Python os.stat/lstat（不含 DirEntry.stat 和系统内部调用）、"
+        "导航回执元数据查询、卡片构造及部分处理函数的调用次数。峰值内存含夹具生成。"
+    )
     report["environment"] = {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
                              "system": platform.system(), "architecture": platform.machine()}
     report["source_files_sha256"] = {
