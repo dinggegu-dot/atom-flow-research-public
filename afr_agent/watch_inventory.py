@@ -76,10 +76,15 @@ class Inventory:
                     unsupported=list(self.unsupported))
 
     @classmethod
-    def capture(cls, vault, options, binding, inputs, observed, collected, previous):
+    def capture(cls, options, binding, inputs, databases, observed, collected, previous, articles):
         if not observed.get("dirs"):
             return None
+        # 恢复数据库可能恰好落在本轮入队事务和快照记录之间。只复用仍在队列中的投放。
+        queued = {row["sha256"] for row in articles}
+        if any(sha not in queued for _, sha in observed["confirmed"].values()):
+            return None
         observed.setdefault("cursor", 0)
-        complete = not (collected["errors"] or collected["settling"] or collected["renamed"])
-        return cls(options, tuple(binding or ()), inputs, queue_files(vault), observed,
+        complete = not (observed.get("unstable") or collected["errors"] or collected["settling"]
+                        or collected["renamed"])
+        return cls(options, tuple(binding or ()), inputs, databases, observed,
                    tuple(collected["unsupported"]), complete, previous.cursor if previous else 0)

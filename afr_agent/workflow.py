@@ -1129,8 +1129,8 @@ def _watch_outputs(vault):
     # WAL 存在时数据库主文件时间可以保持不变。外部 retry/补录也必须唤醒。
     from . import fast_index
 
-    databases = (".afr/workflow.sqlite", ".afr/intake.sqlite", ".afr/columns.sqlite", *fast_index.OUTPUT_DATABASES)
-    return (_stamp(vault / fast_index.OUTPUTS_STAMP_PATH),
+    databases = (".afr/columns.sqlite", *fast_index.OUTPUT_DATABASES)
+    return (watch_inventory.queue_files(vault), _stamp(vault / fast_index.OUTPUTS_STAMP_PATH),
             *(_stamp(vault / (name + suffix)) for name in databases for suffix in ("", "-wal")))
 
 
@@ -1250,6 +1250,7 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     now = int(time.time())
     views_pending = False
     with contextlib.closing(database(vault)) as db:
+        generation = db.execute("PRAGMA data_version").fetchone()[0]
         with db:
             db.executemany("INSERT OR IGNORE INTO workflow (sha256,folder,admitted) VALUES (?,?,?)",
                            ((sha, folder, now) for sha, folder in admitted.items()))
@@ -1326,20 +1327,28 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
                 result["errors"].append({"file": "columns", "error": type(exc).__name__})
         wake = _next_work(db, jobs, approvals, runtime_config) if not _busy(jobs) else 0
+        external_write = db.execute("PRAGMA data_version").fetchone()[0] != generation
+    databases = watch_inventory.queue_files(vault)
+    result.update(status(vault))
+    outputs = _watch_outputs(vault)
+    if external_write or databases != outputs[0]:
+        return result
     if incremental:
         # 只有入队事务已提交后才复用本轮文件列表，中断重启会从原件重新核对。
         if scan_inputs == watch_inventory.context(vault, policy, legacy_db):
             jobs.inventory = watch_inventory.Inventory.capture(
-                vault, options, binding, scan_inputs, observed, collected, inventory,
+                options, binding, scan_inputs, databases, observed, collected, inventory, result["articles"],
             )
         jobs._settle_at = observed.get("settle_at")
-    result.update(status(vault))
+        if jobs.inventory is None:
+            return result
     # 扫描/调度期间若有新文件、热指令或许可变更，不能用本轮旧结果盖过变更。
-    if (wake > time.time() and not _busy(jobs) and observed.get("dirs") and not result["settling"]
+    if (wake > time.time() and not _busy(jobs) and observed.get("dirs") and not observed.get("unstable")
+            and not result["settling"]
             and not views_pending and not result["collected"] and not result["renamed"] and not result["errors"]
             and all(stamp[3] < started for stamp in observed["dirs"].values())
             and inputs == _watch_inputs(vault, policy, legacy_db)):
-        holder.idle = dict(observed, options=options, inputs=inputs, outputs=_watch_outputs(vault),
+        holder.idle = dict(observed, options=options, inputs=inputs, outputs=outputs,
                            cursor=observed.get("cursor", 0), wake=wake, result=dict(result))
     return result
 

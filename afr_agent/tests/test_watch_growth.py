@@ -89,6 +89,40 @@ class LiveInventoryTests(unittest.TestCase):
         model.assert_not_called()
         self.assertEqual({row["error"] for row in result["articles"]}, {"local_only"})
 
+    def test_restore_between_queue_commit_and_snapshot_capture_gets_repaired(self):
+        self.add(1)
+        normal = workflow._maybe_refresh_fast_outputs
+
+        def restore(vault, db, errors):
+            with closing(workflow.database(vault)) as other, other:
+                other.execute("DELETE FROM workflow")
+            return normal(vault, db, errors)
+
+        with patch.object(workflow, "_maybe_refresh_fast_outputs", side_effect=restore):
+            self.assertFalse(self.cycle()["articles"])
+        self.assertIsNone(self.jobs.inventory)
+        self.assertIsNone(self.jobs.idle)
+        self.assertEqual(len(self.cycle()["articles"]), 1)
+        self.assertEqual(len(self.cycle()["articles"]), 1)
+
+    def test_rollback_in_workflow_after_admission_with_same_inbox_is_not_cached(self):
+        self.add(1)
+        self.cycle()
+        self.cycle()
+        self.add(2)
+        normal = workflow.status
+
+        def restore(vault):
+            with closing(workflow.database(vault)) as other, other:
+                other.execute("DELETE FROM workflow WHERE rowid=1")
+            return normal(vault)
+
+        with patch.object(workflow, "status", side_effect=restore):
+            self.assertEqual(len(self.cycle()["articles"]), 1)
+        self.assertIsNone(self.jobs.inventory)
+        self.assertIsNone(self.jobs.idle)
+        self.assertEqual(len(self.cycle()["articles"]), 2)
+
     def test_changed_archive_is_preserved_and_a_failed_admission_is_rechecked(self):
         self.add(1)
         row, = self.cycle()["articles"]
@@ -113,6 +147,34 @@ class LiveInventoryTests(unittest.TestCase):
         path.write_text("原地修改，目录时间不一定变化。")
         added = sum(self.cycle()["collected"] for _ in range(3))
         self.assertEqual(added, 1)
+
+    def test_arrival_after_listing_before_directory_stat_is_not_lost(self):
+        for folder in (self.inbox, self.inbox / "内层"):
+            folder.mkdir(exist_ok=True)
+            target = folder / ("列表生成后" + folder.name + ".md")
+            identity = folder.stat().st_ino
+            enumerate_directory = os.scandir
+
+            class Entries(list):
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *_):
+                    pass
+
+            def arriving(fd):
+                with enumerate_directory(fd) as entries:
+                    result = Entries(entries)
+                if isinstance(fd, int) and os.fstat(fd).st_ino == identity and not target.exists():
+                    target.write_text(f"新到合成样本 {folder.name}")
+                return result
+
+            with self.subTest(folder=folder.name):
+                with patch.object(intake.os, "scandir", new=arriving):
+                    first = self.cycle()
+                self.assertTrue(target.exists())
+                self.assertEqual(first["collected"] + self.cycle()["collected"], 1)
+                self.assertEqual(self.cycle()["collected"], 0)
 
     def test_busy_cycle_does_not_sweep_or_launch_empty_knowledge_jobs(self):
         path = self.add(1)

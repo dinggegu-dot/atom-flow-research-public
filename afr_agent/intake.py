@@ -848,16 +848,49 @@ def open_inbox(inbox, expected):
 
 
 def open_inbox_files(inbox, fd, *, observations=None):
-    # 通过已经验证的目录描述符读取，路径在扫描期间换名也不会切换到新目录。
-    for parent, dirs, names, parent_fd in os.fwalk(".", dir_fd=fd):
-        directory = inbox / parent
+    """枚举前记录目录签名。列举期间新到的文件即使错过本轮，下轮也一定重新检查。"""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def walk(directory, parent):
+        before = _file_stamp(os.fstat(parent))
         if observations is not None:
-            observations["dirs"][directory] = _file_stamp(os.fstat(parent_fd))
-        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+            observations["dirs"][directory] = before
+        children, names = [], []
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                if entry.name.startswith(".") or entry.is_symlink():
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    children.append((entry.name, entry.inode()))
+                elif not entry.name.startswith("~$"):
+                    names.append(entry.name)
         for name in sorted(names):
-            if name.startswith((".", "~$")):
+            yield directory / name, parent
+        for name, inode in sorted(children):
+            try:
+                child = os.open(name, flags, dir_fd=parent)
+            except OSError as exc:
+                if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    raise
+                if observations is not None:
+                    observations["unstable"] = True
                 continue
-            yield directory / name, parent_fd
+            try:
+                if os.fstat(child).st_ino == inode:
+                    yield from walk(directory / name, child)
+                elif observations is not None:
+                    observations["unstable"] = True
+            finally:
+                os.close(child)
+        if observations is not None and _file_stamp(os.fstat(parent)) != before:
+            observations["unstable"] = True
+
+    # 日期命名和实际扫描会连续列举同一目录，独立描述符避免共享目录游标。
+    root = os.open(".", flags, dir_fd=fd)
+    try:
+        yield from walk(inbox, root)
+    finally:
+        os.close(root)
 
 
 def _rename_exclusive(source, target, dir_fd):
@@ -1016,8 +1049,9 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                     if observations is not None:
                         observations["files"].append((p, stamp))
                     target, modified_ns = targets.get(p, (None, None))
-                    if retained is not None and not target and p not in recheck and retained.get(p) == stamp:
-                        observations["confirmed"][p] = stamp
+                    prior = retained.get(p) if retained is not None else None
+                    if prior and not target and p not in recheck and prior[0] == stamp:
+                        observations["confirmed"][p] = prior
                         continue
                     ready_at = max(metadata.st_mtime, metadata.st_ctime) + settle_seconds
                     if time.time() < ready_at:
@@ -1078,7 +1112,7 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
             if retained is not None:
                 valid = {row["sha256"] for row in versions}
                 observations["confirmed"].update(
-                    (p, stamp) for p, (stamp, sha) in verified.items() if sha in valid
+                    (p, (stamp, sha)) for p, (stamp, sha) in verified.items() if sha in valid
                 )
             return dict(added=added,existing=skipped,errors=errors,pending=pending,settling=settling,renamed=renamed,
                         unsupported=unsupported,versions=versions,dates_recorded=dates_recorded)
