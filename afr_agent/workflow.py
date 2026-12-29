@@ -1239,6 +1239,16 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     if warning is not None:
         # 只冻结本地原文。待识别到获准投放目录后，再把仍在其中的版本纳入处理队列。
         return {**result, **status(vault), "warning": warning}
+    admitted = {row["sha256"]: row["folder"] for row in collected["versions"]}
+    if collected["added"]:
+        from . import presentation
+        for item in collected["added"]:
+            try:
+                presentation.write_fast_preview(vault, item["sha256"])
+            except Exception:
+                pass
+    # 预览会写入归属记录。日期检查只认此时的数据库，不能给稍后的外部写入背书。
+    checked_intake = watch_inventory.database_files(vault, "intake.sqlite") if incremental else None
     dates_checked = True
     if collected.get("dates_recorded") or external_dates:
         from . import knowledge
@@ -1255,14 +1265,6 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
                 jobs.date_inputs = ()
             result["errors"].append({"file": knowledge.OVERVIEW,
                                      "error": str(exc) if isinstance(exc, RequestError) else "local_io_failed"})
-    admitted = {row["sha256"]: row["folder"] for row in collected["versions"]}
-    if collected["added"]:
-        from . import presentation
-        for item in collected["added"]:
-            try:
-                presentation.write_fast_preview(vault, item["sha256"])
-            except Exception:
-                pass
     now = int(time.time())
     views_pending = False
     with contextlib.closing(database(vault)) as db:
@@ -1351,6 +1353,9 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     databases = watch_inventory.queue_files(vault)
     result.update(status(vault))
     outputs = _watch_outputs(vault)
+    if incremental and checked_intake != databases[0]:
+        jobs.date_inputs = ()
+        return result
     if external_write or databases != outputs[0]:
         return result
     if incremental:

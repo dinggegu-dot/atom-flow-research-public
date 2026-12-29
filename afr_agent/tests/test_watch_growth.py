@@ -341,6 +341,25 @@ class LiveInventoryTests(unittest.TestCase):
         self.assertEqual((result["settling"], result["collected"]), (1, 2))
         self.assertFalse(self.jobs.inventory.complete)
 
+    def test_listing_failure_retries_the_subtree_without_losing_the_sibling(self):
+        folder = self.inbox / "慢目录"
+        folder.mkdir()
+        (folder / "新内容.md").write_text("内层新稿")
+        self.add(9)
+        normal = os.scandir
+
+        def flaky(fd):
+            if isinstance(fd, int) and os.fstat(fd).st_ino == folder.stat().st_ino:
+                raise OSError("simulated EIO")
+            return normal(fd)
+
+        with patch.object(intake.os, "scandir", new=flaky):
+            first = self.cycle()
+        self.assertEqual(first["collected"], 1)
+        self.assertEqual(first["errors"], [dict(file="慢目录", error="directory_unreadable")])
+        self.assertEqual(self.cycle()["collected"], 1)
+        self.assertFalse(self.cycle()["errors"])
+
     def test_temporarily_inaccessible_subfolder_wakes_without_a_new_parent_entry(self):
         child = self.inbox / "暂不可读"
         child.mkdir()
@@ -453,6 +472,30 @@ class SourceDates(unittest.TestCase):
                 self.assertEqual(cycle()["collected"], 1)
                 self.assertEqual(publish.call_args.kwargs["selected"], {"k-test"})
                 self.assertEqual(publish.call_args.args[2]["topics"]["k-test"]["events"][0]["source_modified_ns"], 1)
+
+    def test_late_date_update_is_not_remembered_as_already_applied(self):
+        with workflow.WatchJobs() as jobs:
+            def cycle():
+                return workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
+
+            (self.inbox / "追加.md").write_text("首篇无关样本")
+            cycle()
+            cycle()
+            normal = workflow._maybe_refresh_fast_outputs
+
+            def restore(vault, db, errors):
+                with closing(storage.connect(self.vault / ".afr/intake.sqlite")) as other, other:
+                    other.execute("UPDATE source_times SET modified_ns=2 WHERE sha=?", (self.sha,))
+                return normal(vault, db, errors)
+
+            (self.inbox / "再次追加.md").write_text("又有一份独立样本")
+            with patch.object(workflow, "_maybe_refresh_fast_outputs", side_effect=restore):
+                cycle()
+            self.assertIsNone(jobs.idle)
+            with patch.object(knowledge, "_projections", return_value={}), \
+                    patch.object(knowledge, "_publish", return_value=[]) as publish:
+                self.assertEqual(cycle()["collected"], 0)
+                self.assertEqual(publish.call_args.args[2]["topics"]["k-test"]["events"][0]["source_modified_ns"], 2)
 
     def test_concurrent_writer_cannot_lose_dirty_mark(self):
         with (self.path.parent / "lock").open("a") as held:

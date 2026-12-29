@@ -427,24 +427,32 @@ def open_inbox_files(inbox, fd, *, observations=None, errors=None, delta=None, s
             observations["dirs"][directory] = before
         prior, current = delta.directory(directory, before) if delta is not None else ({}, None)
         children, names = [], []
-        with os.scandir(parent) as entries:
-            for entry in entries:
-                if entry.name.startswith("."):
-                    continue
-                selected = select_name is None or select_name(directory, entry.name)
-                if entry.is_symlink():
-                    continue
-                if entry.is_dir(follow_symlinks=False):
-                    children.append((entry.name, entry.inode()))
-                elif not entry.name.startswith("~$"):
-                    name = entry.name
-                    if not selected:
+        try:
+            with os.scandir(parent) as entries:
+                for entry in entries:
+                    if entry.name.startswith("."):
                         continue
-                    path = prior.get(name)
-                    if current is not None:
-                        current[name] = path if path is not None else directory / name
-                    if path is None or not delta.retained(entry, path):
-                        names.append(name)
+                    selected = select_name is None or select_name(directory, entry.name)
+                    if entry.is_symlink():
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        children.append((entry.name, entry.inode()))
+                    elif not entry.name.startswith("~$"):
+                        name = entry.name
+                        if not selected:
+                            continue
+                        path = prior.get(name)
+                        if current is not None:
+                            current[name] = path if path is not None else directory / name
+                        if path is None or not delta.retained(entry, path):
+                            names.append(name)
+        except OSError:
+            if errors is None:
+                raise
+            errors.append(dict(file=str(directory.relative_to(inbox)), error="directory_unreadable"))
+            if observations is not None:
+                observations["unstable"] = True
+            return
         for name in sorted(names):
             yield (current[name] if current is not None else directory / name), parent
         for name, inode in sorted(children):
@@ -631,12 +639,17 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                 observations.update(dirs={}, files=[], confirmed={}, excluded={})
                 observations.setdefault("dated_sources", set())
             dates_recorded = 0
-            targets = (dated_names(inbox, inbox_fd, previous=previous_scan, observations=observations)
-                       if rename_generic else {})
+            targets = {}
+            added, errors, skipped = [], [], 0
+            if rename_generic:
+                try:
+                    targets = dated_names(inbox, inbox_fd, previous=previous_scan, observations=observations)
+                except OSError:
+                    # 无法完整取得占位时只收录，不改名。下轮从目录重新判断。
+                    errors.append(dict(file=".", error="directory_unreadable"))
             known = _known_originals(conn, vault, moved, previous_scan, observations)
             retained = (previous_scan or {}).get("confirmed", {})
             excluded = (previous_scan or {}).get("excluded", {})
-            added, errors, skipped = [], [], 0
             renamed = 0
             present = {}
             verified = {}
