@@ -17,7 +17,10 @@ from .board_style import ROOT_COLOR, branch_color
 from .codex import measured, run_structured
 from .material_quality import reading_limits
 from .knowledge_access import quote_only, validation_events, visible_events
-from .evidence_quality import display_mismatch, excerpt as source_excerpt, fact_key, opposing_values, valid_date as _valid_date, whole_quote
+from .evidence_quality import (
+    conflicting_milestone, display_mismatch, excerpt as source_excerpt, fact_key,
+    opposing_values, valid_date as _valid_date, whole_quote,
+)
 from .intake import _file_stamp, digest, exclusive_json, inside, plain, source_bytes, source_day
 from .library import RequestError
 from .presentation import card_body, evidence_for
@@ -724,6 +727,10 @@ def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=N
                             or _normalized(prior_claim) == _normalized(event["claim"])
                             and fact_key(prior_claim) != fact_key(event["claim"])):
                         issues.append({"event_index": index, "reason": "conflicting_numeric_evidence"})
+                        removed = True
+                        continue
+                    if conflicting_milestone(target, event):
+                        issues.append({"event_index": index, "reason": "conflicting_milestone_evidence"})
                         removed = True
                         continue
                     origin = _normalized(event["origin"])

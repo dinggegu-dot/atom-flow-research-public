@@ -233,6 +233,35 @@ def _compatible_date(a, b):
     return a[:precision] == b[:precision]
 
 
+_MILESTONE = re.compile(r"投产|量产|交付|投运|上线|投用|完工|达产|落地|签约|获批|试点|试产|部署")
+_AT_EVENT = re.compile(r"\s*(?:已(?:经)?|才|方可|将|正式|首次|完成|开始|实现|进入|有望|预计|启动|批量|全面|\s){0,5}$")
+
+
+def _milestone(event):
+    text = event.get("claim", "").translate(_ASCII)
+    marks = list(_MILESTONE.finditer(text))
+    if len(marks) != 1:
+        return None
+    mark = marks[0]
+    prefix = text[:mark.start()]
+    clause = re.split(r"[。！？；]", prefix)[-1]
+    future = event.get("kind") == "预期" or bool(_PENDING.search(clause))
+    occurred = not future and bool(_COMPLETION.search(clause + mark[0]))
+    # 报告日、复核日不等于事件日。仅取直接修饰同一个动作的时间。
+    dates = [next(_dates(d[0])) for d in _DATES.finditer(clause) if _AT_EVENT.fullmatch(clause[d.end():])]
+    return mark[0], future, occurred, dates[0] if len(dates) == 1 else ()
+
+
+def conflicting_milestone(first, second):
+    """同一动作的相反状态、冲突日期不能当作佐证或转载。多动作句交独立校读。"""
+    left, right = _milestone(first), _milestone(second)
+    if not left or not right or left[0] != right[0]:
+        return False
+    if left[1] and right[2] or left[2] and right[1]:
+        return True
+    return bool(left[3] and right[3] and not _compatible_date(left[3], right[3]))
+
+
 def _wider_scope(judgment, headline):
     """预计与否不能改变样本范围。组内的「全部」也不必然指整个厂区。"""
     if not _LIMITED.search(judgment):

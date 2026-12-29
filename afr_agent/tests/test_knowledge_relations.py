@@ -209,6 +209,27 @@ class KnowledgeRelationTests(unittest.TestCase):
                              inspect=check_digest)
         self.assertEqual((result["added_events"], result["added_evidence_links"]), (0, 1))
 
+    def test_forecast_and_conflicting_dates_cannot_prove_a_completed_milestone(self):
+        first = self.article("甲厂一号线2026年6月已经量产。", "甲厂", stage="量产", date="2026-06")
+        result = self.update([first])
+        tid, = result["topic_ids"]
+        old, = result["event_ids"]
+        for claim, kind in (("独立调研组预计甲厂一号线2026年8月方可量产。", "预期"),
+                            ("独立调研组查证甲厂一号线2026年8月首次量产。", "事实"),
+                            ("独立调研组预计甲厂一号线今年方可量产。", "预期")):
+            proof = self.article(claim, "独立调研组", stage="量产", kind=kind, relation="佐证", related=old)
+            update = self.update([proof], topic=tid, previous=[first["sha256"]])
+            self.assertEqual((update["added_evidence_links"], update["deferred_topics"]), (0, 1))
+            self.assertEqual(update["deferred_reasons"][0]["reason"], "conflicting_milestone_evidence")
+        confirm = self.article("乙于2026年8月复查生产记录，确认甲厂一号线2026年6月12日已量产。", "乙",
+                               stage="量产", relation="佐证", related=old)
+        update = self.update([confirm], topic=tid, previous=[first["sha256"]])
+        self.assertEqual(update["added_evidence_links"], 1)
+        dispute = self.article("丙预计甲厂一号线2026年8月才量产。", "丙", stage="量产",
+                               kind="预期", relation="分歧", related=old)
+        update = self.update([dispute], topic=tid, previous=[first["sha256"]])
+        self.assertEqual((update["added_events"], update["deferred_topics"]), (1, 0))
+
     def test_batch_refs_stage_disagreement_and_explicit_correction_preserve_history(self):
         original = self.article("甲公司机器人项目预算获批十亿元。", "甲公司", ref="r-original")
         support = self.article("审计组独立核对机器人项目审批预算为十亿元。", "审计组",
