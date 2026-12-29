@@ -268,30 +268,38 @@ def _protected_entries(vault, result, ledger, mapping, topic_paths):
 
 
 def _receipt_line(vault, result):
-    batch = result.get("model_batch")
-    if not isinstance(batch, str) or not re.fullmatch(r"[a-f0-9]{64}", batch):
-        return "模型和 token 用量缺少回执"
-    checkpoint = result.get("model_checkpoint")
-    if not isinstance(checkpoint, str) or not re.fullmatch(r"[a-f0-9]{64}", checkpoint):
-        return "知识总结模型与 token 用量缺少可唯一对应的回执"
-    paths = [inside(vault, f"{knowledge.STATE}/{batch}-{checkpoint}-{stage}.json")
-             for stage in ("proposal", "review")]
-    try:
-        receipts = [json.loads(source_bytes(path)) for path in paths]
-    except FileNotFoundError:
-        return "知识总结模型与 token 用量缺少回执"
-    timings = [receipt.get("timing") if isinstance(receipt, dict) else None for receipt in receipts]
-    timings = [timing if isinstance(timing, dict) else {} for timing in timings]
+    parts = result.get("model_receipts", [result])
+    if not isinstance(parts, list) or not parts:
+        return "知识总结缺少模型回执"
+    timings = []
+    for part in parts:
+        if not isinstance(part, dict):
+            return "知识总结回执格式有误"
+        batch, checkpoint = part.get("model_batch"), part.get("model_checkpoint")
+        if not all(isinstance(v, str) and re.fullmatch(r"[a-f0-9]{64}", v) for v in (batch, checkpoint)):
+            return "知识总结缺少对应的模型回执"
+        for stage in ("proposal", "review"):
+            path = inside(vault, f"{knowledge.STATE}/{batch}-{checkpoint}-{stage}.json")
+            try:
+                receipt = json.loads(source_bytes(path))
+            except FileNotFoundError:
+                return "知识总结缺少对应的模型回执"
+            except (ValueError, OSError):
+                return "知识总结回执暂时无法读取"
+            timing = receipt.get("timing") if isinstance(receipt, dict) else None
+            timings.append(timing if isinstance(timing, dict) else {})
     durations = [timing.get("elapsed_ms") for timing in timings]
     elapsed = (_duration(0, sum(durations) / 1000)
                if all(type(item) is int and item >= 0 for item in durations) else "缺少计时回执")
-    models = {timing["model"] for timing in timings if timing.get("model")}
+    models = {name for timing in timings
+              for name in (timing.get("models") or [timing.get("model")]) if isinstance(name, str) and name}
     usages = [timing["usage"] if isinstance(timing.get("usage"), dict) else {} for timing in timings]
     total = "未取得用量"
     if all(type(u.get("input_tokens")) is int and type(u.get("output_tokens")) is int for u in usages):
         total = f"{sum(u['input_tokens'] + u['output_tokens'] for u in usages):,}（输入含缓存）"
     model = "、".join(sorted(models)) or "历史回执未记录实际模型"
-    return f"知识总结模型 · {model} · 两轮调用合计 {elapsed} · token {total}"
+    count = f"{len(parts)} 段" if len(parts) > 1 else ""
+    return f"知识总结模型 · {model} · {count}整理与校读共 {elapsed} · token {total}"
 
 
 def _categories(ledger, mapping):
