@@ -49,7 +49,26 @@ def _order_pdf_blocks(items, page_width):
     return ordered
 
 
-def _text_blocks(page, table_boxes):
+def _separate_footnote(line, tables):
+    """字框碰到表底时，提取器有时把实际基线在表外的脚注也接在末行数字后面。"""
+    x0, y0, x1, _ = line["bbox"]
+    spans = line["spans"]
+    if not spans:
+        return
+    baseline = min(span["origin"][1] for span in spans)
+    text = "".join(span["text"] for span in spans).strip()
+    for box, rows in tables:
+        if not (box[0] <= x0 < x1 <= box[2] and y0 < box[3] < baseline and rows):
+            continue
+        for i, cell in enumerate(rows[-1]):
+            if isinstance(cell, str):
+                body, newline, tail = cell.rpartition("\n")
+                if newline and body.strip() and tail.strip() == text:
+                    rows[-1][i] = body
+                    return
+
+
+def _text_blocks(page, table_boxes, tables):
     if not table_boxes:
         return page.get_text("blocks", sort=True)
     import pymupdf
@@ -64,6 +83,8 @@ def _text_blocks(page, table_boxes):
         lines = [line for line in block["lines"] if not _inside_any_bbox(line["bbox"], table_boxes)]
         if not lines:
             continue
+        for line in lines:
+            _separate_footnote(line, tables)
         text = "\n".join("".join(span["text"] for span in line["spans"]) for line in lines)
         x0, y0, x1, y1 = zip(*(line["bbox"] for line in lines))
         result.append((min(x0), min(y0), max(x1), max(y1), text, block.get("number"), 0))
@@ -79,7 +100,7 @@ def extract_pdf(data):
             raise RequestError("encrypted_pdf")
         for n, page in enumerate(doc, 1):
             page_items = []
-            table_boxes = []
+            table_boxes, table_rows = [], []
             find_tables = getattr(page, "find_tables", None)
             if callable(find_tables):
                 try:
@@ -91,17 +112,17 @@ def extract_pdf(data):
                     tables = ()
                 for index, table in enumerate(tables, 1):
                     try:
-                        md = table_text(table.extract())
+                        rows = [list(row) for row in table.extract()]
                         bbox = list(table.bbox)
                     except Exception:
-                        md = ""
-                    if not md or len(bbox) != 4:
+                        rows = []
+                    if not any(cell for row in rows for cell in row) or len(bbox) != 4:
                         gaps.append(f"第 {n} 页第 {index} 张表未能还原，请核对原件")
                         continue
                     table_boxes.append(bbox)
-                    page_items.append((*bbox, "table", md, {"page": n, "bbox": bbox}))
+                    table_rows.append((bbox, rows))
             try:
-                blocks = _text_blocks(page, table_boxes)
+                blocks = _text_blocks(page, table_boxes, table_rows)
             except Exception:
                 blocks = ()
                 if table_boxes:
@@ -113,6 +134,8 @@ def extract_pdf(data):
                     gaps.append(f"第 {n} 页未能区分表格与表注，请核对重复数字")
                 else:
                     gaps.append(f"第 {n} 页文字层提取失败，请核对原件")
+            for bbox, rows in table_rows:
+                page_items.append((*bbox, "table", table_text(rows), {"page": n, "bbox": bbox}))
             for b in blocks:
                 if b[6] != 0 or not b[4].strip():
                     continue
