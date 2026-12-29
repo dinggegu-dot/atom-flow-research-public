@@ -1,6 +1,7 @@
 """连续监听的投放目录快照。只减少本轮需要打开的文件，不提供任何授权。"""
 from dataclasses import dataclass
 import os
+import stat
 
 from . import intake, locations, reading_store
 from .inbox_delta import PROBE_COUNT
@@ -65,7 +66,17 @@ def context(vault, approvals, legacy_db):
 
 
 def database_files(vault, name):
-    return tuple(stamp(vault / ".afr" / (name + suffix)) for suffix in ("", "-wal"))
+    path = vault / ".afr" / name
+    main = stamp(path)
+    try:
+        info = os.stat(str(path) + "-wal", follow_symlinks=False)
+    except (FileNotFoundError, NotADirectoryError):
+        return main, None
+    # 只读连接也可能短暂创建空 WAL。它没有已提交页，不能因此丢弃整份投放清单。
+    # 非空 WAL 变空、换主库、写入新页及异常链接都仍然使快照失效。
+    if not info.st_size and stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+        return main, None
+    return main, intake._file_stamp(info)
 
 
 def date_revision(vault):

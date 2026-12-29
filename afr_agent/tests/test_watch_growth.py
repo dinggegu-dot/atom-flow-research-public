@@ -10,7 +10,7 @@ import time
 import unittest
 from unittest.mock import patch
 
-from afr_agent import anchor_views, intake, knowledge, storage, workflow
+from afr_agent import anchor_views, intake, knowledge, storage, watch_inventory, workflow
 from afr_agent.library import RequestError
 
 
@@ -512,6 +512,32 @@ class SourceDates(unittest.TestCase):
             with patch.object(knowledge, "refresh_views", side_effect=AssertionError):
                 cycle()
                 cycle()
+
+    def test_first_date_check_keeps_inbox_inventory_for_the_next_tick(self):
+        with workflow.WatchJobs() as jobs:
+            def cycle():
+                return workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
+
+            cycle()
+            (self.inbox / "追加.md").write_text("旧事件不变")
+            self.assertEqual(cycle()["collected"], 1)
+            self.assertIsNotNone(jobs.inventory)
+            # 旧版只读连接会留下长度为零的 WAL，不含新增页。
+            wal = self.vault / ".afr/intake.sqlite-wal"
+            wal.touch()
+            self.assertEqual(wal.stat().st_size, 0)
+            with patch.object(workflow, "scan", side_effect=AssertionError):
+                self.assertFalse(cycle()["collected"])
+            before = watch_inventory.queue_files(self.vault)
+            with closing(storage.connect(self.vault / ".afr/intake.sqlite")) as writer:
+                with writer:
+                    writer.execute("UPDATE source_times SET modified_ns=5 WHERE sha=?", (self.sha,))
+                self.assertGreater(wal.stat().st_size, 0)
+                self.assertNotEqual(watch_inventory.queue_files(self.vault), before)
+                with patch.object(knowledge, "_projections", return_value={}), \
+                        patch.object(knowledge, "_publish", return_value=[]) as publish:
+                    cycle()
+                    self.assertEqual(publish.call_args.args[2]["topics"]["k-test"]["events"][0]["source_modified_ns"], 5)
 
     def test_clock_observes_delete_and_reinsert_even_when_row_count_is_constant(self):
         with workflow.WatchJobs() as jobs:

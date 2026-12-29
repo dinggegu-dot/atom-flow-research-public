@@ -49,6 +49,7 @@ def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=Fa
     samples = defaultdict(list)
     counts = Counter()
     renames = 0
+    lost_snapshots = 0
     policy = fixture.root / "synthetic-approval.json"
     policy.touch(mode=0o600)
     policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": []}))
@@ -63,10 +64,12 @@ def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=Fa
         return dashboard.refresh_canvas(vault, **cache)
 
     def timed(label, fn=cycle, expected=0):
-        nonlocal renames
+        nonlocal renames, lost_snapshots
         start = time.perf_counter_ns()
         result = fn()
         elapsed = (time.perf_counter_ns() - start) / 1e6
+        if label in ("append", "after_append", "duplicate") and getattr(jobs, "inventory", False) is None:
+            lost_snapshots += 1
         if (result.get("errors") or result.get("warning") or result.get("protected_paths")
                 or result.get("settling") or result.get("collected", 0) != expected):
             raise RuntimeError(f"{label} 的工作流结果异常 {result!r}")
@@ -161,6 +164,7 @@ def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=Fa
         "latency_ms": {label: bench._stats(values) for label, values in samples.items()},
         "append_probe_calls": dict(counts),
         "confirmed_renames_including_probe": renames,
+        "lost_snapshots": lost_snapshots if hasattr(jobs, "inventory") else None,
         "workflow_before_dispatch": state,
         "peak_rss_mib_including_fixture": round(peak / (1024**2 if sys.platform == "darwin" else 1024), 2),
     }
@@ -200,7 +204,8 @@ def main():
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))
     counts = report["append_probe_calls"]
-    if args.check and (counts["_projections"] or counts["initial_state"] > 8 or counts["remember"] > 40
+    if args.check and (report["lost_snapshots"] or counts["_projections"]
+                       or counts["initial_state"] > 8 or counts["remember"] > 40
                        or counts["_signed_board"] > 8 or counts["publication_stats"] > 64
                        or counts["_text_node"] > max(150, (args.articles + args.rounds) // 8 + 40)):
         raise SystemExit("单篇追加触发了过量的历史工作，请核对探针计数。")

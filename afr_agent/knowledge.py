@@ -12,7 +12,7 @@ import sqlite3
 import sys
 import unicodedata
 
-from . import anchor_views, knowledge_hierarchy, locations, reading_canvas, runtime, semantic, storage
+from . import anchor_views, knowledge_hierarchy, locations, reading_canvas, reading_store, runtime, semantic, storage
 from .board_style import ROOT_COLOR, branch_color
 from .codex import measured, run_structured
 from .material_quality import reading_limits
@@ -1856,13 +1856,19 @@ class SourceDateIndex:
 
 def _source_time_updates(vault, topics):
     """先对比，不要为了发现没有日期变化而预排版整座资料库。"""
-    intake_db = inside(vault, ".afr/intake.sqlite")
-    if not topics or not intake_db.is_file():
+    if not topics:
         return []
-    with closing(storage.connect(intake_db, readonly=True)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_times'").fetchone():
+    with reading_store.reader(vault, ".afr/intake.sqlite") as db:
+        if db is None or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_times'").fetchone():
             return []
-        dates = dict(db.execute("SELECT sha, modified_ns FROM source_times"))
+        # 单个母题的增量发布只按主键取所需日期，避免读取其他所有材料。
+        identifiers = {event["sha256"] for topic in topics.values() for event in topic["events"]}
+        dates = {}
+        while identifiers:
+            batch = [identifiers.pop() for _ in range(min(len(identifiers), 500))]
+            marks = ",".join("?" for _ in batch)
+            dates.update(db.execute(f"SELECT sha, modified_ns FROM source_times WHERE sha IN ({marks})", batch))
     changes = []
     for identifier, topic in topics.items():
         for event in topic["events"]:
