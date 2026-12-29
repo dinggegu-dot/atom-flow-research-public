@@ -108,7 +108,16 @@ def read_record(vault, entry):
     return Article(sha, title, path.as_posix(), parts)
 
 
+def iter_articles(vault, entries=None):
+    """只读取指定位置的固定原文。空页不能回退成全库。"""
+    if entries is None:
+        entries = records(vault).values()
+    for entry in entries:
+        article = read_record(vault, entry)
+        if article is not None:
+            yield article
+
+
 def load(vault):
     """只读访问清单中的固定版本，标识绑定证据字节并可跨归档移动。"""
-    return {article.sha: article for entry in records(vault).values()
-            if (article := read_record(vault, entry)) is not None}
+    return {article.sha: article for article in iter_articles(vault)}

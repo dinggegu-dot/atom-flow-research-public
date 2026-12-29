@@ -1,6 +1,7 @@
 """通过 MCP stdio 入口向 Codex 或 Antigravity 暴露已获准的固定来源与知识总结。"""
 
 import argparse
+from bisect import insort
 import contextlib
 import json
 from itertools import islice
@@ -10,16 +11,16 @@ import sqlite3
 import sys
 from urllib.parse import quote
 
-from . import anchor_views, entities, fast_index, knowledge, legacy_mcp, locations, questions, runtime, semantic, storage
-from .intake import check_inbox_identity, inside
+from . import anchor_views, entities, fast_index, knowledge, legacy_mcp, locations, mcp_articles, questions, runtime, semantic, storage
+from .intake import inside
 from .knowledge_access import quote_only, visible_events
 from .library import RequestError
 from .presentation import evidence_for
-from .semantic import approved_versions, reviewed_plan
+from .semantic import reviewed_plan
 
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-SHA_PATTERN = r"[0-9a-f]{64}"
+SHA_PATTERN = mcp_articles.SHA_PATTERN
 SHA = {"type": "string", "pattern": f"^{SHA_PATTERN}$"}
 DISCUSSION_ID = {"type": "string", "pattern": r"^d-[0-9a-f]{32}$"}
 KNOWLEDGE_TOPIC_ID = {"type": "string", "pattern": r"^k-[0-9a-f]{24}$"}
@@ -52,7 +53,8 @@ def tool(name, description, properties, required, *, read_only=True):
 
 TOOLS = {
     spec["name"]: spec for spec in (
-        tool("list_articles", "列出当前会话获准使用的固定文章版本及其已校读的论述。", {}, []),
+        tool("list_articles", "分页列出获准版本及已校读论述。默认每页核验 50 份，有 next 时用其完整参数继续，版本变化从头重查。",
+             {"limit": LIMIT, "offset": OFFSET, "scope_revision": SHA}, []),
         tool("search_articles", "按关键词与中英文实体别名跨篇检索已获准研报。all/source 包含获准的迁移固定原文。",
              {"query": TEXT, "limit": LIMIT, "scope": ARTICLE_SEARCH_SCOPE}, ["query"]),
         tool("read_article", "分页读取获准固定原文。start 为从 1 开始的段号，offset 为段内字符位置；继续时使用 next。",
@@ -139,49 +141,13 @@ class ResearchTools:
         # 仅供一次策展使用，内容快照不含许可。独立 MCP 请求仍按调用时的文件读取。
         self._snapshot = knowledge_snapshot
 
-    def _finance_context_allowed(self):
-        """仅当命令行显式开启 --allow-finance-context 且 0600 策略显式授权时才开放金融反馈与行业快照。"""
-        if not self.allow_finance_context:
-            return False
-        if isinstance(self.approvals, semantic.WatchApprovals) or self.approvals is None:
-            return False
-        policy = semantic.read_approval_policy(self.approvals, destination=self.destination, mode=0o600)
-        return policy.get("allow_finance_context") is True
+    def _article_access(self):
+        return mcp_articles.current(self.vault, self.approvals, self.destination,
+                                    allow_signed=self.allow_signed, allow_new=self.allow_new,
+                                    allow_finance=self.allow_finance_context)
 
     def _authorized_versions(self):
-        """解析当前 MCP 会话获准访问的版本集合；动态模式需命令行参数与 0600 策略文件双重显式放行。"""
-        if (isinstance(self.approvals, semantic.WatchApprovals) or self.approvals is None
-                or not (self.allow_signed or self.allow_new)):
-            return approved_versions(self.approvals, destination=self.destination)
-        # 显式版本与动态许可必须来自同一次文件读取，避免拼接撤回前后的两个范围。
-        policy = semantic.read_approval_policy(self.approvals, destination=self.destination, mode=0o600)
-        if not policy:
-            return frozenset()
-        versions = set(semantic.approved_hashes(policy, "sha256"))
-        db_path = inside(self.vault, ".afr/workflow.sqlite")
-        if not db_path.is_file():
-            return frozenset(versions)
-        try:
-            with contextlib.closing(storage.connect(db_path, readonly=True)) as db:
-                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                if self.allow_signed and policy.get("allow_signed_articles") is True and "workflow" in tables:
-                    for (sha,) in db.execute("SELECT sha256 FROM workflow WHERE phase='ready'"):
-                        if isinstance(sha, str) and re.fullmatch(SHA_PATTERN, sha):
-                            versions.add(sha)
-                if self.allow_new and policy.get("allow_new_articles") is True and "automatic_admission" in tables:
-                    from . import workflow as wf
-                    state, historical = wf.read_baseline(inside(self.vault, ".afr/automatic-baseline.json"))
-                    inbox_path, _, inbox_inode = state["inbox"]
-                    check_inbox_identity(Path(inbox_path), state["inbox"])
-                    for (sha,) in db.execute(
-                        "SELECT sha256 FROM automatic_admission WHERE inbox_path=? AND inbox_inode=?",
-                        (inbox_path, inbox_inode),
-                    ):
-                        if isinstance(sha, str) and re.fullmatch(SHA_PATTERN, sha) and sha not in historical:
-                            versions.add(sha)
-        except (OSError, ValueError, sqlite3.Error, RequestError):
-            pass
-        return frozenset(versions)
+        return self._article_access().versions
 
     def _obsidian_uri(self, relative_path):
         return (
@@ -190,15 +156,6 @@ class ResearchTools:
             + "&file="
             + quote(relative_path, safe="")
         )
-
-    def _legacy_articles(self):
-        # 历史快照的读取授权仅用于文章工具，不加入问题、知识总结或写入的签发许可。
-        if not self.allow_signed or isinstance(self.approvals, semantic.WatchApprovals):
-            return None
-        policy = semantic.read_approval_policy(self.approvals, destination=self.destination, mode=0o600)
-        if policy.get("allow_signed_articles") is not True:
-            return None
-        return legacy_mcp.load(self.vault)
 
     def available_tools(self):
         return [spec for name, spec in TOOLS.items()
@@ -234,10 +191,11 @@ class ResearchTools:
             ]
         return result
 
-    def list_articles(self, versions):
+    def list_articles(self, access, args):
+        versions, legacy, cursor = access.page(self.vault, **args)
         articles = []
         unavailable = []
-        for sha in sorted(versions):
+        for sha in versions:
             try:
                 article = self.article_summary(sha)
             except DATA_ERRORS:
@@ -245,7 +203,11 @@ class ResearchTools:
             else:
                 if article is not None:
                     articles.append(article)
+        articles.extend({"sha256": item.sha, "title": item.title, "state": "legacy", "topics": []}
+                        for item in legacy)
         result = {"articles": articles}
+        if cursor is not None:
+            result["next"] = cursor
         if unavailable:
             result["unavailable"] = unavailable
         return result
@@ -260,7 +222,7 @@ class ResearchTools:
         topics = []
         state = "review_pending" if evidence["parts"] else "requires_ocr"
         try:
-            plan = reviewed_plan(self.vault, sha)
+            plan = reviewed_plan(self.vault, sha, source=(folder, evidence))
         except RequestError as exc:
             if str(exc) != "review_required":
                 raise
@@ -581,13 +543,19 @@ class ResearchTools:
                     break
         return matches
 
-    def search_articles(self, versions, query, limit=10, *, scope="all"):
+    def search_articles(self, access, query, limit=10, *, scope="all"):
         """按关键词与中英文实体别名跨篇检索已获准研报的标题、签发观点、卡片摘要与固定原文。"""
         groups = entities.query_groups(query)
         if not groups or not 1 <= limit <= 100 or scope not in ("all", "viewpoints", "cards", "source"):
             raise RequestError("invalid_request")
         ranked = []
-        for sha in sorted(versions):
+
+        def offer(score, sha, entry):
+            insort(ranked, (-score, sha, entry), key=lambda item: item[:2])
+            if len(ranked) > limit:
+                ranked.pop()
+
+        for sha in sorted(access.versions):
             try:
                 folder, evidence = evidence_for(self.vault, sha)
             except DATA_ERRORS:
@@ -599,10 +567,11 @@ class ResearchTools:
             title_folded = title.casefold()
             title_hit = entities.matches_query(title_folded, groups)
             plan = None
-            try:
-                plan = reviewed_plan(self.vault, sha, source=(folder, evidence))
-            except RequestError:
-                plan = None
+            if scope != "source":
+                try:
+                    plan = reviewed_plan(self.vault, sha, source=(folder, evidence))
+                except RequestError:
+                    plan = None
 
             matched_vps = []
             matched_cards = []
@@ -663,10 +632,11 @@ class ResearchTools:
                 entry["matched_cards"] = matched_cards
             if matched_parts:
                 entry["matched_sources"] = matched_parts
-            ranked.append((-score, sha, entry))
+            offer(score, sha, entry)
 
-        legacy = (self._legacy_articles() or {}) if scope in ("all", "source") else {}
-        for article in legacy.values():
+        searched = len(access.versions)
+        for article in access.legacy(self.vault) if scope in ("all", "source") else ():
+            searched += 1
             sources = self._match_sources(article.parts, article.path, groups)
             title_hit = entities.matches_query(article.title.casefold(), groups)
             if not (title_hit or sources):
@@ -676,13 +646,13 @@ class ResearchTools:
                      "obsidian_uri": self._obsidian_uri(article.path)}
             if sources:
                 entry["matched_sources"] = sources
-            ranked.append((-(4 * title_hit + len(sources)), article.sha, entry))
-        ranked.sort(key=lambda item: (item[0], item[1]))
-        return {"hits": [item[2] for item in ranked[:limit]], "searched_articles": len(versions) + len(legacy)}
+            offer(4 * title_hit + len(sources), article.sha, entry)
+        return {"hits": [item[2] for item in ranked], "searched_articles": searched}
 
-    def get_workflow_status(self, versions):
+    def get_workflow_status(self, access):
         """返回脱敏的 AFR 处理进度与知识策展状态计数（不泄漏未授权文件名或内容）。"""
         from . import dashboard
+        versions = access.versions
         workflow_counts = {}
         batch_counts = {}
         db_path = inside(self.vault, ".afr/workflow.sqlite")
@@ -710,37 +680,31 @@ class ResearchTools:
             "knowledge_batches": batch_counts,
             "active_curator": curator_detail or "空闲",
         }
-        legacy = self._legacy_articles()
-        if legacy is not None:
-            result["legacy_articles"] = len(legacy)
-            result["authorized_articles"] += len(legacy)
+        if access.allow_legacy:
+            result["legacy_articles"] = sum(1 for _ in access.legacy(self.vault))
+            result["authorized_articles"] += result["legacy_articles"]
         return result
 
     def call(self, name, args):
         if name not in TOOLS:
             raise RequestError("unknown_tool")
         validate_arguments(TOOLS[name]["inputSchema"], args)
-        versions = self._authorized_versions()
+        access = self._article_access()
+        versions = access.versions
         if name == "list_articles":
-            result = self.list_articles(versions)
-            legacy = self._legacy_articles() or {}
-            result["articles"].extend(
-                {"sha256": article.sha, "title": article.title, "state": "legacy", "topics": []}
-                for article in legacy.values()
-            )
-            return result
+            return self.list_articles(access, args)
         if name == "search_articles":
-            return self.search_articles(versions, args["query"], args.get("limit", 10),
+            return self.search_articles(access, args["query"], args.get("limit", 10),
                                         scope=args.get("scope", "all"))
         if name == "get_workflow_status":
-            return self.get_workflow_status(versions)
+            return self.get_workflow_status(access)
         if name == "build_research_pack":
-            fin_allowed = self._finance_context_allowed()
+            fin_allowed = access.allow_finance
             return fast_index.build_research_pack(
                 self.vault,
                 versions,
                 args["query"],
-                legacy_articles=self._legacy_articles(),
+                legacy_articles=legacy_mcp.load(self.vault) if access.allow_legacy else None,
                 category=args.get("category"),
                 limit_topics=min(args.get("limit_topics", 6), 30),
                 limit_articles=min(args.get("limit_articles", 8), 30),
@@ -803,7 +767,9 @@ class ResearchTools:
         if name in ("read_article", "read_topic"):
             sha = args["article_sha"]
             if sha not in versions:
-                article = (self._legacy_articles() or {}).get(sha) if name == "read_article" else None
+                article = None
+                if name == "read_article":
+                    article = next((item for item in access.legacy(self.vault) if item.sha == sha), None)
                 if article is None:
                     raise RequestError("local_only")
                 parts = [{"text": text, "locator": {"kind": "markdown", "anchor": f"^e{number}"}}
