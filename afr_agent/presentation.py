@@ -4,15 +4,16 @@ import colorsys
 import contextlib
 import fcntl
 import math
+from itertools import islice
 import sqlite3
 import json
 from pathlib import Path
 import re
 import unicodedata
 
-from . import locations, storage
+from . import locations, material_quality, reading_store, storage
 from .board_style import ROOT_COLOR, branch_color as pastel_branch_color
-from .intake import digest, inside, plain, exclusive_json, source_bytes
+from .intake import _file_stamp, digest, inside, plain, exclusive_json, source_bytes, source_digest
 from .library import RequestError
 
 ARCHIVE_BOARD_LAYOUT = "archive_columns_v1"
@@ -300,7 +301,7 @@ def evidence_for(vault, identifier, *, mapping=None):
         fixed = normalized.encode()
     if digest(fixed) != row[2]:
         raise RequestError("evidence_changed")
-    if digest(source_bytes(inside(vault, actual + "/原件"+evidence["suffix"]))) != identifier:
+    if source_digest(inside(vault, actual + "/原件" + evidence["suffix"])) != identifier:
         raise RequestError("evidence_changed")
     return path,evidence
 
@@ -458,8 +459,6 @@ def write_fast_preview(vault, identifier):
     if (folder / "文章白板.canvas").exists() or (folder / "完整阅读.md").exists():
         return None
     parts = evidence.get("parts") or []
-    if not parts:
-        return None
     rel_folder = folder.relative_to(vault).as_posix()
     title = evidence.get("title") or folder.name
     body_sample = "\n".join(str(p.get("text") or "") for p in parts[:25])
@@ -472,40 +471,49 @@ def write_fast_preview(vault, identifier):
     genre_label = genre_labels.get(genre_info.get("genre"), "研究材料")
     matched_sector = entities.match_chain_node(f"{title} {body_sample[:3000]}")
     companies = entities.extract_company_claims(body_sample[:8000], limit=6)
-    headings = [
+    headings = list(islice((
         (idx, re.sub(r"^#{1,6}\s+", "", str(p.get("text") or "")).strip())
         for idx, p in enumerate(parts, 1)
         if p.get("kind") in {"heading", "title"} and str(p.get("text") or "").strip()
-    ][:12]
-    leads = [
+    ), 12))
+    leads = list(islice((
         (idx, " ".join(str(p.get("text") or "").split())[:220])
         for idx, p in enumerate(parts, 1)
         if p.get("kind") != "heading" and len(str(p.get("text") or "").strip()) >= 18
-    ][:5]
+    ), 5))
 
     lines = [
         f"# {plain(title)}（快速预览）",
         "",
         "> [!WARNING] 快速预览（未校读草稿 · 不会进入正式知识账本）",
-        "> 本文正在后台进行独立校读与结构化萃取；签发完成后将自动升级为正式《文章白板》与《完整阅读》并移除本预览页。",
+        "> 这是本机提取的文字。研读和校读进度见阅读首页。签发后会保留你改写过的预览。",
         "",
-        f"- **体裁识别**：{plain(genre_label)} · 共 {len(parts)} 段固定原文",
-        f"- **原文入口**：[[{rel_folder}/固定原文.md|查看固定原文]] · [[{rel_folder}/原件{evidence.get('suffix', '')}|打开原件]]",
+        f"- {plain(genre_label)} · 共 {len(parts)} 段固定原文" if parts else "- 未提取到正文，请核对原件或补充可搜索的文字版。",
+        f"- [[{rel_folder}/固定原文.md|查看固定原文]] · [[{rel_folder}/原件{evidence.get('suffix', '')}|打开原件]]",
     ]
+    notices = material_quality.warnings(evidence)
+    if notices:
+        lines.extend(["", f"## 需要核对的内容（{len(notices)} 项）", ""])
+        for notice in notices[:8]:
+            lines.append(f"- {plain(notice)}")
+        if len(notices) > 8:
+            lines.append(f"- [[{rel_folder}/固定原文.md|查看全部读取缺口]]")
+    if matched_sector or companies:
+        lines.extend(["", "## 初步识别", ""])
     if matched_sector:
-        lines.append(f"- **初步匹配产业链**：{plain(matched_sector)}")
+        lines.append(f"- 产业链匹配为{plain(matched_sector)}")
     if companies:
         comp_str = "、".join(
             f"{plain(c['company'])}（{c['ts_code']}）" if c.get("ts_code") else plain(c["company"])
             for c in companies
         )
-        lines.append(f"- **识别 A 股关联实体**：{comp_str}")
+        lines.append(f"- 可能涉及的 A 股公司有{comp_str}")
     if headings:
         lines.extend(["", "## 文档结构速览", ""])
         for idx, h in headings:
             lines.append(f"- [[{rel_folder}/固定原文.md#^e{idx}|{plain(h[:90])}]]")
     if leads:
-        lines.extend(["", "## 核心段落摘录", ""])
+        lines.extend(["", "## 开头段落摘录", ""])
         for idx, snippet in leads:
             lines.append(f"- {plain(snippet)} · [[{rel_folder}/固定原文.md#^e{idx}|第 {idx} 段]]")
 
@@ -515,7 +523,34 @@ def write_fast_preview(vault, identifier):
         storage.write_projection(target, None, content)
     except (OSError, RequestError):
         return None
+    # 只有本次成功创建的文件才登记字节摘要。写回失败时，签发阶段按未知归属保留。
+    try:
+        path = reading_store.local_path(vault, ".afr/intake.sqlite")
+        with contextlib.closing(storage.connect(path)) as db, db:
+            material_quality.mark_preview(db, identifier, digest(content))
+    except (OSError, RequestError, sqlite3.Error):
+        pass
     return target.relative_to(vault).as_posix()
+
+
+def _retire_preview(vault, folder, identifier):
+    """未知归属、手写增补或签发时正被保存的草稿原样保留。"""
+    target = folder / PREVIEW_FILENAME
+    try:
+        before = _file_stamp(target.lstat())
+        with reading_store.reader(vault, ".afr/intake.sqlite") as db:
+            if db is None:
+                return
+            row = db.execute("SELECT preview_digest FROM material_quality WHERE sha=?", (identifier,)).fetchone()
+        if row and row[0] and source_digest(target) == row[0] and before == _file_stamp(target.lstat()):
+            target.unlink()
+        else:
+            path = reading_store.local_path(vault, ".afr/intake.sqlite")
+            with contextlib.closing(storage.connect(path)) as db, db:
+                db.execute("UPDATE material_quality SET preview_protected=1 WHERE sha=?", (identifier,))
+    except (OSError, RequestError, sqlite3.Error):
+        # 草稿缺失、旧库没有归属记录或无法确认时，仍以已落盘的签发为准。
+        return
 
 
 def _publish_reviewed(vault, identifier):
@@ -589,10 +624,6 @@ def _publish_reviewed(vault, identifier):
         exclusive_json(receipt(vault, identifier, "publication"),
                        {"sha256": identifier, "plan_sha256": plan["plan_sha256"], "state": "published"})
         handoff_publication(vault, identifier, evidence, plan, proof)
-        # 正式签发后原子清理快速预览草稿
-        try:
-            (folder / PREVIEW_FILENAME).unlink(missing_ok=True)
-        except OSError:
-            pass
+        _retire_preview(vault, folder, identifier)
     return {"sha256": identifier, "state": "published", "review": "human_approved" if plan.get("human_approved") else "passed",
             "board": canvas.relative_to(vault).as_posix(), "topics": len(groups)}

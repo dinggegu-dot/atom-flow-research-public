@@ -23,7 +23,7 @@ from zoneinfo import ZoneInfo
 
 from .library import RequestError
 from .filing import classify_article, is_generic_title
-from . import locations, storage
+from . import locations, material_quality, storage
 
 SUPPORTED = {".docx", ".pdf", ".md", ".txt", ".html", ".htm", ".pptx"}
 MAX_BYTES = 100 * 1024 * 1024
@@ -733,6 +733,7 @@ def publish_first(conn, vault, path, data, sha, legacy, receipt, moved):
     encoded = outputs["证据索引.json"]
     conn.execute("INSERT OR IGNORE INTO receipts VALUES(?,?,?,?,?)",
                  (sha, zlib.compress(encoded), digest(encoded), digest(reading), bool(evidence["parts"])))
+    material_quality.record(conn, evidence)
     return relative
 
 
@@ -1001,6 +1002,7 @@ def rename_dated(path, target, sha, modified_ns, dir_fd):
 
 
 def _create_schema(conn):
+    material_quality.initialize(conn)
     conn.execute("CREATE TABLE IF NOT EXISTS seen (path TEXT PRIMARY KEY, stamp TEXT, sha TEXT, folder TEXT)")
     conn.execute("CREATE TABLE IF NOT EXISTS articles (sha TEXT PRIMARY KEY, folder TEXT NOT NULL)")
     conn.execute("CREATE TABLE IF NOT EXISTS receipts (sha TEXT PRIMARY KEY, payload BLOB NOT NULL, evidence TEXT, reading TEXT, readable INTEGER)")
@@ -1120,9 +1122,17 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                         if target and rename_dated(p, target, sha, modified_ns, parent_fd):
                             renamed += 1
                         continue
-                    row=conn.execute("SELECT folder FROM articles WHERE sha=?",(sha,)).fetchone()
-                    receipt = conn.execute("SELECT payload,evidence,reading FROM receipts WHERE sha=?", (sha,)).fetchone()
-                    if row and initial_state(conn,vault,sha,row[0],receipt,moved) == "ready":
+                    row = conn.execute("SELECT folder FROM articles WHERE sha=?", (sha,)).fetchone()
+                    # 平时只读取小型摘要。旧回执在首次核验后补齐统计，无需迁移或重编段号。
+                    receipt = conn.execute(
+                        "SELECT CASE WHEN q.sha IS NULL OR ? THEN r.payload END,r.evidence,r.reading "
+                        "FROM receipts r LEFT JOIN material_quality q ON q.sha=r.sha WHERE r.sha=?",
+                        (bool(moved), sha),
+                    ).fetchone()
+                    if row and initial_state(conn, vault, sha, row[0], receipt, moved) == "ready":
+                        if receipt[0] is not None and not conn.execute(
+                                "SELECT 1 FROM material_quality WHERE sha=?", (sha,)).fetchone():
+                            material_quality.record(conn, json.loads(zlib.decompress(receipt[0])))
                         present[sha] = None
                         verified[p] = (stamp, sha)
                         check_inbox_identity(inbox, expected_inbox)
@@ -1134,6 +1144,9 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                         if digest(data) != sha:
                             raise RequestError("file_in_progress")
                     check_inbox_identity(inbox, expected_inbox)
+                    if receipt and receipt[0] is None:
+                        receipt = conn.execute("SELECT payload,evidence,reading FROM receipts WHERE sha=?",
+                                               (sha,)).fetchone()
                     t=time.monotonic()
                     folder=publish_first(conn,vault,p,data,sha,legacy,receipt,moved)
                     conn.execute("INSERT OR IGNORE INTO articles VALUES(?,?)",(sha,folder))

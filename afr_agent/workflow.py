@@ -13,7 +13,7 @@ import tempfile
 from threading import Event, local
 import time
 
-from . import entities, intake, locations, runtime, semantic, storage, watch_inventory
+from . import entities, intake, locations, reading_store, runtime, semantic, storage, watch_inventory
 from .watch_inventory import stamp as _stamp
 from .intake import (SUPPORTED, InboxChanged, check_inbox_identity, check_intake_roots,
                      exclusive_json, inbox_files, inbox_identity, inside, library_originals,
@@ -49,7 +49,7 @@ KNOWLEDGE_MAX_WAIT_SECONDS = 120
 KNOWLEDGE_CURATOR_WAIT_SECONDS = 30
 KNOWLEDGE_FINAL_REVIEW_GRACE_SECONDS = 5
 KNOWLEDGE_MODES = ("curator", "batch")
-ARTICLE_NEEDS_RETRY = frozenset({"review_requires_human"})
+ARTICLE_NEEDS_RETRY = frozenset({"review_requires_human", "requires_ocr", "oversized_unit"})
 
 
 def resolve_article_workers(value=None):
@@ -139,7 +139,11 @@ def _create_schema(db):
 
 
 def status(vault):
-    with contextlib.closing(database(vault)) as db:
+    """完整状态沿用现有字段。查看空库或旧库时不创建数据库或迁移表。"""
+    with reading_store.reader(vault, ".afr/workflow.sqlite") as db:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} if db else set()
+        if "workflow" not in tables:
+            return {"articles": [], "cross_article_review": None, "knowledge_summary": None}
         articles = [
             dict(row) for row in db.execute(
                 "SELECT sha256,folder,admitted,phase,error,attempts,next_at,question_count,deferred "
@@ -147,8 +151,10 @@ def status(vault):
             )
         ]
         columns = "state,error,attempts,result"
-        review = db.execute(f"SELECT {columns} FROM cross_article_review ORDER BY rowid DESC LIMIT 1").fetchone()
-        knowledge = db.execute(f"SELECT {columns} FROM knowledge_batches ORDER BY rowid DESC LIMIT 1").fetchone()
+        review = (db.execute(f"SELECT {columns} FROM cross_article_review ORDER BY rowid DESC LIMIT 1").fetchone()
+                  if "cross_article_review" in tables else None)
+        knowledge = (db.execute(f"SELECT {columns} FROM knowledge_batches ORDER BY rowid DESC LIMIT 1").fetchone()
+                     if "knowledge_batches" in tables else None)
     mapping = locations.load(vault)
     for row in articles:
         row["folder"] = locations.resolve(row["folder"], mapping)
@@ -1264,6 +1270,10 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
         with db:
             db.executemany("INSERT OR IGNORE INTO workflow (sha256,folder,admitted) VALUES (?,?,?)",
                            ((sha, folder, now) for sha, folder in admitted.items()))
+            # 空扫描件不能通过重试得到新文字。标记后停止调度，不占用研读或知识等待名额。
+            db.executemany("""UPDATE workflow SET error='requires_ocr',next_at=0
+                                WHERE sha256=? AND phase!='ready' AND (error IS NULL OR error='local_only')""",
+                           ((row["sha256"],) for row in collected["versions"] if row.get("readable") is False))
             if binding is not None:
                 # 设备号可由 rebind 更新。只延续同一路径、同一目录 inode 的入队记录。
                 inbox_path, _, inbox_inode = binding

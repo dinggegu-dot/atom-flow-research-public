@@ -35,6 +35,8 @@ ERRORS = {
     "antigravity_crashed": "Antigravity 进程异常退出",
     "invalid_antigravity_output": "Antigravity 返回格式无效",
     "antigravity_failed": "Antigravity 调用失败",
+    "requires_ocr": "没有可读正文，请核对原件或补充文字版",
+    "oversized_unit": "历史固定段超过研读长度，请核对原文",
     "review_requires_human": "校读后仍有内容需要判断",
     "knowledge_concurrent_conflict": "知识策展并发冲突，正在自动重合并",
     "local_io_failed": "读写失败",
@@ -501,8 +503,10 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
             at = signed if signed is not None else indexed
             visible_times.append(at)
             indexed_times.append(indexed)
+            preview = f"{folder}/快速预览.md"
+            retained = f" · [[{preview}|保留的预览]]" if inside(vault, preview).is_file() else ""
             readable.append((at or 0, f"- [[{board}|{_alias(name)}]]" + (f" · {_clock(at)}可读" if at else "")
-                             + (" · 资料档案索引待更新" if not row["indexed"] else "")))
+                             + (" · 资料档案索引待更新" if not row["indexed"] else "") + retained))
         elif row["phase"] == "ready":
             status = "已签发，白板文件待核对"
             blocked += 1
@@ -546,7 +550,7 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
     elif not articles and not posted:
         label = "将资料放入投放目录，收录后可在这里打开原文。"
     elif local_only and local_only == len(articles):
-        label = "原文已保存在本机。当前未授权研读，可先打开快速预览。"
+        label = "原文已保存在本机。当前未授权研读，可先从资料档案打开原文。"
     elif newer or not posted:
         label = "等待可总结的签发材料"
     else:
