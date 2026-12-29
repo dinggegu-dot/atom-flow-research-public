@@ -1172,6 +1172,19 @@ def _event_links(event, mapping):
     return " · ".join(links)
 
 
+def same_passage_quotes(event):
+    """同一主张的补充引句仍属同一段，不计作额外的独立材料。"""
+    seen = {event.get("quote")}
+    for item in event.get("additional_quotes", ()):
+        quote = item.get("quote")
+        if quote and quote not in seen:
+            seen.add(quote)
+            origin = item.get("origin")
+            label = f"同段补充（{plain(origin)}）" if origin and origin != event.get("origin") else "同段补充"
+            yield f"> {label}　{plain(quote)}"
+            yield ""
+
+
 def _source_label(event):
     modified_ns = event.get("source_modified_ns")
     if modified_ns is None:
@@ -1494,7 +1507,7 @@ def _render_topic(identifier, topic, mapping, topic_paths=None, *, vault=None, s
         links = _event_links(event, mapping)
         link = f"[[{paths[identifier]}|{heading}]]"
         lines.extend(["", f"### {link}", "", label, "", *[part for detail in details for part in (detail, "")],
-                      f"> {plain(event['quote'])}", "",
+                      f"> {plain(event['quote'])}", "", *same_passage_quotes(event),
                       f"- {plain(event['article_title'])} · {links}",
                       f"- 来源发表 {plain(event['published_at'] or '未知')} · "
                       f"收录 {plain(event['admitted_at'] or '未知')} · 知识更新 {plain(event['recorded_at'])}"])

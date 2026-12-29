@@ -262,6 +262,7 @@ def _render_event_block(event, mapping, *, knowledge_mod, topic_note_path, repla
     lines.extend([
         f"> {plain(event['quote'])}",
         "",
+        *knowledge_mod.same_passage_quotes(event),
         f"- {plain(event['article_title'])} · {links}",
         f"- 来源发表 {plain(event.get('published_at') or '未知')} · "
         f"收录 {plain(event.get('admitted_at') or '未知')} · 知识更新 {plain(event.get('recorded_at') or '未知')}",
@@ -397,6 +398,17 @@ def _card_height_for_text(text, width=524):
     return max(220, height + 22)
 
 
+def evidence_navigation(event, note_path, mapping):
+    """一份附件可直接回到原段，多份则进入已逐一列出处的母题笔记。"""
+    for relation in ("佐证", "转载"):
+        proofs = [item for item in event.get("evidence_links", ()) if item.get("relation") == relation]
+        if not proofs:
+            continue
+        target = (locations.resolve(proofs[0]["source_path"], mapping) if len(proofs) == 1
+                  else f"{note_path}#^{event['id']}")
+        yield f"[[{target}|+{len(proofs)} 份{relation}]]"
+
+
 def _event_card_text(event, note_path, vault, mapping, arg_dir_cache, fixed_cache, *, knowledge_mod):
     """按四段式“主张—凭据—边界—直连”语法生成白板事件卡片文本。"""
     ev_id = event["id"]
@@ -496,9 +508,7 @@ def _event_card_text(event, note_path, vault, mapping, arg_dir_cache, fixed_cach
         nav_links.append(f"[[{note_path}#^{related_id}|{rel_lbl}]]")
     elif event.get("supersedes"):
         nav_links.append(f"[[{note_path}#^{event['supersedes']}|🔄 被修订记录]]")
-    extra_links = event.get("evidence_links") or ()
-    if extra_links:
-        nav_links.append(f"+{len(extra_links)} 份佐证")
+    nav_links.extend(evidence_navigation(event, note_path, mapping))
     blocks.append(" · ".join(nav_links))
 
     return "\n\n".join(blocks)
@@ -1310,31 +1320,38 @@ def sync_article_backlinks(vault, state, *, mapping=None, knowledge_mod, selecte
     mapping = locations.load(vault) if mapping is None else mapping
     path_map = topic_path_map(topics, knowledge_mod=knowledge_mod)
 
-    # 按文章白板收集其沉淀的全部母题记录
-    by_board = defaultdict(lambda: defaultdict(lambda: {"events": 0, "dispute": False, "exts": [], "latest": ""}))
+    # 附在旧判断下的独立佐证和转载也要有返回入口，但不能增加事件数。
+    def association():
+        return {"events": 0, "proofs": set(), "relations": set(), "dispute": False,
+                "exts": [], "latest": ""}
+
+    by_board = defaultdict(lambda: defaultdict(association))
     touched_boards = set()
     for tid, topic in topics.items():
         is_sel = selected is None or tid in selected
         obs = is_observation(topic)
         for ev in topic.get("events") or ():
-            src = locations.resolve(ev.get("card_path") or ev.get("source_path") or "", mapping).partition("#")[0]
-            if not src:
-                continue
-            art_folder = PurePosixPath(src).parent.as_posix()
-            board_rel = f"{art_folder}/文章白板.canvas"
-            if is_sel:
-                touched_boards.add(board_rel)
-            entry = by_board[board_rel][tid]
-            entry["events"] += 1
-            entry["obs"] = obs
-            if ev.get("relation") in DISPUTE_RELATIONS or ev.get("kind") in DISPUTE_KINDS:
-                entry["dispute"] = True
-            ext_lbl = (ev.get("extension_label") or "").strip()
-            if ext_lbl and ext_lbl not in entry["exts"]:
-                entry["exts"].append(ext_lbl)
-            ev_day = _event_day_iso(ev)
-            if ev_day > entry["latest"]:
-                entry["latest"] = ev_day
+            for source in (ev, *ev.get("evidence_links", ())):
+                path = source.get("card_path") or source.get("source_path")
+                if not path:
+                    continue
+                src = locations.resolve(path, mapping).partition("#")[0]
+                board_rel = f"{PurePosixPath(src).parent.as_posix()}/文章白板.canvas"
+                if is_sel:
+                    touched_boards.add(board_rel)
+                entry = by_board[board_rel][tid]
+                entry["obs"] = obs
+                if source is ev:
+                    entry["events"] += 1
+                    if ev.get("relation") in DISPUTE_RELATIONS or ev.get("kind") in DISPUTE_KINDS:
+                        entry["dispute"] = True
+                else:
+                    entry["proofs"].add(ev["id"])
+                    entry["relations"].add(source["relation"])
+                ext_lbl = (ev.get("extension_label") or "").strip()
+                if ext_lbl and ext_lbl not in entry["exts"]:
+                    entry["exts"].append(ext_lbl)
+                entry["latest"] = max(entry["latest"], _event_day_iso(ev))
 
     manifest_path = inside(vault, BACKLINKS_MANIFEST)
     try:
@@ -1349,6 +1366,9 @@ def sync_article_backlinks(vault, state, *, mapping=None, knowledge_mod, selecte
     if selected is None:
         targets = sorted(set(by_board) | set(manifest))
     else:
+        # 定向重排也要清理已从本母题撤掉的旧附件入口。
+        touched_boards.update(board for board, saved in manifest.items()
+                              if isinstance(saved, dict) and set(saved.get("proof_topics", ())).intersection(selected))
         targets = sorted(touched_boards)
 
     protected = []
@@ -1400,17 +1420,23 @@ def sync_article_backlinks(vault, state, *, mapping=None, knowledge_mod, selecte
         for tid, info in ranked[:8]:
             topic = topics[tid]
             stitle = plain(short_title(topic, knowledge_mod=knowledge_mod))
+            badges = [f"{info['events']} 条"] if info["events"] else []
+            if info["dispute"]:
+                badges.append("⚡分歧/更正")
+            if info["exts"]:
+                badges.append(f"🌱 {plain(info['exts'][0])}")
+            for relation, label in (("佐证", "独立佐证"), ("转载", "转载来源")):
+                if relation in info["relations"]:
+                    badges.append(label)
+            proof = next(iter(info["proofs"])) if len(info["proofs"]) == 1 else ""
+            target = f"#^{proof}" if proof else ""
             if info["obs"]:
-                item_lines.append(f"- [[{OBSERVATION_NOTE}|{stitle}]]（观察池 · {info['events']} 条）")
+                item_lines.append(f"- [[{OBSERVATION_NOTE}{target}|{stitle}]]（观察池 · {' · '.join(badges)}）")
             else:
                 note_path, topic_canvas = topic_paths(tid, path_map)
-                badges = [f"{info['events']} 条"]
-                if info["dispute"]:
-                    badges.append("⚡分歧/更正")
-                if info["exts"]:
-                    badges.append(f"🌱 {plain(info['exts'][0])}")
+                label = "关联判断" if proof else "结论页"
                 item_lines.append(
-                    f"- **[[{topic_canvas}|{stitle}]]**（{' · '.join(badges)}）· [[{note_path}|结论页]]"
+                    f"- **[[{topic_canvas}|{stitle}]]**（{' · '.join(badges)}）· [[{note_path}{target}|{label}]]"
                 )
         if len(ranked) > 8:
             item_lines.append(f"- 另有 {len(ranked) - 8} 项母题关联见 [[{BRIEF_PATH}|知识动态简报]]")
@@ -1432,12 +1458,14 @@ def sync_article_backlinks(vault, state, *, mapping=None, knowledge_mod, selecte
             "height": height,
         }
         digest_sha = _node_digest(new_node)
+        record = {"node_sha": digest_sha}
+        if proofs := sorted(tid for tid, info in entries.items() if info["proofs"]):
+            record["proof_topics"] = proofs
+        new_manifest[board_rel] = record
         if existing_idx is not None and _node_digest(nodes[existing_idx]) == digest_sha:
-            new_manifest[board_rel] = {"node_sha": digest_sha}
             continue
         updated = {**data, "nodes": [new_node, *other_nodes]}
         _write_projection(board_path, raw, json.dumps(updated, ensure_ascii=False, indent=2).encode("utf-8"))
-        new_manifest[board_rel] = {"node_sha": digest_sha}
 
     if new_manifest != manifest or (old_manifest_bytes is None and new_manifest):
         manifest_path.parent.mkdir(parents=True, exist_ok=True)

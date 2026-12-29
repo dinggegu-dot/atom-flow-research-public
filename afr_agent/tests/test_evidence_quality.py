@@ -160,6 +160,7 @@ class FactIdentity(unittest.TestCase):
         self.assertEqual(left["id"], right["id"])
         merged, = consolidate._dedupe_events([left, right, right])
         self.assertEqual(merged["quote"], "样本共900台")
+        self.assertIn("共有900台在保设备", "".join(knowledge.same_passage_quotes(merged)))
         self.assertEqual(merged["additional_quotes"], [{"quote": "共有900台在保设备", "origin": right["origin"]}])
         history, new, proofs = knowledge._merge_events([left], [right, right], set(), "today")
         self.assertEqual((history, new, proofs), ([merged], [], []))
