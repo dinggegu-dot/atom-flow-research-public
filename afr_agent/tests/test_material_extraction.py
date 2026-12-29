@@ -266,6 +266,54 @@ class NewMaterials(unittest.TestCase):
         self.assertEqual(calls.call_count, 2 * len(ranges))
         self.assertIn("最后一组同比", (folder / "完整阅读.md").read_text())
 
+    def test_continued_table_headers_reach_both_roles_without_becoming_source_text(self):
+        header = "净退款率（只排除保内）"
+        rows = "".join(f"<tr><td>批次{n}，按整批计<br>核对原始登记，含其他费用<td>500台<td>27%</tr>"
+                       for n in range(2000))
+        raw = f"<table><caption>东区样本</caption><tr><th>口径<th>分母<th>{header}</tr>{rows}</table>"
+        (self.inbox / "超长表.html").write_text(raw)
+        entry, = intake.scan(self.vault, self.inbox)["added"]
+        sha = entry["sha256"]
+        folder, doc = presentation.evidence_for(self.vault, sha)
+        self.assertEqual(progress.summary(self.vault)["intake"]["tables"], 1)
+        self.assertEqual((folder / "固定原文.md").read_text().count(header), 1)
+        parts = doc["parts"]
+        self.assertGreaterEqual(len(parts), 2)
+        self.assertEqual(sum(p["text"].count("500台") for p in parts), 2000)
+        self.assertTrue(all(p["text"].endswith("\n") for p in parts[:-1]))
+        self.policy.touch(mode=0o600)
+        self.policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": [sha]}))
+        calls = []
+
+        def fake(instructions, payload, _schema):
+            item, = payload["evidence"]
+            n = item["n"]
+            calls.append((n, "groups" in payload, item["source_context"]))
+            context = item["source_context"]
+            self.assertIn("source_context", instructions)
+            self.assertEqual(context["first_number"], 1)
+            self.assertEqual(context["fragment"], n)
+            self.assertIn(header, context["table_header"])
+            self.assertIn("东区样本", context["table_header"])
+            self.assertNotIn("500台", context["table_header"])
+            self.assertEqual(item["text"], parts[n-1]["text"])
+            if n > 1:
+                self.assertNotIn(header, item["text"])
+                self.assertTrue(context["before"])
+                bogus = dict(start=n, end=n, viewpoints=[{"evidence": [{"number": n, "quote": header}]}])
+                self.assertTrue(semantic.viewpoint_quote_issues([bogus], [item]))
+            if "groups" in payload:
+                return {"passed": True, "issues": []}
+            return {"groups": [dict(start=n, end=n, title="试验口径", branch="样本",
+                                    argument="本次试验每批500台。", summary="本次试验每批500台。")]}
+
+        with patch.object(semantic.codex, "run_structured", side_effect=fake):
+            semantic.process(self.vault, sha, self.policy, preserve_original=True)
+        self.assertEqual(len(calls), len(parts) * 2)
+        self.assertEqual([row[1] for row in calls], [False, True] * len(parts))
+        self.assertEqual([row[2] for row in calls[::2]], [row[2] for row in calls[1::2]])
+        self.assertEqual(len(semantic.reviewed_plan(self.vault, sha)["groups"]), len(parts))
+
     def test_no_punctuation_cut_does_not_bisect_a_signed_amount(self):
         source = "文" * 30_000 + "−12.5%" + "文" * 30_000
         parts = material_text.split_long_parts([dict(kind="paragraph", text=source, locator={"page": 2})])

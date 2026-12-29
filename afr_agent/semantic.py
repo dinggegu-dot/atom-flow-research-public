@@ -16,7 +16,7 @@ import time
 from . import codex, evidence_quality, filing, locations, runtime
 from .intake import check_inbox_identity, inside, exclusive_json, private_json, source_bytes
 from .library import RequestError
-from .material_text import PARTITION_BUDGET, PART_OVERHEAD
+from .material_text import CONTINUATION_GUIDE, PARTITION_BUDGET, context_for, part_cost
 from .presentation import (ARCHIVE_BOARD_LAYOUT, CHAPTER_READING_LAYOUT, ORIGINAL_ARGUMENT, PASTEL_ARCHIVE_BOARD_LAYOUT,
                            evidence_for, _publish_reviewed)
 
@@ -394,7 +394,7 @@ def partitions(parts, budget=PARTITION_BUDGET):
     while start < len(parts):
         cost, end, heading = 0, start, None
         while end < len(parts):
-            size = len(parts[end]["text"]) + PART_OVERHEAD
+            size = part_cost(parts[end])
             if size > budget:
                 raise RequestError("oversized_unit")
             if end > start and cost + size > budget:
@@ -593,8 +593,14 @@ def validate_review(verdict, groups, first, last):
 
 
 def evidence_items(parts, first, last):
-    return [{"n": number, "kind": parts[number-1]["kind"], "text": parts[number-1]["text"]}
-            for number in range(first, last + 1)]
+    items = []
+    for number in range(first, last + 1):
+        part = parts[number - 1]
+        item = {"n": number, "kind": part["kind"], "text": part["text"]}
+        if context := context_for(parts, number):
+            item["source_context"] = context
+        items.append(item)
+    return items
 
 
 def receipt(vault, identifier, name):
@@ -808,6 +814,9 @@ def stages(vault, identifier, approvals, items, draft=None, *, preserve_original
     article_genre, genre_guidance = _detect_article_genre(items)
     contract_fields = [REVIEW_VERSION, INSTRUCTIONS, SCHEMA, REVIEW_INSTRUCTIONS, REVIEW_SCHEMA,
                        REPAIR_INSTRUCTIONS, FOLLOWUP_REVIEW_INSTRUCTIONS, evidence_sha, standard_sha]
+    continuation = any("source_context" in item for item in items)
+    if continuation:
+        contract_fields.append(CONTINUATION_GUIDE)
     if draft is not None:
         contract_fields.append(draft["sha256"])
     if preserve_original:
@@ -877,6 +886,8 @@ def stages(vault, identifier, approvals, items, draft=None, *, preserve_original
                     call_payload["article_genre_guidance"] = genre_guidance
                 if targeted_hints and role in {"reader", "source_topics"}:
                     call_payload["prior_human_review_hints"] = list(targeted_hints)[:12]
+                if continuation:
+                    instructions += "\n\n" + CONTINUATION_GUIDE
                 (result, timing), active_route = _call_with_failover(
                     role_name, f"{instructions}\n\n{standard}", call_payload, schema, stopping=stopping,
                 )
@@ -1352,7 +1363,7 @@ def load_draft(vault, identifier, draft_sha, parts):
     validate(draft["groups"], 1, len(parts))
     # 外部方案的论述可以跨段。完整校读其边界，过大的草稿留在本机待拆分。
     items = evidence_items(parts, 1, len(parts))
-    if sum(len(item["text"]) + PART_OVERHEAD for item in items) > PARTITION_BUDGET:
+    if sum(part_cost(item) for item in items) > PARTITION_BUDGET:
         raise RequestError("draft_too_large")
     if len(json.dumps(draft["groups"], ensure_ascii=False)) > 50_000:
         raise RequestError("draft_too_large")
