@@ -837,18 +837,22 @@ def stages(vault, identifier, approvals, items, draft=None, *, preserve_original
     extracted_domain = None
 
     def _call_with_failover(role_name, full_instructions, payload, schema, *, stopping):
-        primary = config.resolve_for_role(role_name)
+        def permitted(dest):
+            return (allowed(identifier, approvals, destination=dest) if draft is None
+                    else draft_allowed(identifier, draft["sha256"], approvals, destination=dest))
+
         base_route = config.for_role(role_name)
+        # 动态路由可能先访问供应商额度，必须在探测前确认主备目的地的许可。
+        if base_route.fallback_route and not permitted(config.required_destinations((role_name,))):
+            raise RequestError("local_only")
+        primary = config.resolve_for_role(role_name)
         candidates = [primary]
         fb = base_route.fallback_route
         if fb is not None and fb != primary:
             candidates.append(fb)
         last_exc = None
         for idx, route in enumerate(candidates):
-            authorized = (allowed(identifier, approvals, destination=route.destination) if draft is None
-                          else draft_allowed(identifier, draft["sha256"], approvals,
-                                             destination=route.destination))
-            if not authorized:
+            if not permitted(route.destination):
                 if idx == 0:
                     raise RequestError("local_only")
                 continue

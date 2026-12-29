@@ -1066,18 +1066,17 @@ def _combined_pages(results):
 
 def _run_page(vault, approvals, runner, config, batch_scope, briefs, viewpoint_index, pointers, search_terms):
     new_sources = frozenset(article["sha256"] for article in briefs)
-    propose_route = config.resolve_for_role("knowledge_propose")
-    review_route = config.resolve_for_role("knowledge_review")
-    propose_base_route = config.for_role("knowledge_propose")
-    review_base_route = config.for_role("knowledge_review")
+    propose_route = propose_base_route = config.for_role("knowledge_propose")
+    review_route = config.for_role("knowledge_review")
     required_destinations = config.required_destinations(runtime.KNOWLEDGE_ROLES)
-    propose_runner = runner or (run_structured if propose_route.runtime == runtime.CODEX
-                                else runtime.runner_for(propose_route))
-    review_runner = runner or (run_structured if review_route.runtime == runtime.CODEX
-                               else runtime.runner_for(review_route))
     stopping = approvals.stopping if isinstance(approvals, semantic.WatchApprovals) else None
 
-    def _call_role_with_failover(active_route, base_route, active_runner, instructions, payload, schema):
+    def _review_with_failover(instructions, payload, schema):
+        # 只在确需执行该段校读时查询额度。重放已通过的回执无需调用供应商。
+        authorized_versions()
+        active_route = config.resolve_for_role("knowledge_review")
+        active_runner = runner or (run_structured if active_route.runtime == runtime.CODEX
+                                   else runtime.runner_for(active_route))
         authorized_versions(active_route.destination)
         try:
             return measured(
@@ -1085,7 +1084,7 @@ def _run_page(vault, approvals, runner, config, batch_scope, briefs, viewpoint_i
                 stopping=stopping, model=active_route.model, effort=active_route.effort,
             )
         except RequestError as exc:
-            fb = base_route.fallback_route
+            fb = review_route.fallback_route
             if runner is None and fb is not None and fb != active_route and str(exc) in ("antigravity_rate_limited", "antigravity_unavailable"):
                 authorized_versions(fb.destination)
                 fb_runner = run_structured if fb.runtime == runtime.CODEX else runtime.runner_for(fb)
@@ -1173,10 +1172,7 @@ def _run_page(vault, approvals, runner, config, batch_scope, briefs, viewpoint_i
                 saved = semantic.read_json(segment_path)
                 verdict, review_timing = saved["verdict"], saved["timing"]
             else:
-                verdict, review_timing = _call_role_with_failover(
-                    review_route, review_base_route, review_runner,
-                    instructions, review_payload, review_schema,
-                )
+                verdict, review_timing = _review_with_failover(instructions, review_payload, review_schema)
             try:
                 updates = _merge_delta_review(section, verdict)
                 if len(pages) > 1 and verdict["added_topics"]:
@@ -1280,6 +1276,10 @@ def _run_page(vault, approvals, runner, config, batch_scope, briefs, viewpoint_i
                 tool_history = []
                 turn_timings = []
                 raw_updates = []
+                authorized_versions()
+                propose_route = config.resolve_for_role("knowledge_propose")
+                propose_runner = runner or (run_structured if propose_route.runtime == runtime.CODEX
+                                            else runtime.runner_for(propose_route))
                 # 当直接使用真实 Antigravity CLI 时，打开单隔离进程多轮暖会话，避免多轮冷启动并最大化 KV Cache 命中。
                 use_warm_session = (
                     runner is None

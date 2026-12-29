@@ -1011,11 +1011,20 @@ class WatchJobs:
         # 查询额度可能启动供应商 CLI。仅在确有获准任务、到期且有执行名额时查询。
         if not candidates or not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
             return
+        required = config.required_destinations(runtime.ARTICLE_ROLES)
+        current = semantic.approved_versions(approvals, destination=required)
+        candidates = [row for row in candidates if row["sha256"] in current]
+        if not candidates:
+            return
         worker_cap = self._effective_article_limit(config)
+        # 查询额度时可能已经撤权。任务真正调用模型前还会按目的地再检查一次。
+        current = semantic.approved_versions(approvals, destination=required)
         for row in candidates:
             if len(self.articles) >= worker_cap or not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
                 break
             sha = row["sha256"]
+            if sha not in current:
+                continue
             with db:
                 _event(db, sha, "article_started")
             if attempted is not None:
