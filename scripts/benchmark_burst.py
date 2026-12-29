@@ -33,7 +33,7 @@ class Output(io.TextIOBase):
         return len(text)
 
 
-def run(root, count):
+def run(root, count, summary=False):
     from afr_agent import __main__ as cli
     from afr_agent import workflow
 
@@ -47,6 +47,8 @@ def run(root, count):
         sources.add(hashlib.sha256(data).hexdigest())
     args = ["afr_agent", "watch", "--vault", str(vault), "--inbox", str(inbox),
             "--settle-seconds", "0", "--interval", "0.2", "--runtime", "codex"]
+    if summary:
+        args += ["--summary"]
     output = Output()
     normal_wait = workflow.WatchJobs.wait
     recorded = []
@@ -57,13 +59,20 @@ def run(root, count):
         result = output.last
         if not result or any(result.get(key) for key in ("errors", "warning", "dashboard_error", "knowledge_view_error")):
             raise AssertionError("合成文件收录异常")
-        rows = result["articles"]
+        if summary:
+            rows = workflow.status(vault)["articles"] if not recorded or result["total"] == count else None
+            if "articles" in result or (rows and result["total"] != len(rows)):
+                raise AssertionError("监听摘要与实际队列不符")
+            queued = result["total"]
+        else:
+            rows = result["articles"]
+            queued = len(rows)
         if not recorded:
             folder = vault / rows[0]["folder"]
             if not (folder / "固定原文.md").is_file() or not (folder / "快速预览.md").is_file():
                 raise AssertionError("首轮结束时预览不可读")
-        recorded.append({"at_ms": ms, "queued": len(rows)})
-        if len(rows) == count:
+        recorded.append({"at_ms": ms, "queued": queued})
+        if queued == count:
             if {row["sha256"] for row in rows} != sources or any(row["phase"] == "ready" for row in rows):
                 raise AssertionError("投放版本与实际入队版本不一致或发生了未授权签发")
             raise KeyboardInterrupt
@@ -89,7 +98,7 @@ def run(root, count):
         "new_distinct_markdown": count, "mode": "local_only", "settle_seconds": 0, "poll_seconds": 0.2,
         "ticks": len(recorded), "first_queue_size": recorded[0]["queued"],
         "first_readable_ms": recorded[0]["at_ms"], "all_readable_ms": recorded[-1]["at_ms"],
-        "watch_output_bytes": output.emitted, "checkpoints": recorded,
+        "summary": summary, "watch_output_bytes": output.emitted, "checkpoints": recorded,
         "peak_rss_mib": round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss /
                               (1024 ** 2 if sys.platform == "darwin" else 1024), 2),
     }
@@ -100,12 +109,13 @@ def main():
     parser.add_argument("--source-root", type=Path, default=Path(__file__).resolve().parents[1])
     parser.add_argument("--articles", type=int, default=200)
     parser.add_argument("--check", action="store_true")
+    parser.add_argument("--summary", action="store_true", help="使用 watch --summary，仅测摘要日志")
     args = parser.parse_args()
     if args.articles < 1:
         parser.error("文件数必须大于零")
     bench.select_source(args.source_root)
     with TemporaryDirectory(prefix="afr-burst-") as temp, bench.isolated_environment(Path(temp)):
-        report = run(Path(temp).resolve(), args.articles)
+        report = run(Path(temp).resolve(), args.articles, args.summary)
     print(json.dumps(dict(python=platform.python_version(), **report), ensure_ascii=False, indent=2))
     if args.check and args.articles > 32 and report["first_queue_size"] > 32:
         raise SystemExit("监听器未能提前交出首批文件")

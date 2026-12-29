@@ -448,7 +448,8 @@ class DashboardCache:
         return categories, signed_boards
 
 
-def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None, unsupported=(), cache=None):
+def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None, unsupported=(), cache=None,
+           pending_files=0):
     posted = db.execute("""SELECT b.rowid AS batch_rowid, b.*, e.at AS published FROM workflow_events e
         JOIN knowledge_batches b ON b.scope=e.scope WHERE e.kind='knowledge_finished'
         ORDER BY e.at DESC,e.id DESC LIMIT 1""").fetchone()
@@ -517,8 +518,20 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
     visible_times = []
     indexed_times = []
     pending = blocked = local_only = 0
-    for row in articles:
+    for position, row in enumerate(articles):
         sha = row["sha256"]
+        if row["phase"] != "ready":
+            if (sha in active or not row["error"]
+                    or row["next_at"] and row["attempts"] < workflow.retry_limit_for(row["error"])
+                    and row["error"] != "local_only"):
+                pending += 1
+            else:
+                blocked += 1
+                if row["error"] == "local_only":
+                    local_only += 1
+            # 首页进度只展示末 20 篇。更早的待办参与统计，不逐条查时间和预览文件。
+            if as_canvas and position < len(articles) - 20:
+                continue
         folder = locations.resolve(row["folder"], mapping)
         name = folder.rsplit("/", 1)[-1].rsplit(" · ", 1)[0]
         board = f"{folder}/文章白板.canvas"
@@ -539,13 +552,6 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         elif row["phase"] == "ready":
             status = "已签发，白板文件待核对"
             blocked += 1
-        elif (sha in active or not row["error"]
-              or row["next_at"] and row["attempts"] < workflow.retry_limit_for(row["error"]) and row["error"] != "local_only"):
-            pending += 1
-        else:
-            blocked += 1
-            if row["error"] == "local_only":
-                local_only += 1
         start = moments.get("article_started")
         wait = (f"自{_clock(row['admitted'])}起（仍在排队）" if status == "排队中"
                 else _duration(row["admitted"], start))
@@ -636,8 +642,10 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
             target = f"{hfolder}/固定原文.md"
             title = f"[[{target}|{_alias(hname)}]]" if inside(vault, target).is_file() else plain(hname)
             details.append(f"> - {title} · `{hsha[:12]}`{top_issue}")
-    if as_canvas and len(progress) > 20:
-        details.append(f"> 最近 20 篇的进度，共 {len(progress)} 篇。全部原文可从资料档案打开。")
+    if pending_files:
+        label = f"还有 {pending_files} 个文件待收录。{label}"
+    if as_canvas and len(articles) > 20:
+        details.append(f"> 最近 20 篇的进度，共 {len(articles)} 篇。全部原文可从资料档案打开。")
         progress = progress[-20:]
     details.extend([">", *[f"> {line}" for line in progress]])
     destinations = []
@@ -748,7 +756,7 @@ def _compact_canvas(page):
     return json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
-def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=(), cache=None):
+def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=(), cache=None, pending_files=0):
     from .workflow import database
 
     cache = cache or DashboardCache()
@@ -759,7 +767,7 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
         with contextlib.closing(database(vault)) as db:
             db.execute("BEGIN")
             home = render(vault, db, active, warning, as_canvas=True, circuit=circuit, unsupported=unsupported,
-                          cache=cache)
+                          cache=cache, pending_files=pending_files)
             ready = db.execute("SELECT sha256,folder FROM workflow WHERE phase='ready'").fetchall()
         cache._sample()
         categories, signed_boards = cache.navigation(vault, ready, locations.load(vault))

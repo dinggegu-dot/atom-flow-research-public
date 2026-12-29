@@ -451,12 +451,22 @@ def reading_markdown(evidence, groups, *, canvas_path=None, include_source_text=
 
 def write_fast_preview(vault, identifier):
     """零模型毫秒级快速预览：证据冻结后立即生成带明确草稿徽章的速览页，签发正式白板时原子清理。"""
-    from . import entities, rotation_genre
-
     try:
         folder, evidence = evidence_for(vault, identifier)
     except (RequestError, OSError):
         return None
+    return _write_preview(vault, folder, evidence)
+
+
+def preview_on_intake(conn, vault, folder, evidence):
+    """只用于本轮已成功冻结的原文。与收录共用事务，不替代后续研读时的独立校验。"""
+    return _write_preview(vault, inside(vault, folder), evidence, connection=conn)
+
+
+def _write_preview(vault, folder, evidence, *, connection=None):
+    from . import entities, rotation_genre
+
+    identifier = evidence["sha256"]
     if (folder / "文章白板.canvas").exists() or (folder / "完整阅读.md").exists():
         return None
     parts = evidence.get("parts") or []
@@ -526,9 +536,12 @@ def write_fast_preview(vault, identifier):
         return None
     # 只有本次成功创建的文件才登记字节摘要。写回失败时，签发阶段按未知归属保留。
     try:
-        path = reading_store.local_path(vault, ".afr/intake.sqlite")
-        with contextlib.closing(storage.connect(path)) as db, db:
-            material_quality.mark_preview(db, identifier, digest(content))
+        if connection is not None:
+            material_quality.mark_preview(connection, identifier, digest(content))
+        else:
+            path = reading_store.local_path(vault, ".afr/intake.sqlite")
+            with contextlib.closing(storage.connect(path)) as db, db:
+                material_quality.mark_preview(db, identifier, digest(content))
     except (OSError, RequestError, sqlite3.Error):
         pass
     return target.relative_to(vault).as_posix()

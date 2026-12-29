@@ -1,6 +1,7 @@
 """只读工作流概况。摘要不读取原件、正文、模型回执文件或工作区配置。"""
 from __future__ import annotations
 
+from collections import Counter
 import json
 import re
 from pathlib import Path
@@ -239,3 +240,26 @@ def summary(vault: Path, *, attention=False, limit=10, offset=0):
     if pages is not None:
         report["attention"] = dict(limit=limit, offset=offset, **pages)
     return report
+
+def watch_summary(data):
+    """常驻监听日志只报数量与错误代码。文章明细从 status 按需读取。"""
+    rows = data.get("articles", ())
+    output = {k: data.get(k, 0) for k in ("collected", "settling", "renamed", "pending_files")}
+    output.update(total=len(rows), ready=sum(row["phase"] == "ready" for row in rows),
+                  unsupported=len(data.get("unsupported", ())))
+    output["article_errors"] = dict(Counter(row["error"] for row in rows if row["error"]))
+    output["errors"] = dict(Counter(row["error"] for row in data.get("errors", ())))
+    if data.get("warning"):
+        output["warning"] = data["warning"].get("code")
+    for field in ("dashboard_error", "knowledge_view_error"):
+        if field in data:
+            output[field] = data[field]
+    if data.get("circuit"):
+        output["circuit"] = {k: data["circuit"].get(k) for k in ("state", "reason", "resume_at")}
+    if latest := data.get("knowledge_summary"):
+        output["knowledge_summary"] = {key: latest.get(key) for key in ("state", "error", "attempts")}
+        result = latest.get("result") or {}
+        for key in ("topics", "added_events", "added_evidence_links", "deferred_topics", "issue_count"):
+            if type(result.get(key)) is int:
+                output["knowledge_summary"][key] = result[key]
+    return output

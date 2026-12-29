@@ -236,7 +236,7 @@ def initial_files(evidence, original):
     }
 
 
-def publish_first(conn, vault, path, data, sha, legacy, receipt, moved):
+def publish_first(conn, vault, path, data, sha, legacy, receipt, moved, *, on_frozen=None):
     if receipt:
         evidence = json.loads(zlib.decompress(receipt[0]))
         relative = locations.resolve(evidence["folder"], moved)
@@ -274,6 +274,12 @@ def publish_first(conn, vault, path, data, sha, legacy, receipt, moved):
     conn.execute("INSERT OR IGNORE INTO receipts VALUES(?,?,?,?,?)",
                  (sha, zlib.compress(encoded), digest(encoded), digest(reading), bool(evidence["parts"])))
     material_quality.record(conn, evidence)
+    if on_frozen is not None:
+        # 预览从刚写入的同一份证据生成，失败也不能撤销原件和固定原文。
+        try:
+            on_frozen(conn, vault, relative, evidence)
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError):
+            pass
     return relative
 
 
@@ -626,7 +632,7 @@ def _scan_versions(conn, vault, moved, present, *, incremental):
 
 
 def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, expected_inbox=None,
-         observations=None, previous_scan=None, recheck=()):
+         observations=None, previous_scan=None, recheck=(), window=None, on_frozen=None):
     """收录稳定文件。previous_scan 仅用于连续监听，省略的旧文件绝不会作为新的入队凭据。"""
     import fcntl
     import time
@@ -671,6 +677,8 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                      if previous_scan is not None else None)
             for p, parent_fd in open_inbox_files(inbox, inbox_fd, observations=observations,
                                                  errors=errors, delta=delta):
+                if window is not None and window.postponed(p):
+                    continue
                 name = p.name
                 try:
                     metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
@@ -698,6 +706,10 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                         settling += 1
                         if observations is not None:
                             observations["settle_at"] = min(observations.get("settle_at", ready_at), ready_at)
+                        continue
+                    # 未轮到的全新文件保持原样，下一次从目录描述符重新核对。重启后的旧回执照常验证。
+                    if window is not None and window.hold(p, len(added)) and not _seen(conn, p, stamp):
+                        window.deferred[p] = None
                         continue
                     # 新字节既用于身份核验也用于首次解析。不要为同一材料再打开一遍文件。
                     sha, data = _identify(conn, p, stamp, dir_fd=parent_fd, keep_bytes=True)
@@ -740,6 +752,10 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                         if target and rename_dated(p, target, sha, modified_ns, parent_fd, observations=observations):
                             renamed += 1
                         continue
+                    if window is not None and len(added) >= window.maximum:
+                        # 已见指纹也可能需要恢复缺失档案，重建同样受本轮上限约束。
+                        window.deferred[p] = None
+                        continue
                     if data is None:
                         data = source_bytes(name, dir_fd=parent_fd)
                         if digest(data) != sha:
@@ -749,7 +765,8 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                         receipt = conn.execute("SELECT payload,evidence,reading FROM receipts WHERE sha=?",
                                                (sha,)).fetchone()
                     t=time.monotonic()
-                    folder=publish_first(conn,vault,p,data,sha,legacy,receipt,moved)
+                    folder = publish_first(conn, vault, p, data, sha, legacy, receipt, moved,
+                                           on_frozen=on_frozen)
                     conn.execute("INSERT OR IGNORE INTO articles VALUES(?,?)",(sha,folder))
                     conn.execute("UPDATE seen SET folder=? WHERE path=? AND sha=?",(folder,str(p),sha))
                     conn.commit()
@@ -793,14 +810,19 @@ def remember(conn, path, *, dir_fd=None):
     return sha
 
 
-def _identify(conn, path, metadata, *, dir_fd=None, keep_bytes=False):
+def _seen(conn, path, metadata):
     stamp = ":".join(map(str, metadata))
-    row = conn.execute("SELECT sha FROM seen WHERE path=? AND stamp=?", (str(path), stamp)).fetchone()
+    return conn.execute("SELECT sha FROM seen WHERE path=? AND stamp=?", (str(path), stamp)).fetchone()
+
+
+def _identify(conn, path, metadata, *, dir_fd=None, keep_bytes=False):
+    row = _seen(conn, path, metadata)
     if row:
         return row[0], None
     name = path if dir_fd is None else path.name
     data = source_bytes(name, dir_fd=dir_fd) if keep_bytes else None
     sha = digest(data) if data is not None else source_digest(name, dir_fd=dir_fd)
+    stamp = ":".join(map(str, metadata))
     conn.execute("""INSERT INTO seen(path,stamp,sha) VALUES(?,?,?)
                     ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,sha=excluded.sha,
                     folder=CASE WHEN seen.sha=excluded.sha THEN seen.folder END""", (str(path), stamp, sha))

@@ -197,6 +197,8 @@ def build_plan(args):
         "--settle-seconds", str(args.settle_seconds),
         "--interval", str(args.interval),
     ]
+    if args.summary:
+        program_args.append("--summary")
     if args.new_articles:
         program_args.append("--new-articles")
     if approvals_path is not None:
@@ -391,6 +393,7 @@ def parse_args(argv=None):
                         help="知识策展并行泳道数（仅 curator 模式生效，默认 1，范围 1–4；大批量投放推荐 2–3）")
     parser.add_argument("--settle-seconds", type=float, default=2, help="文件写稳等待秒数")
     parser.add_argument("--interval", type=float, default=3, help="后台轮询间隔秒数")
+    parser.add_argument("--summary", action="store_true", help="精简监听日志，只输出进度数量和错误代码")
     parser.add_argument("--skip-live-probe", action="store_true", help="跳过实时 agy models 探测（仅供离线规划/测试）")
     return parser.parse_args(argv)
 

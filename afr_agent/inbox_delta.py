@@ -1,6 +1,8 @@
 """热监听复用的投放清单。跳过的路径不提供新入队、改名或模型授权依据。"""
 from __future__ import annotations
 
+import time
+
 
 PROBE_COUNT = 64
 
@@ -51,3 +53,37 @@ class InboxDelta:
             kept = [(p, current.pop(p)) for p, _ in prior if p in current]
             kept.extend(current.items())
             self.after["files"] = kept
+
+
+class IntakeWindow:
+    """首批先给出预览，随后优先处理上轮未读的路径。队列只决定顺序，不能证明文件身份。"""
+
+    def __init__(self, maximum, previous=()):
+        self.previous = previous
+        self.maximum = maximum if previous else min(8, maximum)
+        self.due = set(previous[:self.maximum])
+        self.later = set(previous[self.maximum:])
+        self.deferred = {}
+        self.deadline = None
+
+    def postponed(self, path):
+        # 尚未轮到的路径不查元数据，更不会参与收录。到期时重新从当前目录取得。
+        if path in self.later:
+            self.deferred[path] = None
+            return True
+        return False
+
+    def hold(self, path, added):
+        if self.due and path not in self.due:
+            return True
+        self.due.discard(path)
+        if self.deadline is None:
+            self.deadline = time.monotonic() + 0.2
+        # 只在文件边界暂停。至少接收一个版本，坏件和旧版重查不能耗尽首批名额。
+        oldest = self.previous and path == self.previous[0]
+        return added >= self.maximum or (not oldest and added > 0 and time.monotonic() >= self.deadline)
+
+    def pending(self):
+        # 保持首次被推迟的顺序，新到且按名称排在最前的材料也不能插队。
+        retained = [path for path in self.previous if path in self.deferred]
+        return tuple(dict.fromkeys([*retained, *self.deferred]))

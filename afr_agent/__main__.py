@@ -44,7 +44,10 @@ def main():
     watch.add_argument("--legacy-db", type=Path)
     watch.add_argument("--settle-seconds", type=float, default=2)
     watch.add_argument("--interval", type=float, default=3)
+    watch.add_argument("--intake-batch-size", type=int, default=128,
+                       help="连续监听每轮最多收录的新版本数（1–256）。首批最多 8 篇，单次模式不限。")
     watch.add_argument("--once", action="store_true")
+    watch.add_argument("--summary", action="store_true", help="仅输出队列数量、错误代码和知识批次概况")
     watch.add_argument("--new-articles", action="store_true", help="按首次启用后的新投放自动授权")
     watch.add_argument("--auto-rebind-device", action="store_true",
                        help="macOS 重启导致 APFS 设备号顺延时，若规范路径与目录 inode 未变则自动安全重绑基线")
@@ -214,7 +217,8 @@ def main():
             legacy_db = args.legacy_db.expanduser().resolve() if args.legacy_db else None
             with workflow.watcher_lock(vault), (
                 nullcontext(None) if args.once
-                else workflow.WatchJobs(article_workers=article_workers, knowledge_workers=knowledge_workers)
+                else workflow.WatchJobs(article_workers=article_workers, knowledge_workers=knowledge_workers,
+                                        intake_batch_size=args.intake_batch_size)
             ) as jobs:
                 if not args.new_articles and legacy_db is None:
                     workflow.check_intake_roots(vault, inbox)
@@ -247,7 +251,7 @@ def main():
                             dashboard.refresh_canvas(
                                 vault,
                                 active=active, cache=home_cache,
-                                warning=data.get("warning"),
+                                warning=data.get("warning"), pending_files=data.get("pending_files", 0),
                                 circuit=data.get("circuit"),
                                 unsupported=data.get("unsupported") or (),
                             )
@@ -256,6 +260,9 @@ def main():
                         # 目录或回执暂不可读时，下一轮重试首页，不能中断文章收录。
                         dashboard_state = None
                         data["dashboard_error"] = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
+                    if args.summary:
+                        from .progress import watch_summary
+                        data = watch_summary(data)
                     if args.once:
                         break
                     if data != last:

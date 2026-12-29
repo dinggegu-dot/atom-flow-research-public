@@ -15,6 +15,7 @@ import time
 
 from . import entities, intake, locations, reading_store, runtime, semantic, storage, watch_inventory
 from .watch_inventory import stamp as _stamp
+from .inbox_delta import IntakeWindow
 from .intake import (SUPPORTED, InboxChanged, check_inbox_identity, check_intake_roots,
                      exclusive_json, inbox_files, inbox_identity, inside, library_originals,
                      private_json, scan)
@@ -882,7 +883,11 @@ class RuntimeCircuitBreaker:
 class WatchJobs:
     """监听器跨扫描保留正在运行的任务，所有状态库写入均由监听主线程串行完成。"""
 
-    def __init__(self, *, article_workers=None, knowledge_workers=None):
+    def __init__(self, *, article_workers=None, knowledge_workers=None, intake_batch_size=None):
+        if intake_batch_size is not None and (type(intake_batch_size) is not int or not 1 <= intake_batch_size <= 256):
+            raise RequestError("invalid_request")
+        self.intake_batch_size = intake_batch_size
+        self.pending_paths = ()
         self.article_workers = resolve_article_workers(article_workers)
         self.knowledge_workers = resolve_knowledge_workers(knowledge_workers)
         self._article_pool = ThreadPoolExecutor(max_workers=self.article_workers)
@@ -950,14 +955,14 @@ class WatchJobs:
         self._next_retry = self.breaker.next_wakeup(now=now)
         worker_cap = self._effective_article_limit(config)
         rows = db.execute("SELECT * FROM workflow WHERE phase!='ready' ORDER BY admitted,rowid").fetchall()
+        local = []
         for row in rows:
             sha, error = row["sha256"], row["error"]
             if sha in running or (attempted is not None and sha in attempted) or error in ARTICLE_NEEDS_RETRY:
                 continue
             if sha not in allowed:
                 if error != "local_only":
-                    with db:
-                        db.execute("UPDATE workflow SET error='local_only' WHERE sha256=?", (sha,))
+                    local.append((sha,))
                 continue
             if error != "local_only" and row["attempts"] >= retry_limit_for(error):
                 continue
@@ -982,6 +987,10 @@ class WatchJobs:
             future = self._article_pool.submit(process_article, vault, sha, approvals, **kwargs)
             self.articles[future] = row
             self.breaker.mark_probe_dispatched()
+        if local:
+            # 同批新收录只需一次提交，避免每个未授权版本分别写事务日志。
+            with db:
+                db.executemany("UPDATE workflow SET error='local_only' WHERE sha256=? AND phase!='ready'", local)
 
     def complete_knowledge(self, db):
         for future, lane in list(self._knowledge_lanes.items()):
@@ -1219,7 +1228,7 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             binding, historical = load_baseline(vault, inbox, approvals, auto_rebind_device=auto_rebind_device)
         except BaselineError as exc:
             warning = {"code": str(exc), "mode": "local_intake_only"}
-    inventory = None
+    inventory = window = None
     incremental = jobs is not None and warning is None
     if jobs is not None:
         previous, jobs.inventory = jobs.inventory, None
@@ -1230,12 +1239,18 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     try:
         scan_options = dict(legacy=legacy_db, settle_seconds=settle_seconds, observations=observed,
                             rename_generic=rename_generic and warning is None, expected_inbox=binding)
+        if warning is None:
+            from . import presentation
+            scan_options["on_frozen"] = presentation.preview_on_intake
         # 空闲探测一旦发现变化就必须扫描，不能被下一次轮转探测跳过。
         if inventory and snapshot is None and inventory.no_change():
             observed = inventory.observed
             collected = inventory.unchanged_result()
         else:
             if incremental:
+                if jobs.intake_batch_size is not None:
+                    window = IntakeWindow(jobs.intake_batch_size, jobs.pending_paths)
+                    scan_options["window"] = window
                 scan_options.update(previous_scan=inventory.observed if inventory else {},
                                     recheck=inventory.recheck() if inventory else ())
             collected = scan(vault, inbox, **scan_options)
@@ -1259,14 +1274,14 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     if warning is not None:
         # 只冻结本地原文。待识别到获准投放目录后，再把仍在其中的版本纳入处理队列。
         return {**result, **status(vault), "warning": warning}
+    if window is not None:
+        jobs.pending_paths = window.pending()
+        if jobs.pending_paths:
+            result["pending_files"] = len(jobs.pending_paths)
+            observed["has_backlog"] = True
+            # 扫描后输出库也可能有新写入，提前返回时也要继续消化积压。
+            jobs._settle_at = time.time()
     admitted = {row["sha256"]: row["folder"] for row in collected["versions"]}
-    if collected["added"]:
-        from . import presentation
-        for item in collected["added"]:
-            try:
-                presentation.write_fast_preview(vault, item["sha256"])
-            except Exception:
-                pass
     # 预览会写入归属记录。日期检查只认此时的数据库，不能给稍后的外部写入背书。
     checked_intake = watch_inventory.database_files(vault, "intake.sqlite") if incremental else None
     added_dates = collected.get("dates_recorded", 0)
@@ -1398,14 +1413,15 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             jobs.inventory = watch_inventory.Inventory.capture(
                 options, binding, scan_inputs, databases, observed, collected, inventory, result["articles"],
             )
-        jobs._settle_at = observed.get("settle_at")
+        if not jobs.pending_paths:
+            jobs._settle_at = observed.get("settle_at")
         if jobs.inventory is None:
             return result
     # 不完整的账本无法靠重复排版修复。保留明确错误，账本、标记或投放变化立即唤醒。
     wait_for_repair = invalid_view is not None and result["errors"] == [invalid_view]
     # 扫描/调度期间若有新文件、热指令或许可变更，不能用本轮旧结果盖过变更。
     if (wake > time.time() and not _busy(jobs) and observed.get("dirs") and not observed.get("unstable")
-            and not result["settling"]
+            and not result["settling"] and not result.get("pending_files")
             and not views_pending and not result["collected"] and not result["renamed"] and (not result["errors"] or wait_for_repair)
             and all(stamp[3] < started for stamp in observed["dirs"].values())
             and inputs == _watch_inputs(vault, policy, legacy_db)):

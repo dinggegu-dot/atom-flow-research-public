@@ -145,7 +145,7 @@ class Inventory:
         if any(sha not in queued for _, sha in observed["confirmed"].values()):
             return None
         observed.setdefault("cursor", 0)
-        complete = not (observed.get("unstable") or collected["errors"] or collected["settling"]
+        complete = not (observed.get("unstable") or observed.get("has_backlog") or collected["errors"] or collected["settling"]
                         or collected["renamed"])
         return cls(options, tuple(binding or ()), inputs, databases, observed,
                    tuple(collected["unsupported"]), complete, previous.cursor if previous else 0)
