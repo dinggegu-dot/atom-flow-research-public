@@ -1462,7 +1462,7 @@ def inspect_human_review(vault, identifier):
                         pass
             if latest_review is not None and latest_draft is not None:
                 break
-    rel_folder = folder.relative_to(Path(vault).resolve()).as_posix()
+    rel_folder = folder.relative_to(vault).as_posix()
     return {
         "sha256": identifier,
         "title": evidence.get("title") or folder.name,

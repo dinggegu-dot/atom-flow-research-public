@@ -195,7 +195,7 @@ def main():
             data = rebind_baseline(vault, args.inbox.expanduser().resolve(),
                                    old_device=args.old_device, new_device=args.new_device)
         elif args.action == "watch":
-            from . import dashboard, knowledge, runtime, workflow
+            from . import dashboard, domain_index, knowledge, runtime, workflow
             if not 0.2 <= args.interval <= 3600:
                 raise library.RequestError("invalid_request")
             inbox = args.inbox.expanduser().resolve()
@@ -211,11 +211,15 @@ def main():
                 nullcontext(None) if args.once
                 else workflow.WatchJobs(article_workers=article_workers, knowledge_workers=knowledge_workers)
             ) as jobs:
+                if not args.new_articles and legacy_db is None:
+                    workflow.check_intake_roots(vault, inbox)
+                    domain_index.initialize_if_empty(vault)
                 view_error = None
                 try:
                     knowledge.refresh_on_startup(vault)
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     view_error = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
+                home_cache = dashboard.DashboardCache()
                 last = dashboard_state = None
                 while True:
                     data = workflow.cycle(vault, inbox, args.approvals,
@@ -230,12 +234,14 @@ def main():
                     if view_error:
                         data["knowledge_view_error"] = view_error
                     active = frozenset(row["sha256"] for row in jobs.articles.values()) if jobs else frozenset()
-                    snapshot = (dict(data), active)
+                    # 首页不展示本轮收录计数，归零不需要再刷新同一批文章。
+                    snapshot = ({k: v for k, v in data.items() if k not in ("collected", "settling", "renamed")},
+                                active)
                     if snapshot != dashboard_state:
                         try:
                             dashboard.refresh_canvas(
                                 vault,
-                                active=active,
+                                active=active, cache=home_cache,
                                 warning=data.get("warning"),
                                 circuit=data.get("circuit"),
                                 unsupported=data.get("unsupported") or (),

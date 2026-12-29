@@ -460,7 +460,7 @@ def write_fast_preview(vault, identifier):
     parts = evidence.get("parts") or []
     if not parts:
         return None
-    rel_folder = folder.relative_to(Path(vault).resolve()).as_posix()
+    rel_folder = folder.relative_to(vault).as_posix()
     title = evidence.get("title") or folder.name
     body_sample = "\n".join(str(p.get("text") or "") for p in parts[:25])
     genre_info = rotation_genre.detect_document_genre(title, body_sample)
@@ -515,7 +515,7 @@ def write_fast_preview(vault, identifier):
         storage.write_projection(target, None, content)
     except (OSError, RequestError):
         return None
-    return target.relative_to(Path(vault).resolve()).as_posix()
+    return target.relative_to(vault).as_posix()
 
 
 def _publish_reviewed(vault, identifier):

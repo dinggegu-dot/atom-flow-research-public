@@ -1729,13 +1729,20 @@ def _canvas_by_id(content):
         return None
 
 
-def _retain_canvas_order(current, content):
-    actual, proposed = json.loads(current), json.loads(content)
+def _retain_canvas_order(actual, proposed, content):
+    """复用校验时已解析的节点。顺序相同时保持生成字节，避免再解码、重排和序列化。"""
+    if proposed is None:
+        return content
+    ordered = {}
+    changed = False
     for field in ("nodes", "edges"):
-        positions = {item["id"]: index for index, item in enumerate(actual[field])}
-        proposed[field].sort(key=lambda item: -1 if item["id"] == "choose-month"
-                             else positions.get(item["id"], len(positions)))
-    return _json_bytes(proposed)
+        positions = {key: index for index, key in enumerate(actual[field])}
+        keys = sorted(proposed[field], key=lambda key: -1 if key == "choose-month"
+                      else positions.get(key, len(positions)))
+        if keys != list(proposed[field]):
+            changed = True
+        ordered[field] = [proposed[field][key] for key in keys]
+    return _json_bytes(ordered) if changed else content
 
 
 def _publish_projection(path, content, expected, previous=None):
@@ -1747,15 +1754,18 @@ def _publish_projection(path, content, expected, previous=None):
             raise RequestError("user_edit_conflict") from None
         _write_projection(path, None, content)
         return digest(content)
+    if current == content:
+        return digest(current)
     actual = _canvas_by_id(current)
-    if actual is not None and actual == _canvas_by_id(content):
+    proposed = _canvas_by_id(content) if actual is not None else None
+    if actual is not None and actual == proposed:
         return digest(current)
     if current != content and digest(current) != expected:
         # Obsidian 可重排同一组节点或重写 JSON。只接受与上版逐 ID 完全一致的板。
         if actual is None or previous is None or actual != _canvas_by_id(previous):
             raise RequestError("user_edit_conflict")
     if actual is not None:
-        content = _retain_canvas_order(current, content)
+        content = _retain_canvas_order(actual, proposed, content)
     _write_projection(path, current, content)
     return digest(content)
 

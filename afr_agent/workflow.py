@@ -15,9 +15,9 @@ import time
 
 from . import entities, intake, locations, runtime, semantic, storage, watch_inventory
 from .watch_inventory import stamp as _stamp
-from .intake import (SUPPORTED, InboxChanged, check_inbox_identity, check_intake_roots, digest,
+from .intake import (SUPPORTED, InboxChanged, check_inbox_identity, check_intake_roots,
                      exclusive_json, inbox_files, inbox_identity, inside, library_originals,
-                     private_json, scan, source_bytes)
+                     private_json, scan)
 from .library import RequestError
 
 RETRY_LIMIT = 3
@@ -135,6 +135,7 @@ def _create_schema(db):
     if "detail" not in columns:
         db.execute("ALTER TABLE workflow_events ADD COLUMN detail TEXT")
     db.execute("CREATE INDEX IF NOT EXISTS workflow_events_scope ON workflow_events(kind,scope,id)")
+    db.execute("CREATE INDEX IF NOT EXISTS workflow_events_timeline ON workflow_events(scope,kind,at)")
 
 
 def status(vault):
@@ -617,11 +618,11 @@ def seed_baseline(vault, inbox, *, legacy_roots=(), legacy_db=None):
         if path.exists():
             raise RequestError("baseline_exists")
         identity = inbox_identity(inbox)
-        historical = {digest(source_bytes(file)) for file in library_originals(vault)}
+        historical = {intake.source_digest(file) for file in library_originals(vault)}
         for root in (inbox, *legacy_roots):
             if not root.is_dir():
                 raise RequestError("invalid_path")
-            historical.update(digest(source_bytes(file)) for file in inbox_files(root, strict=True)
+            historical.update(intake.source_digest(file) for file in inbox_files(root, strict=True)
                               if file.suffix.lower() in SUPPORTED)
         for filename, queries in (
             ("intake.sqlite", {"articles": "SELECT sha FROM articles",
@@ -645,10 +646,8 @@ def seed_baseline(vault, inbox, *, legacy_roots=(), legacy_db=None):
             raise RequestError("invalid_baseline")
         if inbox_identity(inbox) != identity:
             raise RequestError("inbox_changed")
-        if (all(entry.name in {".afr", ".obsidian", ".DS_Store"} for entry in vault.iterdir())
-                and all(entry.name == "workflow.lock" for entry in path.parent.iterdir())
-                and not legacy_roots and legacy_db is None):
-            domain_index.initialize(vault)
+        if not legacy_roots and legacy_db is None:
+            domain_index.initialize_if_empty(vault)
         exclusive_json(path, {"version": 1, "inbox": identity, "sha256": sorted(historical)})
     return {"historical_versions": len(historical)}
 

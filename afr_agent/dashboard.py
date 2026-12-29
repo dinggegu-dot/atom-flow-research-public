@@ -1,4 +1,5 @@
 """把本机签发与知识发布回执投影到 Obsidian。"""
+from collections import Counter, defaultdict
 import contextlib
 import fcntl
 from datetime import datetime
@@ -12,6 +13,7 @@ from . import anchor_views, knowledge, locations, reading_canvas, semantic, work
 from .intake import digest, inside, plain, source_bytes
 from .library import RequestError
 from .questions import _write_projection
+from .watch_inventory import stamp
 
 HOME = "AFR 阅读首页.md"
 HOME_STATE = ".afr/reading-home.json"
@@ -290,7 +292,98 @@ def _receipt_line(vault, result):
     return f"知识总结模型 · {model} · 两轮调用合计 {elapsed} · token {total}"
 
 
-def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None, unsupported=()):
+def _categories(ledger, mapping):
+    labels = {key: label for _, label, _, entries in knowledge.DOMAINS for key, _ in entries}
+    votes = defaultdict(Counter)
+    for topic in ledger["topics"].values():
+        area = labels.get(knowledge._category(topic))
+        if area not in reading_canvas.AREAS:
+            continue
+        for event in topic["events"]:
+            folder = locations.resolve(event["source_path"], mapping).partition("#")[0].rsplit("/", 1)[0]
+            votes[folder][area] += 1
+    categories = {}
+    for folder, areas in votes.items():
+        top = areas.most_common(2)
+        categories[folder] = "综合研究" if len(top) == 2 and top[0][1] == top[1][1] else top[0][0]
+    return categories
+
+
+class DashboardCache:
+    """只保留首页需要的几条链接、分类与回执签名。离开监听器即释放，不缓存账本或文件内容。"""
+
+    def __init__(self):
+        self.key = None
+        self.dependencies = {}
+        self.categories = {}
+        self.boards = {}
+        self.entries = {}
+        self.heights = {}
+
+    def history(self, vault, result, mapping, completed, as_canvas):
+        path = inside(vault, f"{knowledge.STATE}/ledger.json")
+        key = (vault, stamp(path), stamp(vault / locations.MANIFEST), result, completed, as_canvas)
+        if (key == self.key and all(stamp(inside(vault, name)) == prior
+                                    for name, prior in self.dependencies.items())):
+            return self.summary
+        ledger = knowledge._state(path)
+        topics = ledger["topics"]
+        anchor_mode = anchor_views.is_anchor_mode(ledger)
+        paths = knowledge._topic_path_map(topics, state=ledger)
+        # 变更中的白板或笔记必须重新读取。先记签名，下轮仍可发现发布途中的变化。
+        self.key = None
+        self.dependencies = {}
+        reusable = anchor_mode or not result.get("topic_ids")
+        if reusable:
+            for raw in result.get("topic_ids", ()):
+                identifier = ledger.get("merged_into", {}).get(raw, raw)
+                if identifier in topics:
+                    for name in knowledge._topic_paths(identifier, paths, state=ledger):
+                        self.dependencies[name] = stamp(inside(vault, name))
+        protected = _protected_entries(vault, result, ledger, mapping, paths)
+        published = list(_changes(vault, result, topics, mapping, protected, paths, as_canvas,
+                                  state=ledger)) if completed else []
+        if as_canvas:
+            self.categories = _categories(ledger, mapping)
+        self.summary = anchor_mode, protected, published
+        if reusable:
+            self.key = key
+        return self.summary
+
+    def navigation(self, vault, ready, mapping):
+        categories = dict(self.categories)
+        signed_boards, current = {}, {}
+        root = inside(vault, ".afr/analysis")
+        location = stamp(vault / locations.MANIFEST)
+        for sha, prior in ready:
+            folder = locations.resolve(prior, mapping)
+            parts = folder.split("/")
+            need_category = folder not in categories and not (len(parts) == 3 and parts[1] in reading_canvas.AREAS)
+            key = None
+            if re.fullmatch("[0-9a-f]{64}", sha):
+                directory = f"{root}/{sha}"
+                key = (vault, prior, folder, location, stamp(f"{directory}/publication.json"),
+                       stamp(f"{directory}/review.json") if need_category else False)
+            cached = self.boards.get(sha)
+            if cached is not None and key is not None and key == cached[0]:
+                _, board, suggested = cached
+            else:
+                board = _signed_board(vault, sha, prior, f"{folder}/文章白板.canvas")
+                suggested = None
+                if need_category:
+                    try:
+                        suggested = semantic.read_json(semantic.receipt(vault, sha, "review")).get("suggested_domain")
+                    except (RequestError, OSError):
+                        pass
+            current[sha] = (key, board, suggested)
+            signed_boards[folder] = board
+            if need_category and suggested in reading_canvas.AREAS:
+                categories[folder] = suggested
+        self.boards = current
+        return categories, signed_boards
+
+
+def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None, unsupported=(), cache=None):
     posted = db.execute("""SELECT b.rowid AS batch_rowid, b.*, e.at AS published FROM workflow_events e
         JOIN knowledge_batches b ON b.scope=e.scope WHERE e.kind='knowledge_finished'
         ORDER BY e.at DESC,e.id DESC LIMIT 1""").fetchone()
@@ -329,12 +422,9 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         last = articles[-1]["admitted"]
         articles = [row for row in articles if row["admitted"] >= last - 120]
 
-    ledger = knowledge._state(inside(vault, f"{knowledge.STATE}/ledger.json"))
-    anchor_mode = anchor_views.is_anchor_mode(ledger)
     mapping = locations.load(vault)
-    topic_paths = knowledge._topic_path_map(ledger["topics"], state=ledger)
-    protected = _protected_entries(vault, result, ledger, mapping, topic_paths)
-    published = list(_changes(vault, result, ledger["topics"], mapping, protected, topic_paths, as_canvas, state=ledger)) if completed else []
+    cache = cache or DashboardCache()
+    anchor_mode, protected, published = cache.history(vault, result, mapping, completed, as_canvas)
     topic_links = [line for line, _, _ in published]
     visible_events = sum(events for _, events, _ in published)
     visible_evidence = sum(evidence for _, _, evidence in published)
@@ -358,7 +448,7 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
     progress = []
     visible_times = []
     indexed_times = []
-    pending = blocked = 0
+    pending = blocked = local_only = 0
     for row in articles:
         sha = row["sha256"]
         folder = locations.resolve(row["folder"], mapping)
@@ -384,6 +474,8 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
             pending += 1
         else:
             blocked += 1
+            if row["error"] == "local_only":
+                local_only += 1
         start = moments.get("article_started")
         wait = (f"自{_clock(row['admitted'])}起（仍在排队）" if status == "排队中"
                 else _duration(row["admitted"], start))
@@ -414,6 +506,10 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         label = f"{reason} · {_clock(next_at)}后重试" if next_at > now else f"{reason} · 等待重试"
     elif current:
         label = "知识总结待处理"
+    elif not articles and not posted:
+        label = "将资料放入投放目录，收录后可在这里打开原文。"
+    elif local_only and local_only == len(articles):
+        label = "原文已保存在本机。当前未授权研读，可先打开快速预览。"
     elif newer or not posted:
         label = "等待可总结的签发材料"
     else:
@@ -440,10 +536,13 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         suffixes = sorted({Path(item).suffix.lower() or "无后缀" for item in unsupported})
         details.append(f"> 投放目录另有 {len(unsupported)} 个暂不支持格式的文件已跳过（{'、'.join(suffixes[:4])}）")
     human_rows = db.execute(
-        "SELECT sha256, folder FROM workflow WHERE phase!='ready' AND error='review_requires_human' ORDER BY admitted DESC LIMIT 6"
+        "SELECT sha256,folder,count(*) OVER () AS total FROM workflow "
+        "WHERE phase!='ready' AND error='review_requires_human' ORDER BY admitted DESC,rowid DESC LIMIT 6"
     ).fetchall()
     if human_rows:
-        details.append(f"> **需人工复核 {len(human_rows)} 篇**（可定向修复或显式确认签发）：")
+        total = human_rows[0]["total"]
+        suffix = "，以下为最近 6 篇" if total > len(human_rows) else ""
+        details.append(f"> **需人工复核 {total} 篇**{suffix}。点击原文核对后可定向修复。")
         for hrow in human_rows:
             hsha = hrow["sha256"]
             hfolder = locations.resolve(hrow["folder"], mapping)
@@ -457,20 +556,24 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
                     top_issue = f"（{len(hissues)} 条，如第 {first_i.get('source', '?')} 段：{plain(str(first_i.get('detail', ''))[:52])}）"
             except (RequestError, OSError):
                 pass
-            details.append(f"> - [[{hfolder}/固定原文.md|{_alias(hname)}]] · `{hsha[:12]}`{top_issue}")
+            target = f"{hfolder}/固定原文.md"
+            title = f"[[{target}|{_alias(hname)}]]" if inside(vault, target).is_file() else plain(hname)
+            details.append(f"> - {title} · `{hsha[:12]}`{top_issue}")
+    if as_canvas and len(progress) > 20:
+        details.append(f"> 最近 20 篇的进度，共 {len(progress)} 篇。全部原文可从资料档案打开。")
+        progress = progress[-20:]
     details.extend([">", *[f"> {line}" for line in progress]])
-    archive = "资料档案/资料索引.md"
-    checks = "资料档案/读取核验/读取核验.md"
-    links = [f"[[{archive}|按领域读文章]]", f"[[{knowledge.OVERVIEW}|按分类看知识]]"]
+    destinations = []
     if anchor_mode:
-        links = [
-            f"[[{anchor_views.BRIEF_PATH}|每日知识动态]]",
-            f"[[{anchor_views.BASE_PATH}|全局看板]]",
-            f"[[{knowledge.INDEX}|母题总览]]",
-            *links,
-        ]
-    if inside(vault, checks).is_file():
-        links.append(f"[[{checks}|读取核验]]")
+        destinations += [(anchor_views.BRIEF_PATH, "每日知识动态"), (anchor_views.BASE_PATH, "全局看板"),
+                         (knowledge.INDEX, "母题总览")]
+    if not as_canvas:
+        destinations.append(("资料档案/资料索引.md", "按领域读文章"))
+    destinations.append((knowledge.OVERVIEW, "总白板" if as_canvas else "按分类看知识"))
+    destinations.append(("资料档案/读取核验/读取核验.md", "读取核验"))
+    links = [f"[[{path}|{label}]]" for path, label in destinations if inside(vault, path).is_file()]
+    if as_canvas:
+        links.append(f"[[{reading_canvas.ARCHIVE}|资料档案]]")
     lines = ["# AFR 阅读首页", "", " · ".join(links), "",
              "> [!afr-status] 最近投放",
              f"> **{len(readable)} 篇可读** · {pending} 篇处理中 · {blocked} 篇待处理　　{label}", "",
@@ -489,15 +592,20 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         recent_lines = ["签发并发布后的知识变化会出现在这里。"]
     if as_canvas:
         progress_detail = [line.removeprefix("> ") for line in details[1:] if line != ">"]
+        current_readings = [item for _, item in sorted(readable, reverse=True)]
+        if len(current_readings) > 20:
+            current_readings = current_readings[:20] + [
+                f"[[{reading_canvas.ARCHIVE}|最近列出 20 篇，打开资料档案查看全部]]"
+            ]
         sections = [
             ("最近投放", [f"**{len(readable)} 篇可读** · {pending} 篇处理中 · {blocked} 篇待处理",
                           label]),
-            ("这批可以读的文章", [item for _, item in sorted(readable, reverse=True)]),
+            ("这批可以读的文章", current_readings),
             (recent, recent_lines),
             ("逐篇进度与批次耗时", progress_detail),
         ]
         return reading_canvas.home_page(sections, knowledge._text_node, knowledge._json_bytes,
-                                        knowledge._card_height, anchor_mode=anchor_mode)
+                                        knowledge._card_height, links=links)
     lines += ["", f"## {recent}", "", *recent_lines]
     if protected:
         lines += ["", "### 保留手改的入口", ""]
@@ -559,44 +667,27 @@ def refresh(vault, *, active=(), warning=None, circuit=None, unsupported=()):
 
 
 
-def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=()):
-    from collections import Counter, defaultdict
+def _compact_canvas(page):
+    return json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+
+
+def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=(), cache=None):
     from .workflow import database
 
+    cache = cache or DashboardCache()
     manifest = inside(vault, ".afr/reading-canvas-home.json")
     with inside(vault, ".afr/reading-home.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         with contextlib.closing(database(vault)) as db:
             db.execute("BEGIN")
-            home = render(vault, db, active, warning, as_canvas=True, circuit=circuit, unsupported=unsupported)
+            home = render(vault, db, active, warning, as_canvas=True, circuit=circuit, unsupported=unsupported,
+                          cache=cache)
             ready = db.execute("SELECT sha256,folder FROM workflow WHERE phase='ready'").fetchall()
-        ledger = knowledge._state(inside(vault, f"{knowledge.STATE}/ledger.json"))
-        mapping = locations.load(vault)
-        labels = {key: label for _, label, _, entries in knowledge.DOMAINS for key, _ in entries}
-        votes = defaultdict(Counter)
-        for topic in ledger["topics"].values():
-            area = labels.get(knowledge._category(topic))
-            if area not in reading_canvas.AREAS:
-                continue
-            for event in topic["events"]:
-                folder = locations.resolve(event["source_path"], mapping).partition("#")[0].rsplit("/", 1)[0]
-                votes[folder][area] += 1
-        categories = {folder: ("综合研究" if len(areas) > 1 and areas.most_common(2)[0][1] == areas.most_common(2)[1][1]
-                               else areas.most_common(1)[0][0]) for folder, areas in votes.items()}
-        signed_boards = {}
-        for sha, prior in ready:
-            folder = locations.resolve(prior, mapping)
-            signed_boards[folder] = _signed_board(vault, sha, prior, f"{folder}/文章白板.canvas")
-            if folder not in categories:
-                try:
-                    review_meta = semantic.read_json(semantic.receipt(vault, sha, "review"))
-                    suggested = review_meta.get("suggested_domain")
-                    if isinstance(suggested, str) and suggested in reading_canvas.AREAS:
-                        categories[folder] = suggested
-                except (RequestError, OSError):
-                    pass
-        pages = reading_canvas.archive_pages(vault, categories, knowledge._text_node,
-                                             knowledge._json_bytes, knowledge._card_height, signed_boards=signed_boards)
+        categories, signed_boards = cache.navigation(vault, ready, locations.load(vault))
+        pages = reading_canvas.archive_pages(
+            vault, categories, knowledge._text_node, _compact_canvas, knowledge._card_height,
+            signed_boards=signed_boards, entry_cache=cache.entries, heights=cache.heights,
+        )
         pages[reading_canvas.HOME] = home
         try:
             old = source_bytes(manifest)
@@ -613,8 +704,12 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
                     current = source_bytes(path)
                 except FileNotFoundError:
                     current = None
-                if current and _canvas_digest(current) == previous.get("nodes"):
-                    expected = digest(current)
+                actual = digest(current) if current is not None else None
+                if current == content and actual == expected and previous.get("nodes"):
+                    continue
+                if (current and actual != expected and previous.get("nodes")
+                        and _canvas_digest(current) == previous["nodes"]):
+                    expected = actual
                 observed = knowledge._publish_projection(path, content, expected)
             except RequestError as exc:
                 if str(exc) not in ("user_edit_conflict", "invalid_path"):

@@ -1,12 +1,14 @@
 """正式阅读白板共用的布局、证据和库内入口。"""
 import html
+import os
+import stat
 from math import ceil
 from pathlib import PurePosixPath
 import re
 
 from . import locations, semantic
 from .board_style import ROOT_COLOR, branch_color
-from .intake import inside, plain, source_bytes
+from .intake import _file_stamp, inside, plain, source_bytes
 from .library import RequestError
 
 HOME = "AFR 阅读首页.canvas"
@@ -78,36 +80,59 @@ def _explicit_reason(headline, claim, candidates):
     return best[1:] if best else None
 
 
-def archive_entries(vault, categories, signed_boards):
-    """按现有归档和已签发主题提供导航。材料不移动。"""
-    catalog = {}
+def _regular(path):
+    try:
+        return stat.S_ISREG(os.lstat(path).st_mode)
+    except FileNotFoundError:
+        return False
+
+
+def _directories(root):
+    with os.scandir(root) as entries:
+        return sorted((e for e in entries if e.is_dir(follow_symlinks=False)), key=lambda e: e.name)
+
+
+def archive_entries(vault, categories, signed_boards, *, cache=None):
+    """只缓存目录中是否有可点开的文件。目录增删、白板改名或回执变化立即重查。"""
+    catalog, current = {}, {}
     for top in ("资料档案", "资料库"):
-        root = vault / top
+        root = inside(vault, top)
         if not root.is_dir():
             continue
-        for item in sorted(root.iterdir()):
-            if not item.is_dir() or item.is_symlink():
-                continue
-            if (item / "固定原文.md").is_file():
-                folders = (item,)
-            else:
-                folders = (entry for entry in sorted(item.iterdir()) if entry.is_dir()
-                           and not entry.is_symlink() and (entry / "固定原文.md").is_file())
+        for item in _directories(root):
+            direct = _regular(f"{item.path}/固定原文.md")
+            folders = (item,) if direct else _directories(item.path)
             for folder in folders:
-                relative = folder.relative_to(vault).as_posix()
-                identity = folder.name.rsplit(" · ", 1)[-1]
+                relative = f"{top}/{item.name}" if direct else f"{top}/{item.name}/{folder.name}"
                 area = item.name if item.name in AREAS else categories.get(relative, "综合研究")
                 board = signed_boards.get(relative, f"{relative}/文章白板.canvas")
-                entry = (area, relative, folder.name.rsplit(" · ", 1)[0], board if (vault / board).is_file() else None)
+                try:
+                    stamp = _file_stamp(folder.stat(follow_symlinks=False))
+                except FileNotFoundError:
+                    continue
+                key = (stamp, board, area)
+                previous = cache.get(folder.path) if cache is not None else None
+                if previous and previous[0] == key:
+                    entry = previous[1]
+                else:
+                    if not direct and not _regular(f"{folder.path}/固定原文.md"):
+                        continue
+                    entry = (area, relative, folder.name.rsplit(" · ", 1)[0],
+                             board if _regular(inside(vault, board)) else None)
+                current[folder.path] = key, entry
+                identity = folder.name.rsplit(" · ", 1)[-1]
                 if identity not in catalog or top == "资料档案":
                     catalog[identity] = entry
+    if cache is not None:
+        cache.clear()
+        cache.update(current)
     return tuple(catalog.values())
 
 
-def archive_pages(vault, categories, node, dump, height, *, signed_boards=None):
-    entries = archive_entries(vault, categories, signed_boards or {})
+def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, entry_cache=None, heights=None):
+    entries = archive_entries(vault, categories, signed_boards or {}, cache=entry_cache)
     cards = [node("root", f"# 资料档案\n\n[[{HOME}|返回阅读首页]]", ROOT_COLOR, 0, 0, 1080, 134)]
-    pages = {}
+    pages, sizes = {}, {}
     for index, area in enumerate(AREAS):
         group = sorted((entry for entry in entries if entry[0] == area), key=lambda item: item[2])
         if not group:
@@ -120,13 +145,17 @@ def archive_pages(vault, categories, node, dump, height, *, signed_boards=None):
         y = 180
         for start in range(0, len(group), 2):
             row = []
-            for column, (_, folder, title, board) in enumerate(group[start:start + 2]):
+            for column, entry in enumerate(group[start:start + 2]):
+                _, folder, title, board = entry
                 links = f"[[{folder}/固定原文.md|固定原文]]"
                 if board:
                     links = f"[[{board}|文章白板]] · {links}"
                 text = f"## {plain(title)}\n\n{links}"
-                row.append(node(f"article-{start+column}", text, color, column * 554, y, 526,
-                                max(128, ceil(height(text) * 0.86) + 26)))
+                pixels = heights.get(entry) if heights is not None else None
+                if pixels is None:
+                    pixels = max(128, ceil(height(text) * 0.86) + 26)
+                sizes[entry] = pixels
+                row.append(node(f"article-{start+column}", text, color, column * 554, y, 526, pixels))
             group_cards.extend(row)
             y += max(card["height"] for card in row) + 36
         pages[relative] = dump({"nodes": group_cards, "edges": []})
@@ -135,20 +164,14 @@ def archive_pages(vault, categories, node, dump, height, *, signed_boards=None):
         cards[0]["text"] += f"\n\n[[{checks}|读取核验]]"
         cards[0]["height"] += 32
     pages[ARCHIVE] = dump({"nodes": cards, "edges": []})
+    if heights is not None:
+        heights.clear()
+        heights.update(sizes)
     return pages
 
 
-def home_page(sections, node, dump, height, *, anchor_mode=False):
-    if anchor_mode:
-        links = (
-            "[[00_知识动态简报.md|每日知识动态]]　·　"
-            "[[知识总结/知识全局看板.base|全局看板]]　·　"
-            "[[知识总结/知识总结索引.md|母题总览]]　·　"
-            "[[知识总结/知识总结总白板.canvas|总白板]]　·　"
-            f"[[{ARCHIVE}|资料档案]]"
-        )
-    else:
-        links = f"[[{ARCHIVE}|资料档案]]　·　[[知识总结/知识总结总白板.canvas|知识总结]]"
+def home_page(sections, node, dump, height, *, links):
+    links = "　·　".join(links)
     cards = [node("root", f"# AFR 阅读首页\n\n{links}", ROOT_COLOR, 0, 0, 1080, 152)]
     y = 194
     for index, (title, lines) in enumerate(sections):

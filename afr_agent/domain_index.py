@@ -19,6 +19,13 @@ def index_path(vault, domain, root=locations.ARCHIVE_ROOT):
     return inside(vault, f"{root}/{domain}/{name}")
 
 
+def initialize_if_empty(vault):
+    """在监听锁内为首个空资料库建立导航，不补写存量库中用户移走的索引。"""
+    if (all(p.name in {".afr", ".obsidian", ".DS_Store"} for p in vault.iterdir())
+            and all(p.name == "workflow.lock" for p in inside(vault, ".afr").iterdir())):
+        initialize(vault)
+
+
 def initialize(vault):
     """Create missing index notes without changing existing notes."""
     if not vault.is_dir():

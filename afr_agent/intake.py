@@ -850,13 +850,14 @@ def open_inbox(inbox, expected):
 def open_inbox_files(inbox, fd, *, observations=None):
     # 通过已经验证的目录描述符读取，路径在扫描期间换名也不会切换到新目录。
     for parent, dirs, names, parent_fd in os.fwalk(".", dir_fd=fd):
+        directory = inbox / parent
         if observations is not None:
-            observations["dirs"][inbox / parent] = _file_stamp(os.fstat(parent_fd))
+            observations["dirs"][directory] = _file_stamp(os.fstat(parent_fd))
         dirs[:] = sorted(d for d in dirs if not d.startswith("."))
         for name in sorted(names):
             if name.startswith((".", "~$")):
                 continue
-            yield inbox / parent / name, parent_fd
+            yield directory / name, parent_fd
 
 
 def _rename_exclusive(source, target, dir_fd):
