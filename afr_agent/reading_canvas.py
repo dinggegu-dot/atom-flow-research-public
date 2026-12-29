@@ -148,11 +148,12 @@ def empty_area_page(area, index, node, dump):
 
 COMPACT_AFTER = 120
 ARTICLES_PER_CARD = 12
+CATALOG_PAGE_SIZE = 360
 
 
-def _catalog_rows(group, color, node, heights, sizes):
+def _catalog_rows(group, color, node, heights, sizes, *, offset=0, top=180):
     """大分类按行浏览。每一篇保留白板和固定原文入口，避免 Obsidian 创建上千个独立节点。"""
-    y = 180
+    y = top
     for start in range(0, len(group), ARTICLES_PER_CARD):
         rows = []
         pixels = 104
@@ -170,13 +171,79 @@ def _catalog_rows(group, color, node, heights, sizes):
             sizes[entry] = cached
             rows.append(cached[0])
             pixels += cached[1]
-        title = f"## 第 {start + 1} 至 {start + len(chunk)} 篇" if len(chunk) > 1 else f"## 第 {start + 1} 篇"
-        yield node(f"catalog-{start}", title + "\n\n" + "\n".join(rows), color, 0, y, 1080, pixels)
+        number = offset + start
+        title = f"## 第 {number + 1} 至 {number + len(chunk)} 篇" if len(chunk) > 1 else f"## 第 {number + 1} 篇"
+        yield node(f"catalog-{number}", title + "\n\n" + "\n".join(rows), color, 0, y, 1080, pixels)
         y += pixels + 32
 
 
+def catalog_path(area, page=1):
+    suffix = f" · 第 {page} 页" if page > 1 else ""
+    return f"资料档案/{area}/{area}{suffix}.canvas"
+
+
+def catalog_area(relative):
+    match = re.fullmatch(r"资料档案/([^/]+)/\1 · 第 ([1-9][0-9]{0,7}) 页\.canvas", relative)
+    if match and match[1] in AREAS and int(match[2]) > 1:
+        return match[1]
+    return None
+
+
+def retired_catalog_page(area, node, dump, *, has_index):
+    link = f"[[{catalog_path(area)}|返回分类首页]] · " if has_index else ""
+    text = f"# {area}\n\n资料已重新分页。{link}[[{ARCHIVE}|资料档案]]"
+    return dump({"nodes": [node("root", text, ROOT_COLOR, 0, 0, 1080, 182)], "edges": []})
+
+
+def _short_title(entry):
+    title = entry[2]
+    return plain(title if len(title) <= 18 else title[:17] + "…")
+
+
+def _catalog_pages(group, area, color, node, dump, heights, sizes, can_page):
+    count = ceil(len(group) / CATALOG_PAGE_SIZE)
+    paths = [catalog_path(area, i + 1) for i in range(count)]
+    # 用户可能占用同名文件或移走过一页。分类首页回退到全量目录，不把链接指向未知文件。
+    if can_page and not all(can_page(path) for path in paths[1:]):
+        paths = paths[:1]
+    if len(paths) == 1:
+        cards = [node("root", f"# {area}\n\n[[{ARCHIVE}|返回资料档案]]", color, 0, 0, 1080, 134)]
+        cards.extend(_catalog_rows(group, color, node, heights, sizes))
+        yield paths[0], dump({"nodes": cards, "edges": []})
+        return
+    ranges = []
+    for i, path in enumerate(paths):
+        start = i * CATALOG_PAGE_SIZE
+        end = min(len(group), start + CATALOG_PAGE_SIZE)
+        label = f"[[{path}|第 {i + 1} 页]]" if i else "第 1 页（本页）"
+        ranges.append(f"- {label}　{_short_title(group[start])} 至 {_short_title(group[end - 1])}")
+    # 先写分册，再让首页提供入口。首篇签发与原文定位路径均不受分页影响。
+    for i in reversed(range(count)):
+        offset = i * CATALOG_PAGE_SIZE
+        links = [f"[[{ARCHIVE}|资料档案]]"]
+        if i:
+            links.append(f"[[{paths[0]}|分类首页]]")
+        if i > 1:
+            links.append(f"[[{paths[i-1]}|上一页]]")
+        if i + 1 < count:
+            links.append(f"[[{paths[i+1]}|下一页]]")
+        heading = f"# {area}　{i+1} / {count}\n\n{' · '.join(links)}"
+        cards = [node("root", heading, color, 0, 0, 1080, 134)]
+        top = 180
+        if not i:
+            for j in range(0, count, 12):
+                batch = ranges[j:j+12]
+                text = f"## 按标题查找 · 共 {len(group)} 篇\n\n" + "\n".join(batch)
+                pixels = 104 + 36 * len(batch)
+                cards.append(node(f"pages-{j}", text, color, 0, top, 1080, pixels))
+                top += pixels + 32
+        cards.extend(_catalog_rows(group[offset:offset+CATALOG_PAGE_SIZE], color, node, heights, sizes,
+                                   offset=offset, top=top))
+        yield paths[i], dump({"nodes": cards, "edges": []})
+
+
 def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, entry_cache=None,
-                  heights=None, dirty=None, containers=None):
+                  heights=None, dirty=None, containers=None, can_page=None):
     entries = archive_entries(vault, categories, signed_boards or {}, cache=entry_cache, dirty=dirty,
                               containers=containers)
     cards = [node("root", f"# 资料档案\n\n[[{HOME}|返回阅读首页]]", ROOT_COLOR, 0, 0, 1080, 134)]
@@ -185,15 +252,15 @@ def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, 
         group = sorted((entry for entry in entries if entry[0] == area), key=lambda item: item[2])
         if not group:
             continue
-        relative = f"资料档案/{area}/{area}.canvas"
+        relative = catalog_path(area)
         color = branch_color(index)
+        position = len(cards) - 1
         cards.append(node(f"area-{index}", f"## [[{relative}|{area}]]\n\n{len(group)} 篇材料",
-                          color, len(pages) % 2 * 554, 176 + len(pages) // 2 * 152, 526, 116))
-        group_cards = [node("root", f"# {area}\n\n[[{ARCHIVE}|返回资料档案]]", color, 0, 0, 1080, 134)]
+                          color, position % 2 * 554, 176 + position // 2 * 152, 526, 116))
         if len(group) > COMPACT_AFTER:
-            group_cards.extend(_catalog_rows(group, color, node, heights, sizes))
-            pages[relative] = dump({"nodes": group_cards, "edges": []})
+            pages.update(_catalog_pages(group, area, color, node, dump, heights, sizes, can_page))
             continue
+        group_cards = [node("root", f"# {area}\n\n[[{ARCHIVE}|返回资料档案]]", color, 0, 0, 1080, 134)]
         y = 180
         for start in range(0, len(group), 2):
             row = []

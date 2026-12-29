@@ -758,12 +758,25 @@ def _compact_canvas(page):
     return json.dumps(page, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
 
+def _catalog_page_available(vault, relative, saved):
+    prior = saved.get(relative)
+    try:
+        current = source_bytes(inside(vault, relative))
+    except FileNotFoundError:
+        return prior is None
+    except (RequestError, IsADirectoryError):
+        return False
+    return bool(prior and (digest(current) == prior.get("bytes")
+                           or prior.get("nodes") and _canvas_digest(current) == prior["nodes"]))
+
+
 def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=(), cache=None, pending_files=0,
                    previews_pending=0):
     from .workflow import database
 
     cache = cache or DashboardCache()
     cache.progress = cache._progress(vault, active)
+    inside(vault, ".afr").mkdir(exist_ok=True)
     manifest = inside(vault, ".afr/reading-canvas-home.json")
     with inside(vault, ".afr/reading-home.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -775,25 +788,39 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
         cache._sample()
         categories, signed_boards = cache.navigation(vault, ready, locations.load(vault))
         containers = {}
-        pages = reading_canvas.archive_pages(
-            vault, categories, knowledge._text_node, _compact_canvas, knowledge._card_height,
-            signed_boards=signed_boards, entry_cache=cache.entries, heights=cache.heights, dirty=cache.dirty,
-            containers=containers,
-        )
-        cache.containers = containers
-        cache.track(vault)
-        pages[reading_canvas.HOME] = home
         try:
             old = source_bytes(manifest)
             saved = json.loads(old)
         except FileNotFoundError:
             old, saved = None, {}
+        protected = []
+
+        def can_page(relative):
+            if _catalog_page_available(vault, relative, saved):
+                return True
+            protected.append(relative)
+            return False
+
+        pages = reading_canvas.archive_pages(
+            vault, categories, knowledge._text_node, _compact_canvas, knowledge._card_height,
+            signed_boards=signed_boards, entry_cache=cache.entries, heights=cache.heights, dirty=cache.dirty,
+            containers=containers, can_page=can_page,
+        )
+        cache.containers = containers
+        cache.track(vault)
+        pages[reading_canvas.HOME] = home
         # 移走某类最后一篇后，仍在库中的旧生成页不能留下坏链。手写内容同样受下方校验保护。
         for index, area in enumerate(reading_canvas.AREAS):
-            relative = f"资料档案/{area}/{area}.canvas"
+            relative = reading_canvas.catalog_path(area)
             if relative in saved and relative not in pages and inside(vault, relative).is_file():
                 pages[relative] = reading_canvas.empty_area_page(area, index, knowledge._text_node, _compact_canvas)
-        protected = []
+        for relative in saved:
+            if relative in pages or relative in protected:
+                continue
+            area = reading_canvas.catalog_area(relative)
+            if area and can_page(relative):
+                pages[relative] = reading_canvas.retired_catalog_page(
+                    area, knowledge._text_node, _compact_canvas, has_index=reading_canvas.catalog_path(area) in pages)
         for relative, content in pages.items():
             path = inside(vault, relative)
             previous = saved.get(relative, {})

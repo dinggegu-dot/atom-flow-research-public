@@ -7,7 +7,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from afr_agent import __main__, dashboard, domain_index, knowledge, reading_canvas, semantic, workflow
+from afr_agent import __main__, dashboard, domain_index, knowledge, reading_canvas, semantic, vault_links, workflow
 from afr_agent.tests import test_questions
 
 
@@ -170,6 +170,87 @@ class ReadingHomeTests(unittest.TestCase):
         page.write_text(json.dumps({"nodes": nodes, "edges": []}, ensure_ascii=False))
         self.assertIn(page.relative_to(self.vault).as_posix(), self.refresh()["protected_paths"])
         self.assertIn("手写试验批次", page.read_text())
+
+    def test_paged_catalog_keeps_every_link_after_moves_signing_and_shrink(self):
+        name = "科技与产业"
+        area = self.vault / "资料档案" / name
+        folders = []
+        for n in range(721):
+            folder = area / f"资料第{n:03d}组 · {n:016x}"
+            folder.mkdir(parents=True)
+            (folder / "固定原文.md").write_text("合成材料")
+            folders.append(folder)
+        paths = [reading_canvas.catalog_path(name, i) for i in (1, 2, 3)]
+
+        def check_links():
+            catalog = vault_links.Vault(self.vault)
+            fixed = []
+            for relative in [reading_canvas.HOME, reading_canvas.ARCHIVE, *paths]:
+                nodes = sorted(catalog.canvas(relative)["nodes"], key=lambda item: (item["x"], item["y"]))
+                for previous, current in zip(nodes, nodes[1:]):
+                    if previous["x"] == current["x"]:
+                        self.assertLess(previous["y"] + previous["height"], current["y"])
+                for raw in catalog.document_refs(relative):
+                    self.assertIsNone(catalog.check(relative, raw), (relative, raw))
+                    if raw.endswith("/固定原文.md"):
+                        fixed.append(raw)
+            expected = [(folder / "固定原文.md").relative_to(self.vault).as_posix() for folder in folders]
+            self.assertCountEqual(fixed, expected)
+
+        self.assertFalse(self.refresh()["protected_paths"])
+        self.assertEqual([(self.vault / p).read_text().count("/固定原文.md") for p in paths], [360, 360, 1])
+        check_links()
+        folders[700] = folders[700].rename(area / "000 前移的标题 · 00000000000002bc")
+        before = area / "001 新增资料 · 0000000000000aaa"
+        before.mkdir()
+        (before / "固定原文.md").write_text("追加内容")
+        folders.append(before)
+        board = folders[370] / "文章白板.canvas"
+        board.write_text('{"nodes":[],"edges":[]}')
+        with closing(workflow.database(self.vault)) as db, db:
+            db.execute("INSERT INTO workflow(sha256,folder,admitted,phase) VALUES(?,?,1,'ready')",
+                       ("b" * 64, board.parent.relative_to(self.vault).as_posix()))
+        self.refresh()
+        self.assertIn("前移的标题", (self.vault / paths[0]).read_text())
+        self.assertIn(board.relative_to(self.vault).as_posix(), (self.vault / paths[1]).read_text())
+        check_links()
+        moved = self.vault.parent / "移出的档案"
+        moved.mkdir()
+        for folder in folders[:370]:
+            folder.rename(moved / folder.name)
+        folders = folders[370:]
+        self.assertFalse(self.refresh()["protected_paths"])
+        check_links()
+        for relative in paths[1:]:
+            self.assertIn("返回分类首页", (self.vault / relative).read_text())
+
+    def test_page_collision_manual_edits_and_missing_page_fall_back_to_first_page(self):
+        name = "科技与产业"
+        area = self.vault / "资料档案" / name
+        for n in range(126):
+            folder = area / f"合成材料{n:03}"
+            folder.mkdir(parents=True)
+            (folder / "固定原文.md").write_text("合成内容")
+        first = self.vault / reading_canvas.catalog_path(name)
+        second = reading_canvas.catalog_path(name, 2)
+        path = self.vault / second
+        with patch.object(reading_canvas, "CATALOG_PAGE_SIZE", 120):
+            path.write_text("现有同名文件")
+            self.assertIn(second, self.refresh()["protected_paths"])
+            self.assertEqual(path.read_text(), "现有同名文件")
+            self.assertNotIn(second, first.read_text())
+            self.assertEqual(first.read_text().count("/固定原文.md"), 126)
+            path.rename(self.vault.parent / "已有笔记")
+            self.assertFalse(self.refresh()["protected_paths"])
+            self.assertIn(second, first.read_text())
+            path.write_text("手写内容")
+            self.assertIn(second, self.refresh()["protected_paths"])
+            self.assertEqual(path.read_text(), "手写内容")
+            self.assertEqual(first.read_text().count("/固定原文.md"), 126)
+            path.rename(self.vault.parent / "移动后的笔记")
+            self.assertIn(second, self.refresh()["protected_paths"])
+            self.assertFalse(path.exists())
+            self.assertNotIn(second, first.read_text())
 
     def test_external_arrival_and_last_removal_leave_a_navigable_empty_category(self):
         with closing(workflow.database(self.vault)):
