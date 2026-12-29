@@ -135,6 +135,7 @@ def _create_schema(db):
     columns = {row[1] for row in db.execute("PRAGMA table_info(workflow_events)")}
     if "detail" not in columns:
         db.execute("ALTER TABLE workflow_events ADD COLUMN detail TEXT")
+    db.execute("CREATE INDEX IF NOT EXISTS workflow_admitted ON workflow(admitted)")
     db.execute("CREATE INDEX IF NOT EXISTS workflow_events_scope ON workflow_events(kind,scope,id)")
     db.execute("CREATE INDEX IF NOT EXISTS workflow_events_timeline ON workflow_events(scope,kind,at)")
 

@@ -67,6 +67,20 @@ class ReadingHomeTests(unittest.TestCase):
         self.assertEqual(self.refresh()["protected_paths"], [reading_canvas.HOME])
         self.assertEqual(json.loads(self.home.read_text()), page)
 
+    def test_large_local_queue_retains_correct_totals_and_only_the_last_twenty_rows(self):
+        with closing(workflow.database(self.vault)) as db, db:
+            db.executemany("INSERT INTO workflow(sha256,folder,admitted,error) VALUES(?,?,?,'local_only')",
+                           ((f"{n:064x}", f"合成文件{n:03d}", 1000 + n) for n in range(180)))
+            rows, newer, omitted, first = dashboard._home_articles(db, set(), set(), (), None, as_canvas=True)
+            self.assertEqual((len(rows), newer, omitted, first), (20, False, 101, 1059))
+            self.assertEqual([r["folder"] for r in rows], [f"合成文件{n:03d}" for n in range(160, 180)])
+        self.refresh()
+        content = self.home.read_text()
+        self.assertIn("121 篇待处理", content)
+        self.assertIn("共 121 篇", content)
+        self.assertIn("合成文件160", content)
+        self.assertNotIn("合成文件159", content)
+
     def test_alias_and_archive_deletion_invalidate_cached_entries(self):
         sha, folder = self.fixture.article("合成样本", "试验样本分为两个组。")
         relative = folder.relative_to(self.vault).as_posix()

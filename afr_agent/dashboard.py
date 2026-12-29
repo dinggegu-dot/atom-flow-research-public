@@ -448,6 +448,39 @@ class DashboardCache:
         return categories, signed_boards
 
 
+def _home_articles(db, scopes, current_scopes, active, completed, *, as_canvas):
+    """首次本地投放只需最近 20 行和计数。签发后仍逐篇验证可读入口。"""
+    if as_canvas and not (scopes or current_scopes or active) and completed is None:
+        count, first, local = db.execute("""
+            SELECT count(*),min(admitted),sum(phase!='ready' AND error='local_only')
+            FROM workflow WHERE admitted >= (SELECT max(admitted) FROM workflow) - 120
+        """).fetchone()
+        if count and local == count:
+            rows = db.execute("""SELECT sha256,folder,phase,error,admitted,attempts,next_at FROM workflow
+                              ORDER BY admitted DESC,rowid DESC LIMIT ?""", (min(count, 20),)).fetchall()
+            return list(reversed(rows)), False, count - len(rows), first
+    articles = db.execute("""SELECT w.sha256,w.folder,w.phase,w.error,w.admitted,w.attempts,w.next_at,
+        s.scope AS knowledge_scope,
+        EXISTS (SELECT 1 FROM domain_navigation_verified n WHERE n.sha256=w.sha256) AS indexed,
+        (SELECT max(at) FROM workflow_events e WHERE e.scope=w.sha256 AND e.kind='article_signed') AS signed
+        FROM workflow w LEFT JOIN knowledge_sources s USING(sha256) ORDER BY admitted,w.rowid""").fetchall()
+    newest_batch_intake = max((row["admitted"] for row in articles if row["sha256"] in scopes), default=0)
+    tail = [row for row in articles if row["sha256"] in current_scopes or row["sha256"] in active or (
+        row["knowledge_scope"] is None and row["sha256"] not in scopes and completed is not None and (
+            (row["signed"] is not None and row["signed"] > completed)
+            or row["admitted"] >= int(completed) + 1
+            or row["admitted"] >= newest_batch_intake and row["phase"] != "ready"))]
+    newer = bool(tail)
+    if newer:
+        articles = tail
+    elif scopes:
+        articles = [row for row in articles if row["sha256"] in scopes]
+    elif articles:
+        last = articles[-1]["admitted"]
+        articles = [row for row in articles if row["admitted"] >= last - 120]
+    return articles, newer, 0, articles[0]["admitted"] if articles else None
+
+
 def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None, unsupported=(), cache=None,
            pending_files=0, previews_pending=0):
     posted = db.execute("""SELECT b.rowid AS batch_rowid, b.*, e.at AS published FROM workflow_events e
@@ -469,24 +502,9 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
     scopes = set(result.get("new_versions", ()))
     current_scopes = set(active_result.get("new_versions", ()))
     completed = posted["published"] if posted else None
-    articles = db.execute("""SELECT w.*,s.scope AS knowledge_scope,
-        EXISTS (SELECT 1 FROM domain_navigation_verified n WHERE n.sha256=w.sha256) AS indexed,
-        (SELECT max(at) FROM workflow_events e WHERE e.scope=w.sha256 AND e.kind='article_signed') AS signed
-        FROM workflow w LEFT JOIN knowledge_sources s USING(sha256) ORDER BY admitted,w.rowid""").fetchall()
-    newest_batch_intake = max((row["admitted"] for row in articles if row["sha256"] in scopes), default=0)
-    tail = [row for row in articles if row["sha256"] in current_scopes or row["sha256"] in active or (
-        row["knowledge_scope"] is None and row["sha256"] not in scopes and completed is not None and (
-            (row["signed"] is not None and row["signed"] > completed)
-            or row["admitted"] >= int(completed) + 1
-            or row["admitted"] >= newest_batch_intake and row["phase"] != "ready"))]
-    newer = bool(tail)
-    if newer:
-        articles = tail
-    elif scopes:
-        articles = [row for row in articles if row["sha256"] in scopes]
-    elif articles:
-        last = articles[-1]["admitted"]
-        articles = [row for row in articles if row["admitted"] >= last - 120]
+    articles, newer, earlier_local, begin = _home_articles(
+        db, scopes, current_scopes, active, completed, as_canvas=as_canvas)
+    article_count = earlier_local + len(articles)
 
     mapping = locations.load(vault)
     cache = cache or DashboardCache()
@@ -517,7 +535,8 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
     progress = []
     visible_times = []
     indexed_times = []
-    pending = blocked = local_only = 0
+    pending = 0
+    blocked = local_only = earlier_local
     for position, row in enumerate(articles):
         sha = row["sha256"]
         if row["phase"] != "ready":
@@ -584,18 +603,17 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         label = "知识总结待处理"
     elif not articles and not posted:
         label = "将资料放入投放目录，收录后可在这里打开原文。"
-    elif local_only and local_only == len(articles):
+    elif local_only and local_only == article_count:
         label = "原文已保存在本机。当前未授权研读，可先从资料档案打开原文。"
     elif newer or not posted:
         label = "等待可总结的签发材料"
     else:
         label = " · ".join(changes)
 
-    begin = min((row["admitted"] for row in articles), default=None)
     observed = [at for at in visible_times if at is not None]
     first = min(observed) if observed and len(observed) == len(visible_times) else None
     first_index = min(indexed_times) if indexed_times and None not in indexed_times else None
-    all_readable = max(observed) if first is not None and len(readable) == len(articles) else None
+    all_readable = max(observed) if first is not None and len(readable) == article_count else None
     recent = "上一批的主题变化" if newer else "这批有哪些变化"
     if completed and topic_links:
         recent += f" · {_clock(completed)}发布"
@@ -646,8 +664,8 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         label = f"还有 {pending_files} 个文件待收录。{label}"
     if previews_pending:
         label = f"{previews_pending} 篇预览待补写，可先打开固定原文。{label}"
-    if as_canvas and len(articles) > 20:
-        details.append(f"> 最近 20 篇的进度，共 {len(articles)} 篇。全部原文可从资料档案打开。")
+    if as_canvas and article_count > 20:
+        details.append(f"> 最近 20 篇的进度，共 {article_count} 篇。全部原文可从资料档案打开。")
         progress = progress[-20:]
     details.extend([">", *[f"> {line}" for line in progress]])
     destinations = []
