@@ -68,6 +68,25 @@ def database_files(vault, name):
     return tuple(stamp(vault / ".afr" / (name + suffix)) for suffix in ("", "-wal"))
 
 
+def date_revision(vault):
+    with reading_store.reader(vault, ".afr/intake.sqlite") as db:
+        if db is None or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_time_revision'").fetchone():
+            return ()
+        row = db.execute("SELECT epoch,changes,marker FROM source_time_revision WHERE id=1").fetchone()
+        return tuple(row or ())
+
+
+def external_dates(previous, current, added, before_scan):
+    if previous is None:
+        return False
+    if not previous or not current or previous[0] != current[0]:
+        return True
+    if added == 0:
+        return previous != current
+    return before_scan != previous or current[1] != previous[1] + added
+
+
 def queue_files(vault):
     # 外部补录、恢复或替换数据库后，需要重新核对收录与入队的对应关系。
     return database_files(vault, "intake.sqlite"), database_files(vault, "workflow.sqlite")

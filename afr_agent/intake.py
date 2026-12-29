@@ -587,6 +587,15 @@ def _create_schema(conn):
     conn.execute("CREATE TABLE IF NOT EXISTS articles (sha TEXT PRIMARY KEY, folder TEXT NOT NULL)")
     conn.execute("CREATE TABLE IF NOT EXISTS receipts (sha TEXT PRIMARY KEY, payload BLOB NOT NULL, evidence TEXT, reading TEXT, readable INTEGER)")
     conn.execute("CREATE TABLE IF NOT EXISTS source_times (sha TEXT PRIMARY KEY, modified_ns INTEGER NOT NULL)")
+    # 预览、出箱和 WAL 检查点也会改变库文件时间。只在日期表变动时推进版本，
+    # 包括由旧版 AFR 或库外修复工具写入的日期。随机标识用于区分备份的不同分支。
+    conn.execute("CREATE TABLE IF NOT EXISTS source_time_revision "
+                 "(id INTEGER PRIMARY KEY CHECK(id=1), epoch BLOB, changes INTEGER, marker BLOB)")
+    conn.execute("INSERT OR IGNORE INTO source_time_revision VALUES(1,randomblob(16),0,randomblob(16))")
+    for operation in ("INSERT", "UPDATE", "DELETE"):
+        conn.execute(f"CREATE TRIGGER IF NOT EXISTS source_time_{operation.lower()} "
+                     f"AFTER {operation} ON source_times BEGIN "
+                     "UPDATE source_time_revision SET changes=changes+1, marker=randomblob(16) WHERE id=1; END")
 
 
 def _scan_versions(conn, vault, moved, present, *, incremental):
@@ -638,6 +647,9 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
             if observations is not None:
                 observations.update(dirs={}, files=[], confirmed={}, excluded={})
                 observations.setdefault("dated_sources", set())
+                if previous_scan is not None:
+                    observations["prior_date_revision"] = conn.execute(
+                        "SELECT epoch,changes,marker FROM source_time_revision WHERE id=1").fetchone()
             dates_recorded = 0
             targets = {}
             added, errors, skipped = [], [], 0

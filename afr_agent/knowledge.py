@@ -1459,6 +1459,11 @@ def _render_topic(identifier, topic, mapping, topic_paths=None, *, vault=None, s
     page, canvas = _topic_paths(identifier, topic_paths)
     title = _title(topic)
     events = sorted(topic["events"], key=_source_order)
+    # 精简索引不能当完整知识账本发布。缺少旧出处或修订关系时保留原页并交还核对。
+    required = {"supersedes", "published_at", "admitted_at", "recorded_at", "article_title",
+                "origin", "date", "stage", "kind", "id", "quote", "claim", "source_path", "card_path"}
+    if any(not required.issubset(event) for event in events):
+        raise RequestError("invalid_knowledge_state")
     replaced = {event["supersedes"]: event["id"] for event in events if event["supersedes"]}
     hierarchy = topic.get("reading_hierarchy")
     paths = _argument_paths(canvas, topic["events"])

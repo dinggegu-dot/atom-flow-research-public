@@ -58,6 +58,16 @@ class OutputRecoveryTests(unittest.TestCase):
                 workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
                 self.assertEqual(writer.execute("SELECT count(*) FROM output_dirty").fetchone()[0], 0)
 
+    def test_incomplete_projection_source_does_not_interrupt_intake_or_rewrite_ledger(self):
+        path = self.vault / knowledge.STATE / "ledger.json"
+        before = path.read_bytes()
+        (self.inbox / "增量.md").write_text("精简旧记录不应打断其余材料收录。")
+        with workflow.WatchJobs() as jobs:
+            result = workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
+            self.assertEqual(result["collected"], 1)
+            self.assertIn("invalid_knowledge_state", {item["error"] for item in result["errors"]})
+            self.assertEqual(path.read_bytes(), before)
+
     def test_source_outbox_read_error_preserves_pending_work(self):
         source = self.vault / fast_index.OUTBOX_PATH
         real_connect = storage.connect

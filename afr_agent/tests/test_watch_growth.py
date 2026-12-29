@@ -473,6 +473,33 @@ class SourceDates(unittest.TestCase):
                 self.assertEqual(publish.call_args.kwargs["selected"], {"k-test"})
                 self.assertEqual(publish.call_args.args[2]["topics"]["k-test"]["events"][0]["source_modified_ns"], 1)
 
+    def test_unrelated_intake_writes_do_not_trigger_date_rebuilds(self):
+        with workflow.WatchJobs() as jobs:
+            def cycle():
+                return workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
+
+            cycle()
+            with closing(storage.connect(self.vault / ".afr/intake.sqlite")) as db, db:
+                db.execute("CREATE TABLE unrelated(id INTEGER PRIMARY KEY)")
+            with patch.object(knowledge, "refresh_views", side_effect=AssertionError):
+                cycle()
+                cycle()
+
+    def test_clock_observes_delete_and_reinsert_even_when_row_count_is_constant(self):
+        with workflow.WatchJobs() as jobs:
+            def cycle():
+                return workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
+
+            cycle()
+            with closing(storage.connect(self.vault / ".afr/intake.sqlite")) as db, db:
+                db.execute("DELETE FROM source_times WHERE sha=?", (self.sha,))
+                db.execute("INSERT INTO source_times VALUES(?,42)", (self.sha,))
+            with patch.object(knowledge, "_projections", return_value={}), \
+                    patch.object(knowledge, "_publish", return_value=[]) as publish:
+                cycle()
+                event = publish.call_args.args[2]["topics"]["k-test"]["events"][0]
+                self.assertEqual(event["source_modified_ns"], 42)
+
     def test_late_date_update_is_not_remembered_as_already_applied(self):
         with workflow.WatchJobs() as jobs:
             def cycle():
