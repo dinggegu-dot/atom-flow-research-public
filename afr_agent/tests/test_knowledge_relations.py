@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from afr_agent import anchor_views, dashboard, knowledge, semantic, workflow
+from afr_agent import anchor_views, curator, dashboard, knowledge, semantic, workflow
 from afr_agent.library import RequestError
 from afr_agent.tests import test_questions
 
@@ -137,6 +137,53 @@ class KnowledgeRelationTests(unittest.TestCase):
         self.assertEqual(replay["added_evidence_links"], 0)
         self.assertEqual(replay["evidence_links"], result["evidence_links"])
         self.assertEqual(self.topic(topic), after)
+
+    def test_partial_scope_keeps_topic_identity_local_in_batch_and_curator(self):
+        secret = "合成保密甲线"
+        first = self.article("甲公司机器人项目批准十亿元预算。", "甲公司")
+        withheld = self.article(f"{secret}机器人项目由乙公司报价。", f"乙公司{secret}")
+        initial = self.update([first, withheld], dimension="技术投入" + secret, overview=secret)
+        tid, = initial["topic_ids"]
+        third = self.article("丙公司核对机器人项目投入，首批合同已签署。", "丙公司", stage="签约")
+        fourth = self.article("丁公司独立核对机器人项目十亿元的预算批文。", "丁公司",
+                              relation="佐证", related=initial["event_ids"][0])
+        allowed = [first["sha256"], third["sha256"], fourth["sha256"]]
+        self.policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": allowed}))
+        calls = []
+
+        def inspect(payload):
+            calls.append(1)
+            rendered = json.dumps(payload, ensure_ascii=False)
+            self.assertNotIn(secret, rendered)
+            self.assertNotIn(withheld["sha256"], rendered)
+            if "existing_topics" in payload:
+                existing, = payload["existing_topics"]
+                self.assertTrue(existing["partial_scope"])
+                self.assertEqual((existing["object"], existing["dimension"]), ("", ""))
+                original, = existing["recent_events"]
+                self.assertEqual(original["claim"], first["quote"])
+
+        result = self.update([third], topic=tid, previous=[first["sha256"]],
+                             inspect=inspect, overview="片面补充不应覆盖")
+        self.assertEqual((result["added_events"], result["deferred_topics"]), (1, 0))
+
+        def reply(_instructions, payload, schema):
+            inspect(payload)
+            if schema == curator.CURATOR_TURN_SCHEMA:
+                link = {**fourth, "card_id": fourth["topic_id"]}
+                return {"action": "commit", "tool_calls": [], "updates": [
+                    {"topic_id": tid, "object": "机器人项目", "dimension": "预算复核",
+                     "category": "robot-investment", "links": [link]}]}
+            self.assertNotIn("draft_validation_issues", payload)
+            return {"approved_topic_numbers": [1], "dropped_topic_numbers": [],
+                    "patched_topics": [], "added_topics": []}
+
+        result = curator.run(self.vault, [fourth["sha256"]], self.policy, reply)
+        self.assertEqual((result["added_evidence_links"], result["deferred_topics"]), (1, 0))
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(self.topic(tid)["dimension"], "技术投入" + secret)
+        self.assertEqual(self.topic(tid)["overview"], secret)
+        self.assertEqual(len(self.topic(tid)["events"]), 3)
 
     def test_same_supporting_origin_counts_once_and_digest_only_exposes_approved_links(self):
         original = self.article("甲公司机器人项目批准十亿元预算。", "甲公司")

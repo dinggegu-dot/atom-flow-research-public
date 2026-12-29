@@ -408,7 +408,7 @@ def _authorized_catalog(state, authorized_versions, *, selected=None):
         if not events:
             continue
         if not complete:
-            events = [quote_only(event) for event in events]
+            events = [quote_only(event, authorized_versions) for event in events]
         ids = {event["id"] for event in events}
         catalog[identifier] = {
             "id": identifier,

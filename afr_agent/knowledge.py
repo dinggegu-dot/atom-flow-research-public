@@ -16,6 +16,7 @@ from . import anchor_views, knowledge_hierarchy, locations, reading_canvas, read
 from .board_style import ROOT_COLOR, branch_color
 from .codex import measured, run_structured
 from .material_quality import reading_limits
+from .knowledge_access import quote_only, validation_events, visible_events
 from .evidence_quality import display_mismatch, excerpt as source_excerpt, fact_key, opposing_values, valid_date as _valid_date, whole_quote
 from .intake import _file_stamp, digest, exclusive_json, inside, plain, source_bytes, source_day
 from .library import RequestError
@@ -448,11 +449,23 @@ def _topic_digest(topics, articles, scope, new_sources=None):
                              or article["sha256"] in new_sources)
     ranked = []
     for identifier, topic in topics.items():
-        events = [event for event in topic["events"] if event["sha256"] in scope]
-        # 每次只发送本批许可证据。主题名也须能由本批材料词项支持。
-        labels = _words(topic["object"] + " " + topic["dimension"])
-        hits = len(terms & labels)
-        if events and hits >= max(1, (len(labels) + 1) // 2):
+        events, complete = visible_events(topic, scope)
+        if not events:
+            continue
+        if complete:
+            labels = _words(topic["object"] + " " + topic["dimension"])
+            hits = len(terms & labels)
+            matched = hits >= max(1, (len(labels) + 1) // 2)
+        else:
+            # 同一母题的名称和旧判断可能来自另一篇。只用本批明确带入的旧原文进行匹配。
+            if new_sources is not None and all(event["sha256"] in new_sources for event in events):
+                continue
+            events = [quote_only(event, scope) for event in events]
+            labels = _words(" ".join(event["quote"] for event in events))
+            hits = len(terms & labels)
+            matched = bool(incoming & labels)
+            topic = {"object": "", "dimension": "", "category": _category(topic), "partial_scope": True}
+        if matched:
             # 旧的原始判断也可能是新佐证或更正的目标，优先提供与来料有关的记录。
             relevant = sorted(enumerate(events), key=lambda pair: (
                 len(incoming & _words(pair[1]["claim"] + " " + pair[1].get("origin", ""))), pair[0]),
@@ -460,7 +473,7 @@ def _topic_digest(topics, articles, scope, new_sources=None):
             ranked.append((len(incoming & labels), hits, identifier, topic, relevant))
 
     def event_digest(event, visible_ids):
-        detail = {key: event[key] for key in
+        detail = {key: event.get(key, "") for key in
                   ("id", "date", "stage", "kind", "claim", "origin", "independence", "sha256")}
         if event.get("supersedes") in visible_ids:
             detail["supersedes"] = event["supersedes"]
@@ -477,6 +490,7 @@ def _topic_digest(topics, articles, scope, new_sources=None):
         visible_ids = {event["id"] for event in events}
         return {"id": identifier, "object": topic["object"], "dimension": topic["dimension"],
                 "category": _category(topic),
+                **({"partial_scope": True} if topic.get("partial_scope") else {}),
                 "recent_events": [event_digest(event, visible_ids) for event in events]}
 
     selected = sorted(ranked, reverse=True)[:12]
@@ -825,6 +839,11 @@ def _inspect_topic_updates(result, pointers, known, catalog, new_sources, *, rev
             deferred += 1
             diagnostics.append({"topic_index": topic_index, "reason": "invalid_tier"})
             continue
+        # 直到本机核验才按固定 ID 对齐隐藏的母题身份。任何送审数据均不回填本地名称。
+        tid = topic["topic_id"]
+        if isinstance(tid, str) and tid in known and catalog.get(tid, {}).get("partial_scope"):
+            topic = {k: v for k, v in topic.items() if k not in TOPIC_CARD_FIELDS and k not in TOPIC_ANCHOR_FIELDS}
+            topic.update(object=known[tid]["object"], dimension=known[tid]["dimension"])
         if (not _bounded_string(topic["topic_id"], 26, empty=True)
                 or not _bounded_string(topic["object"], 100)
                 or not _bounded_string(topic["dimension"], 100)
@@ -844,7 +863,7 @@ def _inspect_topic_updates(result, pointers, known, catalog, new_sources, *, rev
             deferred += 1
             diagnostics.append({"topic_index": topic_index, "reason": "existing_topic_label_mismatch"})
             continue
-        permitted = {event["id"]: event for event in catalog.get(identifier, {}).get("recent_events", ())}
+        permitted = validation_events(catalog.get(identifier, {}), prior)
         aliases = {}
         resolved, event_issues = _related_events_isolated(
             topic["events"], pointers, permitted, new_sources if prior else None, aliases=aliases,
