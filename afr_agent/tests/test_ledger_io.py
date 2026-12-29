@@ -3,6 +3,8 @@ from contextlib import closing
 import errno
 import json
 import os
+import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
@@ -220,6 +222,13 @@ class LedgerTests(unittest.TestCase):
             knowledge._state(self.path)
         with self.assertRaisesRegex(RequestError, "knowledge_write_interrupted"):
             knowledge._save(self.path, self.data)
+        for command in ("refresh-views", "dashboard"):
+            result = subprocess.run([sys.executable, "-B", "-m", "afr_agent", command, "--vault", str(self.vault)],
+                                    check=False, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertEqual(json.loads(result.stdout)["error"], "knowledge_write_interrupted")
+        from afr_agent import progress
+        self.assertEqual(progress.summary(self.vault)["knowledge"]["ledger_error"], "knowledge_write_interrupted")
         self.assertEqual([entry.read_bytes() for entry in self.path.parent.iterdir()], [original])
 
     def test_inplace_edit_immediately_after_replacement_is_never_signed(self):

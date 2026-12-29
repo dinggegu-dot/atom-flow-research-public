@@ -363,8 +363,6 @@ class ResearchTools:
         if self._snapshot is not None:
             return self._snapshot
         ledger_path = inside(self.vault, f"{knowledge.STATE}/ledger.json")
-        if not ledger_path.is_file():
-            return {"topics": {}}
         return knowledge._state(ledger_path)
 
     @staticmethod

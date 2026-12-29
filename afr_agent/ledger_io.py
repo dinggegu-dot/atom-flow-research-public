@@ -201,6 +201,16 @@ def _check_interrupted(path):
         raise RequestError("knowledge_write_interrupted")
 
 
+def present(path):
+    """只有没有未完成写入的空目录才能当新库。入口和发布检查共用判断。"""
+    if path.is_file():
+        return True
+    if path.is_symlink() or path.exists():
+        raise RequestError("invalid_knowledge_state")
+    _check_interrupted(path)
+    return False
+
+
 def _generation(path):
     try:
         info = path.lstat()

@@ -778,14 +778,16 @@ def _rebuild_articles_and_topics(
                     (toks, sha, pid),
                 )
 
-    # 3. 同步知识主题账本（轻量，通常 < 20ms）
+    # 3. 确认账本没有中断写入，才能清理旧索引。
+    from . import ledger_io
     ledger_path = inside(vault, f"{knowledge.STATE}/ledger.json")
+    has_ledger = ledger_io.present(ledger_path)
     topic_sig = TOPIC_PROVENANCE + "|" + _stat_sig(ledger_path) + "|" + _stat_sig(vault / locations.MANIFEST)
     if not force_reindex and _read_meta(conn, "topics_input") == topic_sig:
         return
     conn.execute("DELETE FROM topics_cache")
     conn.execute("DELETE FROM fts_topics")
-    if ledger_path.is_file():
+    if has_ledger:
         ledger = knowledge._state(ledger_path)
         for tid, topic in ledger.get("topics", {}).items():
             category = knowledge._category(topic)

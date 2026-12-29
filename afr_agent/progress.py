@@ -7,6 +7,7 @@ import re
 from pathlib import Path
 
 from . import locations, reading_store, workflow
+from .intake import inside
 from .library import RequestError
 
 
@@ -243,6 +244,13 @@ def summary(vault: Path, *, attention=False, limit=10, offset=0):
         tables = _tables(db)
         _articles(db, tables, report, pages, mapping, limit, offset)
         _knowledge(db, tables, report, pages, mapping, limit, offset)
+    from . import knowledge, ledger_io
+    try:
+        ledger_io.present(inside(vault, f"{knowledge.STATE}/ledger.json"))
+    except RequestError as exc:
+        report["knowledge"]["ledger_error"] = str(exc)
+        if pages is not None:
+            report["knowledge"]["action"] = "请暂停写入，在库外保留完整副本，核对未完成写入和当前总账。"
     if pages is not None:
         report["attention"] = dict(limit=limit, offset=offset, **pages)
     return report

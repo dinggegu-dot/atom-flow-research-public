@@ -2136,7 +2136,7 @@ def refresh_on_startup(vault, *, nonblocking=False):
     from . import watch_inventory
 
     ledger = inside(vault, f"{STATE}/ledger.json")
-    if not ledger.is_file():
+    if not ledger_io.present(ledger):
         return
     marker = inside(vault, f"{STATE}/views.signature")
     dirty = inside(vault, VIEWS_DIRTY)
@@ -2192,7 +2192,7 @@ def refresh_views(vault, *, source_dates_changed=False, force=False, selected=No
                   _on_published=None, date_index=None, changed_sources=()):
     """启动监听器时用本机证据更新历史展示，保留用户手写内容。"""
     path = inside(vault, f"{STATE}/ledger.json")
-    if not path.is_file():
+    if not ledger_io.present(path):
         return
     with inside(vault, f"{STATE}/lock").open("a") as lock:
         try:
@@ -2277,8 +2277,7 @@ def _scope(version_ids, new_version_ids):
 
 
 def _state(path, *, select=None):
-    if not path.is_file():
-        ledger_io._check_interrupted(path)
+    if not ledger_io.present(path):
         empty = ledger_io.Snapshot(contract=CONTRACT, view_revision=VIEW_REVISION,
                                    topics={}, batches={}, projections={})
         empty.partial = select is not None
