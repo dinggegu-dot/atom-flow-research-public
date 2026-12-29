@@ -1,0 +1,236 @@
+"""持续监听、原件投放和无模型日期补录的确定性负载与恢复测试。"""
+from contextlib import closing
+import fcntl
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+import unittest
+from unittest.mock import patch
+
+from afr_agent import anchor_views, intake, knowledge, workflow
+from afr_agent.library import RequestError
+
+
+class LiveInventoryTests(unittest.TestCase):
+    def setUp(self):
+        root = TemporaryDirectory()
+        self.addCleanup(root.cleanup)
+        self.root = Path(root.name).resolve()
+        self.vault, self.inbox, self.policy = (self.root / p for p in ("vault", "inbox", "policy"))
+        self.vault.mkdir()
+        self.inbox.mkdir()
+        self.jobs = self.enterContext(workflow.WatchJobs())
+        self.policy.touch(mode=0o600)
+        self.permit()
+
+    def permit(self, *shas):
+        self.policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": shas}))
+
+    def add(self, n, text=None):
+        path = self.inbox / f"{n:04}.md"
+        path.write_text(text or f"虚构实验第 {n} 组。")
+        return path
+
+    def cycle(self, **kwargs):
+        return workflow.cycle(self.vault, self.inbox, self.policy, jobs=self.jobs,
+                              settle_seconds=kwargs.pop("settle_seconds", 0), **kwargs)
+
+    def test_append_duplicate_and_explicit_scan_contract(self):
+        for i in range(24):
+            self.add(i)
+        self.assertEqual(self.cycle()["collected"], 24)
+        self.cycle()
+        new = self.add(25)
+        with patch.object(intake, "initial_state", wraps=intake.initial_state) as initial, \
+                patch.object(intake, "source_bytes", wraps=intake.source_bytes) as read:
+            result = self.cycle()
+        self.assertEqual(result["collected"], 1)
+        self.assertLessEqual(initial.call_count, 2)
+        self.assertEqual(sum(call.args[0] == new.name for call in read.call_args_list), 1)
+        self.add(26, new.read_text())
+        replay = self.cycle()
+        self.assertEqual((replay["collected"], len(replay["articles"])), (0, 25))
+        with patch.object(intake, "initial_state", wraps=intake.initial_state) as initial:
+            full = intake.scan(self.vault, self.inbox)
+        self.assertEqual(initial.call_count, 26)
+        self.assertEqual(len(full["versions"]), 25)
+        self.assertEqual(len(full["pending"]), 25)
+
+    def test_identical_size_and_timestamp_are_not_enough_to_reuse_bytes(self):
+        path = self.add(1, "合成试验甲")
+        original = path.stat()
+        self.cycle()
+        self.cycle()
+        replacement = self.root / "replacement"
+        replacement.write_text("合成试验乙")
+        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+        os.replace(replacement, path)
+        self.assertEqual(self.cycle()["collected"], 1)
+        path.unlink()
+        self.cycle()
+        path.write_text("合成试验甲")
+        result = self.cycle()
+        self.assertEqual(len(result["articles"]), 2)
+        self.assertEqual(result["collected"], 0)
+
+    def test_queue_replacement_and_approval_revocation(self):
+        for i in range(6):
+            self.add(i)
+        self.cycle()
+        self.cycle()
+        with closing(workflow.database(self.vault)) as db, db:
+            db.execute("DELETE FROM workflow")
+        self.assertEqual(len(self.cycle()["articles"]), 6)
+        self.policy.chmod(0o644)
+        with patch.object(workflow, "process_article", side_effect=AssertionError) as model:
+            result = self.cycle()
+        model.assert_not_called()
+        self.assertEqual({row["error"] for row in result["articles"]}, {"local_only"})
+
+    def test_changed_archive_is_preserved_and_a_failed_admission_is_rechecked(self):
+        self.add(1)
+        row, = self.cycle()["articles"]
+        fixed = self.vault / row["folder"] / "固定原文.md"
+        original = fixed.read_bytes()
+        fixed.write_text("用户留下的改动")
+        self.add(2)
+        result = self.cycle()
+        self.assertEqual(result["collected"], 1)
+        self.assertEqual(result["errors"][0]["error"], "evidence_changed")
+        self.assertEqual(self.cycle()["errors"][0]["error"], "evidence_changed")
+        self.assertEqual(fixed.read_text(), "用户留下的改动")
+        fixed.write_bytes(original)
+        self.assertFalse(self.cycle()["errors"])
+
+    def test_in_place_change_beyond_first_probe_is_eventually_seen(self):
+        for i in range(72):
+            self.add(i)
+        self.cycle()
+        self.cycle()
+        path, _ = self.jobs.idle["files"][-1]
+        path.write_text("原地修改，目录时间不一定变化。")
+        added = sum(self.cycle()["collected"] for _ in range(3))
+        self.assertEqual(added, 1)
+
+    def test_busy_cycle_does_not_sweep_or_launch_empty_knowledge_jobs(self):
+        path = self.add(1)
+        sha = intake.digest(path.read_bytes())
+        self.permit(sha)
+        started, release = Event(), Event()
+
+        def blocked(*args, **kwargs):
+            started.set()
+            release.wait(5)
+            raise RequestError("local_only")
+
+        with patch.object(workflow, "process_article", new=blocked), \
+                patch.object(workflow, "_knowledge_worker", side_effect=AssertionError) as knowledge_worker:
+            try:
+                self.cycle()
+                self.assertTrue(started.wait(2))
+                with patch.object(workflow, "scan", side_effect=AssertionError):
+                    self.cycle()
+                second = self.add(2)
+                self.assertEqual(self.cycle()["collected"], 1)
+                second.write_text("原地写入，同一个目录。")
+                self.assertEqual(self.cycle()["collected"], 1)
+                knowledge_worker.assert_not_called()
+            finally:
+                release.set()
+
+    def test_bound_listener_does_not_sleep_on_a_second_file_still_being_written(self):
+        workflow.seed_baseline(self.vault, self.inbox)
+        self.add(1)
+        self.add(2)
+        original = intake.scan
+
+        def simulate_partial(*args, **kwargs):
+            result = original(*args, **kwargs)
+            result["settling"] = 1
+            return result
+
+        with patch.object(workflow, "scan", side_effect=simulate_partial), \
+                patch.object(workflow.time, "sleep", side_effect=AssertionError), \
+                patch.object(workflow, "process_article", side_effect=RequestError("local_only")):
+            result = self.cycle(new_articles=True)
+        self.assertEqual((result["settling"], result["collected"]), (1, 2))
+        self.assertFalse(self.jobs.inventory.complete)
+
+    def test_failed_or_unstable_paths_and_symlinks_do_not_augment_a_snapshot(self):
+        path = self.add(1)
+        self.assertEqual(self.cycle(settle_seconds=3600)["settling"], 1)
+        self.assertNotIn(path, self.jobs.inventory.observed["confirmed"])
+        self.assertIsNotNone(self.jobs._settle_at)
+        self.assertEqual(self.cycle()["collected"], 1)
+        alias = self.inbox / "alias.md"
+        alias.symlink_to(path)
+        self.assertEqual(self.cycle()["collected"], 0)
+        self.assertNotIn(alias, self.jobs.inventory.observed["confirmed"])
+        (self.vault / "指向投放").symlink_to(self.inbox)
+        (self.vault / "指向库内").symlink_to(self.vault / ".afr")
+        for name in ("../inbox/0001.md", "指向投放/0001.md", "指向库内/intake.sqlite",
+                     str(self.inbox / "0001.md"), "invalid\x00path", "不存在/../../越界"):
+            with self.subTest(name=name), self.assertRaisesRegex(RequestError, "invalid_path"):
+                intake.inside(self.vault, name)
+
+    def test_streaming_hash_limits_and_mid_read_changes(self):
+        path = self.add(1, "段" * 250000)
+        self.assertEqual(intake.source_digest(path), intake.digest(path.read_bytes()))
+        with patch.object(intake, "MAX_BYTES", 100), self.assertRaisesRegex(RequestError, "unsupported_file"):
+            intake.source_digest(path)
+        with self.assertRaisesRegex(RequestError, "file_in_progress"), intake._stable_file(path, None) as (file, size):
+            file.read(size)
+            path.write_text("写入中的文件")
+
+
+class SourceDates(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.vault, inbox = root / "vault", root / "inbox"
+        self.vault.mkdir()
+        inbox.mkdir()
+        sample = inbox / "合成.md"
+        sample.write_text("仅供合成测试。")
+        self.sha = intake.scan(self.vault, inbox)["added"][0]["sha256"]
+        self.path = self.vault / knowledge.STATE / "ledger.json"
+        self.path.parent.mkdir(parents=True)
+        state = knowledge._state(self.path)
+        state["view_mode"] = anchor_views.VIEW_MODE
+        self.modified = sample.stat().st_mtime_ns
+        state["topics"]["k-test"] = {"events": [{"sha256": self.sha, "source_modified_ns": self.modified,
+                                                "published_at": "2026-01-01"}]}
+        knowledge._save(self.path, state)
+        self.index = knowledge.SourceDateIndex()
+
+    def sync(self, changed):
+        knowledge.refresh_views(self.vault, source_dates_changed=True, date_index=self.index, changed_sources=changed)
+
+    def test_no_layout_or_reread_on_unrelated_arrival_and_replace_invalidates_cache(self):
+        with patch.object(knowledge, "_projections", side_effect=AssertionError):
+            self.sync({"b" * 64})
+            with patch.object(knowledge, "_state", side_effect=AssertionError):
+                self.sync({"c" * 64})
+        state = knowledge._state(self.path)
+        del state["topics"]["k-test"]["events"][0]["source_modified_ns"]
+        knowledge._save(self.path, state)
+
+        def previous(vault, topics, *args, **kwargs):
+            self.assertNotIn("source_modified_ns", topics["k-test"]["events"][0])
+            return {"previous": b"protected"}
+
+        with patch.object(knowledge, "_projections", side_effect=previous), \
+                patch.object(knowledge, "_publish", return_value=[]) as publish:
+            self.sync({"d" * 64})
+            self.assertEqual(publish.call_args.args[3], {"previous": b"protected"})
+            event = publish.call_args.args[2]["topics"]["k-test"]["events"][0]
+            self.assertEqual(event["source_modified_ns"], self.modified)
+
+    def test_concurrent_writer_cannot_lose_dirty_mark(self):
+        with (self.path.parent / "lock").open("a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.sync({self.sha})
+        self.assertTrue((self.vault / knowledge.VIEWS_DIRTY).exists())

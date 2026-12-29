@@ -40,16 +40,33 @@ def digest(data):
     return hashlib.sha256(data).hexdigest()
 
 
-def source_bytes(path, *, dir_fd=None):
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd), "rb") as stream:
+@contextlib.contextmanager
+def _stable_file(path, dir_fd):
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    with os.fdopen(os.open(path, flags, dir_fd=dir_fd), "rb") as stream:
         before = os.fstat(stream.fileno())
         if not stat.S_ISREG(before.st_mode) or before.st_size > MAX_BYTES:
             raise RequestError("unsupported_file")
-        data = stream.read(MAX_BYTES + 1)
+        yield stream, before.st_size
         after = os.fstat(stream.fileno())
-        if len(data) != before.st_size or before.st_mtime_ns != after.st_mtime_ns:
+        if stream.tell() != before.st_size or _file_stamp(before) != _file_stamp(after):
             raise RequestError("file_in_progress")
-        return data
+
+
+def source_bytes(path, *, dir_fd=None):
+    with _stable_file(path, dir_fd) as (stream, size):
+        return stream.read(size + 1)
+
+
+def source_digest(path, *, dir_fd=None):
+    """只需核验字节时逐块读取。即使文件持续变大也不读过初始长度加一。"""
+    with _stable_file(path, dir_fd) as (stream, size):
+        result = hashlib.sha256()
+        remaining = size + 1
+        while remaining and (chunk := stream.read(min(remaining, 256 * 1024))):
+            result.update(chunk)
+            remaining -= len(chunk)
+        return result.hexdigest()
 
 
 def private_json(path, limit, *, mode=None):
@@ -627,13 +644,23 @@ def safe_name(title):
 
 
 def inside(root, relative):
+    """只接受库内路径。逐级 lstat，不跟随库内任何软链接，包括指向库内的链接。"""
     target = root / relative
     try:
-        target.resolve().relative_to(root.resolve())
+        parts = target.relative_to(root).parts
     except ValueError:
         raise RequestError("invalid_path") from None
-    if any(p.is_symlink() for p in [target, *target.parents] if p != root and root in p.parents):
+    if ".." in parts or any("\x00" in part for part in parts):
         raise RequestError("invalid_path")
+    prefix = os.fspath(root)
+    for part in parts:
+        prefix = os.path.join(prefix, part)
+        try:
+            info = os.lstat(prefix)
+        except FileNotFoundError:
+            break
+        if stat.S_ISLNK(info.st_mode):
+            raise RequestError("invalid_path")
     return target
 
 
@@ -917,9 +944,40 @@ def _create_schema(conn):
     conn.execute("CREATE TABLE IF NOT EXISTS source_times (sha TEXT PRIMARY KEY, modified_ns INTEGER NOT NULL)")
 
 
-def scan(vault,inbox,legacy=None,settle_seconds=0,*,rename_generic=False,expected_inbox=None,observations=None):
+def _scan_versions(conn, vault, moved, present, *, incremental):
+    """完整扫描保留公开返回合同。监听器只需本轮实际核验的版本，不遍历旧阅读文件。"""
+    if incremental:
+        if not present:
+            return [], []
+        rows = (conn.execute("SELECT a.sha,a.folder,r.readable FROM articles a JOIN receipts r "
+                             "ON r.sha=a.sha WHERE a.sha=?", (sha,)).fetchone() for sha in present)
+    else:
+        rows = conn.execute("SELECT a.sha,a.folder,r.readable FROM articles a JOIN receipts r ON r.sha=a.sha")
+    versions = []
+    for row in rows:
+        if row is None or row[0] not in present:
+            continue
+        sha, prior, readable = row
+        folder = locations.resolve(prior, moved)
+        if inside(vault, folder).is_dir():
+            versions.append(dict(sha256=sha, folder=folder, readable=bool(readable)))
+    if incremental:
+        return versions, []
+    pending = [
+        dict(sha256=row["sha256"], folder=row["folder"]) for row in versions
+        if row["readable"] and not all(inside(vault, row["folder"] + "/" + name).is_file()
+                                       for name in ("文章白板.canvas", "完整阅读.md"))
+    ]
+    return versions, pending
+
+
+def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, expected_inbox=None,
+         observations=None, retained=None, recheck=()):
+    """收录稳定文件。retained 仅用于连续监听，省略的旧文件绝不会作为新的入队凭据。"""
     import fcntl
     import time
+    if retained is not None and observations is None:
+        raise ValueError("连续监听需要记录本轮核验结果")
     if not 0 <= settle_seconds <= 3600:
         raise RequestError("invalid_request")
     check_inbox_identity(inbox, expected_inbox)
@@ -933,13 +991,15 @@ def scan(vault,inbox,legacy=None,settle_seconds=0,*,rename_generic=False,expecte
                 contextlib.closing(storage.connect(inside(vault, ".afr/intake.sqlite"))) as conn:
             storage.initialize(conn, state / "intake.sqlite", _create_schema)
             if observations is not None:
-                observations.update(dirs={}, files=[])
+                observations.update(dirs={}, files=[], confirmed={})
+                observations.setdefault("dated_sources", set())
             dates_recorded = 0
             targets = dated_names(inbox, inbox_fd) if rename_generic else {}
             known = {remember(conn, original) for original in library_originals(vault, moved) if original.is_file()}
-            added=[]; errors=[]; skipped=0
+            added, errors, skipped = [], [], 0
             renamed = 0
-            present = set()
+            present = {}
+            verified = {}
             settling = 0
             unsupported = []
             for p, parent_fd in open_inbox_files(inbox, inbox_fd, observations=observations):
@@ -951,17 +1011,28 @@ def scan(vault,inbox,legacy=None,settle_seconds=0,*,rename_generic=False,expecte
                     if p.suffix.lower() not in SUPPORTED:
                         unsupported.append(str(p.relative_to(inbox)))
                         continue
+                    stamp = _file_stamp(metadata)
                     if observations is not None:
-                        observations["files"].append((p, _file_stamp(metadata)))
-                    if time.time() - max(metadata.st_mtime, metadata.st_ctime) < settle_seconds:
-                        settling += 1
-                        continue
-                    sha=remember(conn,p,dir_fd=parent_fd)
-                    if _file_stamp(os.stat(name, dir_fd=parent_fd, follow_symlinks=False)) != _file_stamp(metadata):
-                        raise RequestError("file_in_progress")
-                    dates_recorded += conn.execute("INSERT OR IGNORE INTO source_times VALUES(?,?)",
-                                                   (sha, metadata.st_mtime_ns)).rowcount
+                        observations["files"].append((p, stamp))
                     target, modified_ns = targets.get(p, (None, None))
+                    if retained is not None and not target and p not in recheck and retained.get(p) == stamp:
+                        observations["confirmed"][p] = stamp
+                        continue
+                    ready_at = max(metadata.st_mtime, metadata.st_ctime) + settle_seconds
+                    if time.time() < ready_at:
+                        settling += 1
+                        if observations is not None:
+                            observations["settle_at"] = min(observations.get("settle_at", ready_at), ready_at)
+                        continue
+                    # 新字节既用于身份核验也用于首次解析。不要为同一材料再打开一遍文件。
+                    sha, data = _identify(conn, p, stamp, dir_fd=parent_fd, keep_bytes=True)
+                    if _file_stamp(os.stat(name, dir_fd=parent_fd, follow_symlinks=False)) != stamp:
+                        raise RequestError("file_in_progress")
+                    if conn.execute("INSERT OR IGNORE INTO source_times VALUES(?,?)",
+                                    (sha, metadata.st_mtime_ns)).rowcount:
+                        dates_recorded += 1
+                        if observations is not None:
+                            observations["dated_sources"].add(sha)
                     if sha in known:
                         skipped+=1
                         check_inbox_identity(inbox, expected_inbox)
@@ -971,21 +1042,24 @@ def scan(vault,inbox,legacy=None,settle_seconds=0,*,rename_generic=False,expecte
                     row=conn.execute("SELECT folder FROM articles WHERE sha=?",(sha,)).fetchone()
                     receipt = conn.execute("SELECT payload,evidence,reading FROM receipts WHERE sha=?", (sha,)).fetchone()
                     if row and initial_state(conn,vault,sha,row[0],receipt,moved) == "ready":
-                        present.add(sha)
+                        present[sha] = None
+                        verified[p] = (stamp, sha)
                         check_inbox_identity(inbox, expected_inbox)
                         if target and rename_dated(p, target, sha, modified_ns, parent_fd):
                             renamed += 1
                         continue
-                    data=source_bytes(name,dir_fd=parent_fd)
-                    if digest(data)!=sha:
-                        raise RequestError("file_in_progress")
+                    if data is None:
+                        data = source_bytes(name, dir_fd=parent_fd)
+                        if digest(data) != sha:
+                            raise RequestError("file_in_progress")
                     check_inbox_identity(inbox, expected_inbox)
                     t=time.monotonic()
                     folder=publish_first(conn,vault,p,data,sha,legacy,receipt,moved)
                     conn.execute("INSERT OR IGNORE INTO articles VALUES(?,?)",(sha,folder))
                     conn.execute("UPDATE seen SET folder=? WHERE path=? AND sha=?",(folder,str(p),sha))
                     conn.commit()
-                    present.add(sha)
+                    present[sha] = None
+                    verified[p] = (stamp, sha)
                     added.append(dict(sha256=sha,folder=folder,publish_seconds=round(time.monotonic()-t,3)))
                     check_inbox_identity(inbox, expected_inbox)
                     if target and rename_dated(p, target, sha, modified_ns, parent_fd):
@@ -996,19 +1070,15 @@ def scan(vault,inbox,legacy=None,settle_seconds=0,*,rename_generic=False,expecte
                     errors.append(dict(file=name,error="parser_unavailable"))
                 except (RequestError, ValueError, OSError, RuntimeError) as exc:
                     errors.append(dict(file=name,error=str(exc) if isinstance(exc,RequestError) else type(exc).__name__))
+                finally:
+                    data = None
             conn.commit()
-            versions = [
-                dict(sha256=sha, folder=locations.resolve(folder, moved), readable=bool(readable))
-                for sha, folder, readable in conn.execute(
-                    "SELECT a.sha,a.folder,r.readable FROM articles a JOIN receipts r ON r.sha=a.sha"
+            versions, pending = _scan_versions(conn, vault, moved, present, incremental=retained is not None)
+            if retained is not None:
+                valid = {row["sha256"] for row in versions}
+                observations["confirmed"].update(
+                    (p, stamp) for p, (stamp, sha) in verified.items() if sha in valid
                 )
-                if sha in present and inside(vault, locations.resolve(folder, moved)).is_dir()
-            ]
-            pending = [
-                dict(sha256=row["sha256"], folder=row["folder"]) for row in versions
-                if row["readable"] and not all(inside(vault, row["folder"]+"/"+name).is_file()
-                                               for name in ("文章白板.canvas", "完整阅读.md"))
-            ]
             return dict(added=added,existing=skipped,errors=errors,pending=pending,settling=settling,renamed=renamed,
                         unsupported=unsupported,versions=versions,dates_recorded=dates_recorded)
 
@@ -1017,14 +1087,22 @@ def _file_stamp(metadata):
     return (metadata.st_dev, metadata.st_ino, metadata.st_size, metadata.st_mtime_ns, metadata.st_ctime_ns)
 
 
-def remember(conn,path,*,dir_fd=None):
+def remember(conn, path, *, dir_fd=None):
     name = path if dir_fd is None else path.name
-    s=os.stat(name,dir_fd=dir_fd,follow_symlinks=False)
-    stamp=":".join(map(str, _file_stamp(s)))
-    row=conn.execute("SELECT sha FROM seen WHERE path=? AND stamp=?",(str(path),stamp)).fetchone()
-    if row:
-        return row[0]
-    sha=digest(source_bytes(name,dir_fd=dir_fd))
-    conn.execute("INSERT INTO seen(path,stamp,sha) VALUES(?,?,?) ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,sha=excluded.sha,folder=CASE WHEN seen.sha=excluded.sha THEN seen.folder END",
-                (str(path),stamp,sha))
+    stamp = _file_stamp(os.stat(name, dir_fd=dir_fd, follow_symlinks=False))
+    sha, _ = _identify(conn, path, stamp, dir_fd=dir_fd)
     return sha
+
+
+def _identify(conn, path, metadata, *, dir_fd=None, keep_bytes=False):
+    stamp = ":".join(map(str, metadata))
+    row = conn.execute("SELECT sha FROM seen WHERE path=? AND stamp=?", (str(path), stamp)).fetchone()
+    if row:
+        return row[0], None
+    name = path if dir_fd is None else path.name
+    data = source_bytes(name, dir_fd=dir_fd) if keep_bytes else None
+    sha = digest(data) if data is not None else source_digest(name, dir_fd=dir_fd)
+    conn.execute("""INSERT INTO seen(path,stamp,sha) VALUES(?,?,?)
+                    ON CONFLICT(path) DO UPDATE SET stamp=excluded.stamp,sha=excluded.sha,
+                    folder=CASE WHEN seen.sha=excluded.sha THEN seen.folder END""", (str(path), stamp, sha))
+    return sha, data

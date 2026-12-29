@@ -13,7 +13,8 @@ import tempfile
 from threading import Event, local
 import time
 
-from . import entities, intake, locations, runtime, semantic, storage
+from . import entities, intake, locations, runtime, semantic, storage, watch_inventory
+from .watch_inventory import stamp as _stamp
 from .intake import (SUPPORTED, InboxChanged, check_inbox_identity, check_intake_roots, digest,
                      exclusive_json, inbox_files, inbox_identity, inside, library_originals,
                      private_json, scan, source_bytes)
@@ -873,6 +874,10 @@ class WatchJobs:
         self.breaker = RuntimeCircuitBreaker()
         self.stopping = Event()
         self.idle = None
+        self.inventory = None
+        self._settle_at = None
+        from .knowledge import SourceDateIndex
+        self.dates = SourceDateIndex()
 
     def __enter__(self):
         return self
@@ -997,7 +1002,7 @@ class WatchJobs:
                 if not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
                     return
                 # 没有获准的新来源和到期批次时，不再不断启动空任务占住监听器。
-                if db is not None and not self.articles:
+                if db is not None:
                     config = runtime.ensure(runtime_config)
                     allowed = semantic.approved_versions(
                         approvals, destination=config.required_destinations(runtime.KNOWLEDGE_ROLES))
@@ -1066,6 +1071,8 @@ class WatchJobs:
             seconds = min(seconds, max(0, self._next_retry - time.time()))
         if self.idle is not None:
             seconds = min(seconds, max(0, self.idle["wake"] - time.time()))
+        if self._settle_at is not None:
+            seconds = min(seconds, max(0, self._settle_at - time.time()))
         if futures:
             wait(futures, timeout=seconds, return_when=FIRST_COMPLETED)
         else:
@@ -1110,13 +1117,6 @@ def _maybe_refresh_fast_outputs(vault, db, errors):
 _last_cycle = local()
 
 
-def _stamp(path):
-    try:
-        return intake._file_stamp(os.stat(path, follow_symlinks=False))
-    except FileNotFoundError:
-        return None
-
-
 def _watch_inputs(vault, approvals, legacy_db):
     paths = [vault / name for name in (
         CONTROL_QUEUE_DIR, ".afr/automatic-baseline.json", locations.MANIFEST, ".afr/legacy-import-manifest.json",
@@ -1144,16 +1144,7 @@ def _idle_hit(snapshot, options, inputs, vault):
     if (not snapshot or snapshot["options"] != options or snapshot["inputs"] != inputs
             or snapshot["wake"] <= time.time() or snapshot["outputs"] != _watch_outputs(vault)):
         return False
-    if any(_stamp(path) != stamp for path, stamp in snapshot["dirs"].items()):
-        return False
-    # 原地改写文件未必更新父目录时间。轮转探测投放文件，成本有界，不遍历资料档案。
-    files = snapshot["files"]
-    for _ in range(min(64, len(files))):
-        path, stamp = files[snapshot["cursor"]]
-        snapshot["cursor"] = (snapshot["cursor"] + 1) % len(files)
-        if _stamp(path) != stamp:
-            return False
-    return True
+    return watch_inventory.same_inbox(snapshot)
 
 
 def _next_work(db, jobs, approvals, runtime_config):
@@ -1184,7 +1175,8 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     holder = jobs if jobs is not None else _last_cycle
     options = (vault, inbox, approvals, settle_seconds, preserve_original, new_articles, legacy_db,
                rename_generic, runtime_config, knowledge_mode, article_workers, auto_rebind_device)
-    inputs = _watch_inputs(vault, approvals, legacy_db)
+    policy = approvals
+    inputs = _watch_inputs(vault, policy, legacy_db)
     snapshot = getattr(holder, "idle", None)
     if not _busy(jobs) and _idle_hit(snapshot, options, inputs, vault):
         return dict(snapshot["result"])
@@ -1199,11 +1191,27 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             binding, historical = load_baseline(vault, inbox, approvals, auto_rebind_device=auto_rebind_device)
         except BaselineError as exc:
             warning = {"code": str(exc), "mode": "local_intake_only"}
+    inventory = None
+    incremental = jobs is not None and warning is None
+    if jobs is not None:
+        previous, jobs.inventory = jobs.inventory, None
+        jobs._settle_at = None
+        scan_inputs = watch_inventory.context(vault, approvals, legacy_db)
+        if incremental and previous and previous.matches(vault, inbox, options, binding, scan_inputs):
+            inventory = previous
     try:
         scan_options = dict(legacy=legacy_db, settle_seconds=settle_seconds, observations=observed,
                             rename_generic=rename_generic and warning is None, expected_inbox=binding)
-        collected = scan(vault, inbox, **scan_options)
-        if binding is not None and collected["added"] and collected["settling"]:
+        # 空闲探测一旦发现变化就必须扫描，不能被下一次轮转探测跳过。
+        if inventory and snapshot is None and inventory.no_change():
+            observed = inventory.observed
+            collected = inventory.unchanged_result()
+        else:
+            if incremental:
+                scan_options.update(retained=inventory.observed["confirmed"] if inventory else {},
+                                    recheck=inventory.recheck() if inventory else ())
+            collected = scan(vault, inbox, **scan_options)
+        if jobs is None and binding is not None and collected["added"] and collected["settling"]:
             # 同一批在写稳窗口两侧到达时，先补扫一次，避免等长文校读完才收下剩余材料。
             time.sleep(min(settle_seconds, 2))
             next_scan = scan(vault, inbox, **scan_options)
@@ -1226,7 +1234,9 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     if collected.get("dates_recorded"):
         from . import knowledge
         try:
-            knowledge.refresh_views(vault, source_dates_changed=True)
+            knowledge.refresh_views(vault, source_dates_changed=True,
+                                    date_index=jobs.dates if jobs is not None else None,
+                                    changed_sources=observed.get("dated_sources", ()))
         except (RequestError, OSError, sqlite3.Error) as exc:
             result["errors"].append({"file": knowledge.OVERVIEW,
                                      "error": str(exc) if isinstance(exc, RequestError) else "local_io_failed"})
@@ -1317,14 +1327,21 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
                 result["errors"].append({"file": "columns", "error": type(exc).__name__})
         wake = _next_work(db, jobs, approvals, runtime_config) if not _busy(jobs) else 0
+    if incremental:
+        # 只有入队事务已提交后才复用本轮文件列表，中断重启会从原件重新核对。
+        if scan_inputs == watch_inventory.context(vault, policy, legacy_db):
+            jobs.inventory = watch_inventory.Inventory.capture(
+                vault, options, binding, scan_inputs, observed, collected, inventory,
+            )
+        jobs._settle_at = observed.get("settle_at")
     result.update(status(vault))
     # 扫描/调度期间若有新文件、热指令或许可变更，不能用本轮旧结果盖过变更。
     if (wake > time.time() and not _busy(jobs) and observed.get("dirs") and not result["settling"]
             and not views_pending and not result["collected"] and not result["renamed"] and not result["errors"]
             and all(stamp[3] < started for stamp in observed["dirs"].values())
-            and inputs == _watch_inputs(vault, options[2], legacy_db)):
+            and inputs == _watch_inputs(vault, policy, legacy_db)):
         holder.idle = dict(observed, options=options, inputs=inputs, outputs=_watch_outputs(vault),
-                           cursor=0, wake=wake, result=dict(result))
+                           cursor=observed.get("cursor", 0), wake=wake, result=dict(result))
     return result
 
 

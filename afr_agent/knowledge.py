@@ -16,7 +16,7 @@ from . import anchor_views, knowledge_hierarchy, locations, reading_canvas, runt
 from .board_style import ROOT_COLOR, branch_color
 from .codex import measured, run_structured
 from .evidence_quality import fact_key, valid_date as _valid_date, whole_quote
-from .intake import digest, exclusive_json, inside, plain, source_bytes, source_day
+from .intake import _file_stamp, digest, exclusive_json, inside, plain, source_bytes, source_day
 from .library import RequestError
 from .presentation import card_body, evidence_for
 from .questions import _write_projection, read_topic
@@ -1768,22 +1768,37 @@ def _save(path, state):
     _write_projection(path, original, _json_bytes(state))
 
 
-def _sync_source_times(vault, topics):
-    events = [event for topic in topics.values() for event in topic["events"]]
+class SourceDateIndex:
+    """仅供同一监听器跳过不涉及旧事件的日期补录。缓存不保存文章或授权。"""
+
+    def __init__(self):
+        self.signature = None
+        self.sources = frozenset()
+
+    def unaffected(self, signature, changed):
+        return bool(changed) and self.signature == signature and self.sources.isdisjoint(changed)
+
+    def remember(self, signature, topics):
+        self.sources = frozenset(e["sha256"] for topic in topics.values() for e in topic["events"])
+        self.signature = signature
+
+
+def _source_time_updates(vault, topics):
+    """先对比，不要为了发现没有日期变化而预排版整座资料库。"""
     intake_db = inside(vault, ".afr/intake.sqlite")
-    if not events or not intake_db.is_file():
-        return False
+    if not topics or not intake_db.is_file():
+        return []
     with closing(storage.connect(intake_db, readonly=True)) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_times'").fetchone():
-            return False
+            return []
         dates = dict(db.execute("SELECT sha, modified_ns FROM source_times"))
-    changed = False
-    for event in events:
-        modified = dates.get(event["sha256"])
-        if modified is not None and event.get("source_modified_ns") != modified:
-            event["source_modified_ns"] = modified
-            changed = True
-    return changed
+    changes = []
+    for topic in topics.values():
+        for event in topic["events"]:
+            modified = dates.get(event["sha256"])
+            if modified is not None and event.get("source_modified_ns") != modified:
+                changes.append((event, modified))
+    return changes
 
 
 def _legacy_projection_moves(state):
@@ -1932,7 +1947,8 @@ def _publish_projections(vault, path, state, previous=None, *, selected=None, ca
         selected = None
     topics = state["topics"]
     affected = topics if selected is None else {key: topics[key] for key in selected if key in topics}
-    _sync_source_times(vault, affected)
+    for event, modified in _source_time_updates(vault, affected):
+        event["source_modified_ns"] = modified
     projections = _projections(vault, topics, selected, categories, state=state)
     live_categories = {_category(topic) for topic in topics.values() if not (anchor_mode and anchor_views.is_observation(topic))}
     for key, label in CATEGORIES.items():
@@ -2037,7 +2053,7 @@ def refresh_on_startup(vault, *, nonblocking=False):
 
 
 def refresh_views(vault, *, source_dates_changed=False, force=False, selected=None, nonblocking=False,
-                  _on_published=None):
+                  _on_published=None, date_index=None, changed_sources=()):
     """启动监听器时用本机证据更新历史展示，保留用户手写内容。"""
     path = inside(vault, f"{STATE}/ledger.json")
     if not path.is_file():
@@ -2046,8 +2062,15 @@ def refresh_views(vault, *, source_dates_changed=False, force=False, selected=No
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if source_dates_changed or nonblocking else 0))
         except BlockingIOError:
-            # 正在处理的知识批次发布时也会读取已核验的原件修改时间。
+            # 持锁者可能已经读完日期，不能假设它会看见本次入库。标记变化让下一轮补齐。
+            if source_dates_changed:
+                inside(vault, VIEWS_DIRTY).touch()
             return
+        only_dates = source_dates_changed and selected is None and not force and date_index is not None
+        if only_dates:
+            signature = (path, _file_stamp(path.stat()))
+            if date_index.unaffected(signature, changed_sources) and not inside(vault, VIEWS_DIRTY).exists():
+                return
         state = _state(path)
         topics = state["topics"]
         if selected is not None:
@@ -2055,13 +2078,18 @@ def refresh_views(vault, *, source_dates_changed=False, force=False, selected=No
             if not selected or not selected.issubset(topics):
                 raise RequestError("unknown_knowledge_topic")
         affected = topics if selected is None else {key: topics[key] for key in selected}
-        previous = _projections(vault, topics, selected, state=state) if source_dates_changed else None
-        updated_times = source_dates_changed and _sync_source_times(vault, affected)
+        updates = _source_time_updates(vault, affected) if source_dates_changed else []
         pending_markdown = any("pending" in entry for entry in state.get("markdown_boundaries", {}).values())
         display_pending = state.get("topic_view_pending") or (False if anchor_views.is_anchor_mode(state) else _legacy_projection_moves(state))
-        if (state.get("view_revision") == VIEW_REVISION and not updated_times
+        if (state.get("view_revision") == VIEW_REVISION and not updates
                 and not force and not pending_markdown and not display_pending):
+            if only_dates:
+                date_index.remember(signature, topics)
             return
+        # 只有确实要发布时才需要变更前的字节，用于识别手写保护。
+        previous = _projections(vault, topics, selected, state=state) if source_dates_changed else None
+        for event, modified in updates:
+            event["source_modified_ns"] = modified
         publications = {}
         for topic in affected.values():
             for event in topic["events"]:

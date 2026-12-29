@@ -1,0 +1,85 @@
+"""连续监听的投放目录快照。只减少本轮需要打开的文件，不提供任何授权。"""
+from dataclasses import dataclass
+import os
+
+from . import intake, locations
+
+
+def stamp(path):
+    try:
+        return intake._file_stamp(os.stat(path, follow_symlinks=False))
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+
+
+def same_inbox(snapshot):
+    if any(stamp(path) != prior for path, prior in snapshot["dirs"].items()):
+        return False
+    # 原地写入不一定更新目录时间。用轮转游标保证最多 ceil(N / 64) 次探测覆盖一轮。
+    files = snapshot["files"]
+    for _ in range(min(64, len(files))):
+        path, prior = files[snapshot["cursor"]]
+        snapshot["cursor"] = (snapshot["cursor"] + 1) % len(files)
+        if stamp(path) != prior:
+            return False
+    return True
+
+
+def context(vault, approvals, legacy_db):
+    paths = [vault / name for name in (
+        ".afr/automatic-baseline.json", locations.MANIFEST,
+        ".afr/legacy-import-manifest.json", "资料导入清单.json",
+    )]
+    paths.extend(path for path in (approvals, legacy_db) if path is not None)
+    return tuple(stamp(path) for path in paths)
+
+
+def queue_files(vault):
+    # 外部补录、恢复或替换数据库后，需要重新核对收录与入队的对应关系。
+    return tuple(stamp(vault / ".afr" / (name + suffix))
+                 for name in ("intake.sqlite", "workflow.sqlite") for suffix in ("", "-wal"))
+
+
+@dataclass
+class Inventory:
+    options: tuple
+    binding: tuple
+    inputs: tuple
+    databases: tuple
+    observed: dict
+    unsupported: tuple
+    complete: bool
+    cursor: int = 0
+
+    def matches(self, vault, inbox, options, binding, inputs):
+        prior = self.observed["dirs"].get(inbox)
+        actual = stamp(inbox)
+        return (self.options == options and self.binding == tuple(binding or ()) and self.inputs == inputs
+                and prior is not None and actual is not None and prior[:2] == actual[:2]
+                and self.databases == queue_files(vault))
+
+    def recheck(self):
+        """每次有变化时复查少量旧档案。显式 scan、单次运行和重启仍全量检查。"""
+        files = self.observed["files"]
+        selected = set()
+        for _ in range(min(2, len(files))):
+            self.cursor %= len(files)
+            selected.add(files[self.cursor][0])
+            self.cursor += 1
+        return selected
+
+    def no_change(self):
+        return self.complete and same_inbox(self.observed)
+
+    def unchanged_result(self):
+        return dict(added=[], errors=[], versions=[], settling=0, renamed=0, dates_recorded=0,
+                    unsupported=list(self.unsupported))
+
+    @classmethod
+    def capture(cls, vault, options, binding, inputs, observed, collected, previous):
+        if not observed.get("dirs"):
+            return None
+        observed.setdefault("cursor", 0)
+        complete = not (collected["errors"] or collected["settling"] or collected["renamed"])
+        return cls(options, tuple(binding or ()), inputs, queue_files(vault), observed,
+                   tuple(collected["unsupported"]), complete, previous.cursor if previous else 0)
