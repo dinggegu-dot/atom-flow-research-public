@@ -17,6 +17,7 @@ import zipfile
 import zlib
 from zoneinfo import ZoneInfo
 
+from ._docx.source_blocks import IngestionError
 from .library import RequestError
 from .html_intake import extract_html
 from .inbox_delta import InboxDelta
@@ -98,11 +99,24 @@ def frozen(db, sha):
     return json.loads(row[0]) if row else None
 
 
+class UnreadableSource(RequestError):
+    """确定来自原件字节的格式错误。路径、权限、运行环境和归档错误必须另行重试。"""
+
+
 def units(path, data, sha, db):
     rep = frozen(db, sha)
     if rep:
         return _representation_parts(rep)
-    parts, gaps, source_id, snapshot_id = _extract(path, data, sha)
+    try:
+        parts, gaps, source_id, snapshot_id = _extract(path, data, sha)
+    except IngestionError as exc:
+        raise UnreadableSource(exc.code.lower()) from exc
+    except zipfile.BadZipFile as exc:
+        raise UnreadableSource("unsupported_file") from exc
+    except RequestError as exc:
+        if exc.code in ("unsupported_file", "encrypted_pdf", "invalid_pdf"):
+            raise UnreadableSource(exc.code) from exc
+        raise
     return split_long_parts(parts), gaps, source_id, snapshot_id
 
 
@@ -651,7 +665,7 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                 contextlib.closing(storage.connect(inside(vault, ".afr/intake.sqlite"))) as conn:
             storage.initialize(conn, state / "intake.sqlite", _create_schema)
             if observations is not None:
-                observations.update(dirs={}, files=[], confirmed={}, excluded={})
+                observations.update(dirs={}, files=[], confirmed={}, excluded={}, rejected={})
                 observations.setdefault("dated_sources", set())
                 if previous_scan is not None:
                     observations["prior_date_revision"] = conn.execute(
@@ -668,6 +682,7 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
             known = _known_originals(conn, vault, moved, previous_scan, observations)
             retained = (previous_scan or {}).get("confirmed", {})
             excluded = (previous_scan or {}).get("excluded", {})
+            rejected = (previous_scan or {}).get("rejected", {})
             renamed = 0
             present = {}
             verified = {}
@@ -690,6 +705,11 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                     stamp = _file_stamp(metadata)
                     if observations is not None:
                         observations["files"].append((p, stamp))
+                    failure = rejected.get(p)
+                    if failure and failure[0] == stamp:
+                        observations["rejected"][p] = failure
+                        errors.append(dict(failure[1]))
+                        continue
                     target, modified_ns = targets.get(p, (None, None))
                     if not target and p not in recheck:
                         prior = retained.get(p)
@@ -778,6 +798,11 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                         renamed += 1
                 except InboxChanged:
                     raise
+                except UnreadableSource as exc:
+                    error = dict(file=name, error=str(exc))
+                    errors.append(error)
+                    if observations is not None:
+                        observations["rejected"][p] = stamp, dict(error)
                 except ImportError:
                     errors.append(dict(file=name,error="parser_unavailable"))
                 except zipfile.BadZipFile:

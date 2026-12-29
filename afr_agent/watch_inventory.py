@@ -56,6 +56,10 @@ def same_inbox(snapshot):
         return False
 
 
+def source_errors(observed):
+    return [dict(issue) for _, issue in observed.get("rejected", {}).values()]
+
+
 def context(vault, approvals, legacy_db):
     paths = [vault / name for name in (
         ".afr/automatic-baseline.json", locations.MANIFEST,
@@ -133,7 +137,7 @@ class Inventory:
         return self.complete and same_inbox(self.observed)
 
     def unchanged_result(self):
-        return dict(added=[], errors=[], versions=[], settling=0, renamed=0, dates_recorded=0,
+        return dict(added=[], errors=source_errors(self.observed), versions=[], settling=0, renamed=0, dates_recorded=0,
                     unsupported=list(self.unsupported))
 
     @classmethod
@@ -145,7 +149,8 @@ class Inventory:
         if any(sha not in queued for _, sha in observed["confirmed"].values()):
             return None
         observed.setdefault("cursor", 0)
-        complete = not (observed.get("unstable") or observed.get("has_backlog") or collected["errors"] or collected["settling"]
+        complete = not (observed.get("unstable") or observed.get("has_backlog")
+                        or collected["errors"] != source_errors(observed) or collected["settling"]
                         or collected["renamed"])
         return cls(options, tuple(binding or ()), inputs, databases, observed,
                    tuple(collected["unsupported"]), complete, previous.cursor if previous else 0)

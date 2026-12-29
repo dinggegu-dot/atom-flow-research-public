@@ -95,7 +95,11 @@ def extract_pdf(data):
     import pymupdf
 
     parts, gaps = [], []
-    with pymupdf.open(stream=data, filetype="pdf") as doc:
+    try:
+        document = pymupdf.open(stream=data, filetype="pdf")
+    except (pymupdf.FileDataError, pymupdf.EmptyFileError) as exc:
+        raise RequestError("invalid_pdf") from exc
+    with document as doc:
         if doc.needs_pass:
             raise RequestError("encrypted_pdf")
         for n, page in enumerate(doc, 1):

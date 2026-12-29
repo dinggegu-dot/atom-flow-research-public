@@ -1418,11 +1418,13 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
         if jobs.inventory is None:
             return result
     # 不完整的账本无法靠重复排版修复。保留明确错误，账本、标记或投放变化立即唤醒。
-    wait_for_repair = invalid_view is not None and result["errors"] == [invalid_view]
+    stable_errors = watch_inventory.source_errors(observed)
+    if invalid_view is not None:
+        stable_errors.append(invalid_view)
     # 扫描/调度期间若有新文件、热指令或许可变更，不能用本轮旧结果盖过变更。
     if (wake > time.time() and not _busy(jobs) and observed.get("dirs") and not observed.get("unstable")
             and not result["settling"] and not result.get("pending_files")
-            and not views_pending and not result["collected"] and not result["renamed"] and (not result["errors"] or wait_for_repair)
+            and not views_pending and not result["collected"] and not result["renamed"] and result["errors"] == stable_errors
             and all(stamp[3] < started for stamp in observed["dirs"].values())
             and inputs == _watch_inputs(vault, policy, legacy_db)):
         holder.idle = dict(observed, options=options, inputs=inputs, outputs=outputs,

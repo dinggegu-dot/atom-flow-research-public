@@ -115,6 +115,33 @@ class WatchBurstTests(unittest.TestCase):
                 row = self.tick(jobs)
             self.assertEqual(len(row["articles"]), 8)
 
+    def test_damaged_sources_are_visible_without_reparsing_and_recover_on_correction(self):
+        from docx import Document
+
+        broken = self.inbox / "坏件.docx"
+        broken.write_bytes(b"broken")
+        pdf = self.inbox / "无效.pdf"
+        pdf.write_bytes(b"")
+        with workflow.WatchJobs(intake_batch_size=2) as jobs, patch.object(
+                intake, "_extract", wraps=intake._extract) as parse:
+            report = self.tick(jobs)
+            self.assertEqual({e["error"] for e in report["errors"]}, {"invalid_docx", "invalid_pdf"})
+            self.assertIsNotNone(jobs.idle)
+            for _ in range(5):
+                self.assertEqual(self.tick(jobs)["errors"], report["errors"])
+            self.assertEqual(parse.call_count, 2)
+            self.write("好的材料", "这是另外的合成材料。")
+            self.assertEqual(self.tick(jobs)["errors"], report["errors"])
+            self.assertEqual(parse.call_count, 3)
+            pdf.unlink()
+            document = Document()
+            document.add_paragraph("已替换的合成材料。")
+            document.save(broken)
+            corrected = self.tick(jobs)
+            self.assertEqual(len(corrected["articles"]), 2)
+            self.assertFalse(corrected["errors"])
+            self.assertEqual(parse.call_count, 4)
+
     def test_no_implicit_grant_after_baseline_or_in_the_middle_of_a_queue(self):
         self.write("old", "已有历史")
         workflow.seed_baseline(self.vault, self.inbox)
