@@ -1056,7 +1056,8 @@ def _combined_pages(results):
         summary[field] = sum(page[field] for page in results)
     reasons = [{**issue, "page": i} for i, page in enumerate(results, 1) for issue in page.get("deferred_reasons", ())]
     if reasons:
-        summary["deferred_reasons"] = reasons
+        summary["deferred_reasons"] = reasons[:48]
+        summary["issue_count"] = sum(page.get("issue_count", 0) for page in results)
     return summary
 
 
@@ -1481,6 +1482,7 @@ def _run_page(vault, approvals, runner, config, batch_scope, briefs, viewpoint_i
                         }
                         if review_issues:
                             receipt["deferred_reasons"] = review_issues[:48]
+                            receipt["issue_count"] = len(review_issues)
                         if identifiers or not deferred_total:
                             if not from_review_cache:
                                 try:
@@ -1536,4 +1538,5 @@ def _run_page(vault, approvals, runner, config, batch_scope, briefs, viewpoint_i
     }
     if receipt.get("deferred_reasons"):
         summary["deferred_reasons"] = receipt["deferred_reasons"]
+        summary["issue_count"] = receipt.get("issue_count", len(receipt["deferred_reasons"]))
     return summary

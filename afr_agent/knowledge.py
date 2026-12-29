@@ -876,7 +876,15 @@ def _inspect_topic_updates(result, pointers, known, catalog, new_sources, *, rev
             topic["events"], pointers, permitted, new_sources if prior else None, aliases=aliases,
         )
         for issue in event_issues:
-            diagnostics.append({"topic_index": topic_index, **issue})
+            note = {"topic_index": topic_index, **issue}
+            # 退回的指针不能当作已核验链接。只显示本批版本和模型报出的卡号、段号。
+            raw = topic["events"][issue["event_index"] - 1]
+            if reviewed and isinstance(raw, dict) and isinstance(raw.get("sha256"), str) and raw["sha256"] in new_sources:
+                note["sha256"] = raw["sha256"]
+                for source, field in (("topic_id", "card_id"), ("evidence_number", "reported_evidence_number")):
+                    if type(raw.get(source)) is int and raw[source] > 0:
+                        note[field] = raw[source]
+            diagnostics.append(note)
         events = [event for _, event in resolved]
         if not events:
             deferred += 1
@@ -2531,6 +2539,7 @@ def run(vault, version_ids, approvals, runner=None, *, new_version_ids=None, run
                        "evidence_links": evidence_links, "view_categories": sorted(categories)}
             if review_issues:
                 receipt["deferred_reasons"] = review_issues[:48]
+                receipt["issue_count"] = len(review_issues)
             if identifiers or not deferred_total:
                 if not from_review_cache:
                     exclusive_json(review_path, saved_review)
@@ -2549,4 +2558,5 @@ def run(vault, version_ids, approvals, runner=None, *, new_version_ids=None, run
                "model_checkpoint": receipt.get("model_checkpoint")}
     if receipt.get("deferred_reasons"):
         summary["deferred_reasons"] = receipt["deferred_reasons"]
+        summary["issue_count"] = receipt.get("issue_count", len(receipt["deferred_reasons"]))
     return summary

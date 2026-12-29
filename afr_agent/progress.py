@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 from . import locations, reading_store, workflow
@@ -16,9 +17,53 @@ ACTIONS = {
     "retry_exhausted": "检查错误原因。修复后按单篇版本或批次重试。",
     "retry": "已进入重试队列。监听器运行时会在到期且有空位后处理。",
     "needs_retry": "校读没有通过，核对这批资料的证据与校读回执。",
-    "deferred": "部分主题未通过校读。先核对批次回执中的退回原因。",
+    "deferred": "已发布的内容可以继续阅读。请核对退回的观点、段号和原文。",
     "protected": "已保留手改。核对批次回执中的受保护入口，再决定如何整理。",
 }
+
+
+ISSUES = {
+    "invalid_source_pointer": "卡号或段号与原文不对应",
+    "quote_not_in_source": "引文与原文不符",
+    "quote_truncates_number": "引文截断了数字或正负号",
+    "quote_length_or_format_invalid": "核对引文长度和格式",
+    "viewpoint_quote_mismatch": "引文与签发观点不符",
+    "viewpoint_headline_mismatch": "标题改变了原判断的范围、方向或时点",
+    "viewpoint_date_mismatch": "日期与签发稿不符",
+    "viewpoint_kind_mismatch": "事实、预期或观点分类与签发稿不符",
+    "viewpoint_stage_mismatch": "进展阶段与签发稿不符",
+    "viewpoint_claim_mismatch": "主张与签发稿不符",
+    "viewpoint_origin_mismatch": "发言人与签发稿不符",
+    "invalid_date": "日期无法核实",
+    "conflicting_numeric_evidence": "补充出处与旧判断的数值或方向冲突",
+    "conflicting_milestone_evidence": "新旧出处对是否已发生或发生时间的表述冲突",
+    "invalid_support_or_repost_origin": "核对佐证是否独立、转载是否同源",
+    "invalid_target_event": "核对关联的旧事件和授权范围",
+    "duplicate_event_id": "同一事件的依据或关系不一致",
+    "invalid_related_event": "无法定位已授权的旧出处",
+    "invalid_supersedes": "更正没有对应到原判断",
+    "unknown_or_duplicate_topic_id": "核对母题是否已存在或重复",
+    "insufficient_knowledge_evidence": "缺少可核验的新材料",
+}
+
+
+def _evidence_issues(result):
+    issues = result.get("deferred_reasons")
+    items = []
+    for raw in issues[:48] if isinstance(issues, list) else ():
+        if not isinstance(raw, dict):
+            continue
+        code = raw.get("reason")
+        if not isinstance(code, str) or not re.fullmatch(r"[a-z_]{1,64}(?::[a-z_]{1,40})?", code):
+            code = "unknown"
+        issue = {"code": code, "message": ISSUES.get(code, "核对本批校读回执")}
+        for key in ("page", "topic_index", "event_index", "card_id", "reported_evidence_number"):
+            if type(raw.get(key)) is int and raw[key] > 0:
+                issue[key] = raw[key]
+        if isinstance(raw.get("sha256"), str) and re.fullmatch("[0-9a-f]{64}", raw["sha256"]):
+            issue["sha256"] = raw["sha256"]
+        items.append(issue)
+    return items
 
 
 def _tables(db):
@@ -102,8 +147,8 @@ def _articles(db, tables, report, attention, mapping, limit, offset):
         attention["articles"] = page
 
 
-def _knowledge(db, tables, report, attention, limit, offset):
-    summary = dict(unassigned_ready=report["articles"]["ready"], batches={}, outcomes={})
+def _knowledge(db, tables, report, attention, mapping, limit, offset):
+    summary = dict(unassigned_ready=report["articles"]["ready"], batches={}, outcomes={}, batches_with_issues=0)
     report["knowledge"] = summary
     if {"workflow", "knowledge_sources"}.issubset(tables):
         summary["unassigned_ready"] = db.execute("""SELECT count(*) FROM workflow w
@@ -113,10 +158,14 @@ def _knowledge(db, tables, report, attention, limit, offset):
         return
     queue = """WITH batches AS (
         SELECT rowid AS seq, scope,error,attempts,next_at,
+            CASE WHEN json_valid(result) THEN result ELSE '{}' END AS details,
+            CASE WHEN json_valid(result) THEN coalesce(json_array_length(result,'$.deferred_reasons'),0)
+                 ELSE 0 END AS issues,
             CASE WHEN state='no_common_topic' THEN 'no_common_topic'
                  WHEN state='ready' AND json_valid(result) THEN
                      CASE WHEN json_array_length(result,'$.protected_paths')>0 THEN 'protected'
-                          WHEN json_extract(result,'$.deferred_topics')>0 THEN 'deferred'
+                          WHEN json_extract(result,'$.deferred_topics')>0
+                            OR json_array_length(result,'$.deferred_reasons')>0 THEN 'deferred'
                           WHEN json_extract(result,'$.added_events')>0
                                OR json_extract(result,'$.added_evidence_links')>0 THEN 'with_increment'
                           ELSE 'no_recorded_increment' END
@@ -127,20 +176,45 @@ def _knowledge(db, tables, report, attention, limit, offset):
                  THEN state ELSE 'unknown' END AS reason
         FROM knowledge_batches
     ) """
-    for reason, outcome, count, wake in db.execute(
-            queue + "SELECT reason,outcome,count(*),min(next_at) FROM batches GROUP BY reason,outcome"):
+    for reason, outcome, count, wake, unresolved in db.execute(
+            queue + "SELECT reason,outcome,count(*),min(next_at),sum(issues>0) FROM batches GROUP BY reason,outcome"):
+        if reason in ("ready", "needs_retry"):
+            summary["batches_with_issues"] += unresolved
         summary["batches"][reason] = summary["batches"].get(reason, 0) + count
         if outcome:
             summary["outcomes"][outcome] = count
         if reason == "retry" and wake:
             report["next_retry_at"] = min(report["next_retry_at"] or wake, wake)
     if attention is not None:
-        page = _page(db, queue + """SELECT scope,coalesce(outcome,reason) AS reason,error,attempts,next_at FROM batches
+        page = _page(db, queue + """SELECT scope,coalesce(outcome,reason) AS reason,error,attempts,next_at,details FROM batches
             WHERE reason IN ('needs_retry','retry_exhausted','retry') OR outcome IN ('deferred','protected')
             ORDER BY reason='retry',seq DESC""",
                      limit, offset)
+        folders = {}
         for record in page["items"]:
             record["action"] = ACTIONS[record["reason"]]
+            detail = json.loads(record.pop("details"))
+            if not isinstance(detail, dict):
+                continue
+            for field in ("added_events", "added_evidence_links", "deferred_topics"):
+                if type(detail.get(field)) is int:
+                    record[field] = detail[field]
+            evidence = _evidence_issues(detail)
+            if not evidence:
+                continue
+            record["issues"] = evidence
+            count = detail.get("issue_count")
+            record["issue_count"] = max(count, len(evidence)) if type(count) is int else len(evidence)
+            for issue in evidence:
+                sha = issue.get("sha256")
+                if not sha or "workflow" not in tables:
+                    continue
+                if sha not in folders:
+                    row = db.execute("SELECT folder FROM workflow WHERE sha256=?", (sha,)).fetchone()
+                    folders[sha] = row[0] if row else None
+                if folders[sha]:
+                    issue["folder"] = folders[sha]
+                    _source(issue, mapping)
         attention["knowledge"] = page
 
 
@@ -161,7 +235,7 @@ def summary(vault: Path, *, attention=False, limit=10, offset=0):
             db.create_function("afr_retry_limit", 1, workflow.retry_limit_for, deterministic=True)
         tables = _tables(db)
         _articles(db, tables, report, pages, mapping, limit, offset)
-        _knowledge(db, tables, report, pages, limit, offset)
+        _knowledge(db, tables, report, pages, mapping, limit, offset)
     if pages is not None:
         report["attention"] = dict(limit=limit, offset=offset, **pages)
     return report

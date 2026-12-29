@@ -502,6 +502,9 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
     if visible_evidence:
         changes.append(f"补充出处 {visible_evidence} 条")
     no_topic = posted and (posted["state"] == "no_common_topic" or result.get("topics") == 0)
+    if result.get("deferred_reasons") or result.get("deferred_topics"):
+        n = result.get("issue_count") or len(result.get("deferred_reasons") or ()) or result["deferred_topics"]
+        changes.append(f"{n} 项待核对")
     if missing_updates and not protected:
         changes.append("有内容的入口待核对")
     if posted and not changes and not missing_updates:
@@ -599,6 +602,13 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
     if posted:
         context = "上一批" if newer else ""
         details.append("> " + context + _receipt_line(vault, result))
+        if result.get("deferred_reasons"):
+            from .progress import _evidence_issues
+            for issue in _evidence_issues(result)[:3]:
+                position = f"主题 {issue['topic_index']}" if issue.get("topic_index") else "本批"
+                if issue.get("reported_evidence_number"):
+                    position += f" · 引用第 {issue['reported_evidence_number']} 段"
+                details.append(f"> {position} · {issue['message']}")
     if unsupported:
         suffixes = sorted({Path(item).suffix.lower() or "无后缀" for item in unsupported})
         details.append(f"> 投放目录另有 {len(unsupported)} 个暂不支持格式的文件已跳过（{'、'.join(suffixes[:4])}）")

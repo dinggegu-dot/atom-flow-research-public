@@ -194,6 +194,9 @@ class P1AgentDesignTests(unittest.TestCase):
         self.assertEqual(review_payloads[0]["draft_validation_issues"][0]["reason"], "quote_not_in_source")
         self.assertEqual((result["topics"], result["added_events"], result["deferred_topics"]), (1, 1, 0))
         self.assertEqual(result["deferred_reasons"][0]["reason"], "quote_not_in_source")
+        self.assertEqual(result["issue_count"], 1)
+        self.assertEqual(result["deferred_reasons"][0]["sha256"], second)
+        self.assertEqual(result["deferred_reasons"][0]["reported_evidence_number"], 2)
 
     def test_single_article_payload_uses_expanded_excerpt_budget_and_prioritizes_viewpoints(self):
         sha = "a" * 64

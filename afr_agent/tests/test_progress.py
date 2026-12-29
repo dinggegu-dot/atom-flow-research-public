@@ -108,6 +108,25 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual({row["reason"] for row in report["attention"]["knowledge"]["items"]},
                          {"protected", "needs_retry", "retry", "deferred"})
 
+    def test_partly_published_evidence_keeps_a_local_action_and_source_without_bad_anchor(self):
+        sha = "a" * 64
+        result = {"topics": 1, "added_events": 1, "deferred_topics": 0, "issue_count": 2,
+                  "deferred_reasons": [{"topic_index": 1, "event_index": 2, "sha256": sha,
+                                        "reported_evidence_number": 99, "reason": "invalid_source_pointer",
+                                        "quote": "不要把这段正文作为诊断输出"}]}
+        with closing(workflow.database(self.vault)) as db, db:
+            db.execute("INSERT INTO workflow(sha256,folder,admitted,phase) VALUES(?, '样例', 1, 'ready')", (sha,))
+            db.execute("INSERT INTO knowledge_batches(scope,state,result) VALUES('partial','ready',?)",
+                       (json.dumps(result),))
+        report = self.status("--attention")
+        self.assertNotIn("不要把这段正文", json.dumps(report, ensure_ascii=False))
+        self.assertEqual(report["knowledge"]["batches_with_issues"], 1)
+        record, = report["attention"]["knowledge"]["items"]
+        self.assertEqual((record["reason"], record["added_events"], record["issue_count"]), ("deferred", 1, 2))
+        issue, = record["issues"]
+        self.assertEqual((issue["source_path"], issue["reported_evidence_number"]), ("样例/固定原文.md", 99))
+        self.assertIn("段号", issue["message"])
+
     def test_rejects_sidecar_symlinks(self):
         with closing(workflow.database(self.vault)):
             pass
