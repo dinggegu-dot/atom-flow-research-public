@@ -1,7 +1,6 @@
 """本地投放、证据冻结与可重试的首次发布。"""
 import contextlib
 from collections import defaultdict
-import ctypes
 from datetime import date, datetime
 import errno
 import hashlib
@@ -11,7 +10,6 @@ from pathlib import Path
 import re
 import sqlite3
 import stat
-import sys
 import tempfile
 import zipfile
 import zlib
@@ -23,6 +21,7 @@ from .html_intake import extract_html
 from .inbox_delta import InboxDelta
 from .material_tables import format_markdown_table as _format_markdown_table
 from .material_text import decode_text, split_long_parts
+from .native_files import rename_exclusive as _rename_exclusive
 from .pdf_intake import extract_pdf, _order_pdf_blocks
 from .pptx_intake import _extract_pptx_parts, _PPTX_MAX_ENTRY_BYTES, _pptx_safe_target
 from .filing import classify_article, is_generic_title
@@ -509,22 +508,6 @@ def open_inbox_files(inbox, fd, *, observations=None, errors=None, delta=None, s
         # 递归闭包会把整份新旧投放清单留到下次循环垃圾回收。扫描结束即释放引用。
         del walk
         os.close(root)
-
-
-def _rename_exclusive(source, target, dir_fd):
-    # Python 的 rename 会覆盖同名文件。macOS 和 Linux 都提供原子不覆盖移动。
-    libc = ctypes.CDLL(None, use_errno=True)
-    if sys.platform == "darwin":
-        rename, flags = libc.renameatx_np, 0x00000004  # RENAME_EXCL
-    elif sys.platform.startswith("linux") and hasattr(libc, "renameat2"):
-        rename, flags = libc.renameat2, 1  # RENAME_NOREPLACE
-    else:
-        raise OSError(errno.ENOTSUP, os.strerror(errno.ENOTSUP))
-    rename.argtypes = (ctypes.c_int, ctypes.c_char_p, ctypes.c_int, ctypes.c_char_p, ctypes.c_uint)
-    rename.restype = ctypes.c_int
-    if rename(dir_fd, os.fsencode(source), dir_fd, os.fsencode(target), flags) != 0:
-        error = ctypes.get_errno()
-        raise OSError(error, os.strerror(error))
 
 
 def _date_slot(name):

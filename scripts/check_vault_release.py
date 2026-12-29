@@ -416,6 +416,8 @@ def main():
         vault.aliases += (baseline.root,)
     errors = []
     counts = Counter()
+    for pending in sorted(vault.interrupted_writes):
+        errors.append(f"发现未完成写入，可能含手改内容，请停写并逐一核对临时文件：{pending}")
     old_entry_checks(vault, errors)
     for title, check in (("知识总结", lambda: knowledge_checks(vault, args, errors, counts)),
                          ("文章白板", lambda: article_checks(vault, baseline, errors, counts))):

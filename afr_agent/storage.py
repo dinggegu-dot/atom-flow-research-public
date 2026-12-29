@@ -1,10 +1,13 @@
 """共用的本机 SQLite 连接配置与原子投影写入工具。"""
+import errno
 import os
 from pathlib import Path
+import secrets
 import sqlite3
 import tempfile
 from threading import RLock
 
+from . import native_files
 from .library import RequestError
 
 SQLITE_TIMEOUT = 30.0
@@ -64,30 +67,99 @@ def replace_cache(path, data):
             staged.unlink(missing_ok=True)
 
 
-def write_projection(path, original, target):
-    """原子发布派生文件；若目标文件在读取后被外部修改则抛出 user_edit_conflict。"""
+def _verify_bytes(name, expected, directory):
     from .intake import source_bytes
 
+    try:
+        if source_bytes(name, dir_fd=directory) == expected:
+            return
+    except (FileNotFoundError, IsADirectoryError, RequestError):
+        pass
+    except OSError as exc:
+        if exc.errno not in (errno.ELOOP, errno.ENOTDIR):
+            raise
+    raise RequestError("user_edit_conflict")
+
+
+def _exchange(staged, path, directory):
+    try:
+        native_files.exchange(staged, path, directory)
+    except FileNotFoundError as exc:
+        raise RequestError("user_edit_conflict") from exc
+    except OSError as exc:
+        if exc.errno not in (errno.ENOTSUP, errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL):
+            raise
+        return False
+    return True
+
+
+def _generation(stat):
+    # 同一代文件被改名后 ctime 可能变化。清理前至少比对设备、inode、长度和修改时间。
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _install_existing(staged, name, directory, original, target, editable):
+    """归还已核对、可以清理的旧代文件身份。发生冲突时调用方只清理自己生成的那一代。"""
+    _verify_bytes(name, original, directory)
+    if not editable or not _exchange(staged, name, directory):
+        # 不支持交换的卷沿用原子替换。尝试交换期间也可能有人保存，必须重新核验。
+        if editable:
+            _verify_bytes(name, original, directory)
+        os.replace(staged, name, src_dir_fd=directory, dst_dir_fd=directory)
+        return None
+
+    # 交换后暂存名可能是用户最后一刻保存的版本。未经核实绝不能在 finally 中删除。
+    try:
+        previous = _generation(os.stat(staged, dir_fd=directory, follow_symlinks=False))
+        _verify_bytes(staged, original, directory)
+    except (RequestError, OSError):
+        # 第三次写入或回换失败，两个版本都保留。禁止用旧版盖掉后一次手改。
+        _verify_bytes(name, target, directory)
+        if not _exchange(staged, name, directory):
+            raise RequestError("user_edit_conflict") from None
+        _verify_bytes(staged, target, directory)
+        raise
+    return previous
+
+
+def write_projection(path, original, target):
+    """发布派生文件。对可编辑页面，交换后再核对实际换下的字节，发现抢先保存就换回。"""
     if original == target:
         return
     path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
-        staged = Path(stream.name)
-        try:
-            stream.write(target)
-            stream.flush()
-            os.fsync(stream.fileno())
-            if original is None:
-                try:
-                    os.link(staged, path)
-                except FileExistsError as exc:
-                    raise RequestError("user_edit_conflict") from exc
-            else:
-                try:
-                    if source_bytes(path) != original:
-                        raise RequestError("user_edit_conflict")
-                except FileNotFoundError as exc:
-                    raise RequestError("user_edit_conflict") from exc
-                os.replace(staged, path)
-        finally:
-            staged.unlink(missing_ok=True)
+    directory = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        # 创建、交换和清理全部使用同一个目录描述符，途中父目录被移动也不会串到其他目录。
+        staged = ".afr-write-" + secrets.token_hex(12)
+        fd = os.open(staged, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600, dir_fd=directory)
+        with os.fdopen(fd, "wb") as stream:
+            try:
+                stream.write(target)
+                stream.flush()
+                os.fsync(stream.fileno())
+            except BaseException:
+                os.unlink(staged, dir_fd=directory)
+                raise
+
+            disposable = _generation(os.fstat(stream.fileno()))
+            try:
+                if original is None:
+                    try:
+                        os.link(staged, path.name, src_dir_fd=directory, dst_dir_fd=directory)
+                    except FileExistsError as exc:
+                        raise RequestError("user_edit_conflict") from exc
+                else:
+                    disposable = _install_existing(
+                        staged, path.name, directory, original, target,
+                        path.suffix.lower() in (".md", ".canvas", ".base"),
+                    )
+            finally:
+                if disposable is not None:
+                    try:
+                        current = os.stat(staged, dir_fd=directory, follow_symlinks=False)
+                        if _generation(current) == disposable:
+                            os.unlink(staged, dir_fd=directory)
+                    except FileNotFoundError:
+                        pass
+    finally:
+        os.close(directory)
