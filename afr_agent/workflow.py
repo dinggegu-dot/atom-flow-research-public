@@ -13,7 +13,7 @@ import tempfile
 from threading import Event, local
 import time
 
-from . import entities, intake, locations, reading_store, runtime, semantic, storage, watch_inventory
+from . import article_queue, entities, intake, locations, reading_store, runtime, semantic, storage, watch_inventory
 from .watch_inventory import stamp as _stamp
 from .inbox_delta import IntakeWindow
 from .intake import (SUPPORTED, InboxChanged, check_inbox_identity, check_intake_roots,
@@ -141,6 +141,7 @@ def _create_schema(db):
     db.execute("CREATE INDEX IF NOT EXISTS workflow_events_timeline ON workflow_events(scope,kind,at)")
     # 首次迁移会写入一行版本标识，不把写锁带给调用者。
     with db:
+        article_queue.initialize(db)
         watch_inventory.track_admissions(db)
 
 
@@ -245,7 +246,12 @@ def _exception_detail(exc):
 def record_failure(db, row, exc):
     error = str(exc) if isinstance(exc, RequestError) else "local_io_failed"
     detail = _exception_detail(exc)
-    attempts = 0 if error == "local_only" else row["attempts"] + 1
+    if error == "local_only":
+        with db:
+            article_queue.pause(db, [row["sha256"]])
+            _event(db, row["sha256"], "article_failed", error, detail=detail)
+        return error, detail
+    attempts = row["attempts"] + 1
     next_at = 0 if error in ARTICLE_NEEDS_RETRY else int(time.time()) + _retry_delay(error, attempts)
     with db:
         if error in {"revision_changed", "existing_question_required"}:
@@ -969,62 +975,37 @@ class WatchJobs:
     def schedule_articles(self, vault, db, approvals, preserve_original, attempted=None, *, runtime_config=None):
         config = runtime.ensure(runtime_config)
         running = {row["sha256"] for row in self.articles.values()}
-        allowed = semantic.approved_versions(approvals, destination=config.required_destinations(runtime.ARTICLE_ROLES))
+        required = config.required_destinations(runtime.ARTICLE_ROLES)
+        allowed = semantic.approved_versions(approvals, destination=required)
         now = time.time()
         self._next_retry = self.breaker.next_wakeup(now=now)
-        if not allowed and not running and not attempted:
-            blocked = (*ARTICLE_NEEDS_RETRY, "local_only")
-            placeholders = ",".join("?" for _ in blocked)
-            with db:
-                db.execute(f"UPDATE workflow SET error='local_only' WHERE phase!='ready' "
-                           f"AND (error IS NULL OR error NOT IN ({placeholders}))", blocked)
-            return
-        slots = self.article_workers - len(self.articles)
-        candidates, local, authorized = [], [], []
-        # 许可本轮重新读取。只保留空位能消费的任务，不批量加载历史计划、文件夹和待办详情。
-        rows = db.execute("SELECT sha256,error,attempts,next_at FROM workflow WHERE phase!='ready' "
-                          "ORDER BY admitted,rowid")
-        for row in rows:
-            sha, error = row["sha256"], row["error"]
-            if sha in running or (attempted is not None and sha in attempted) or error in ARTICLE_NEEDS_RETRY:
-                continue
-            if sha not in allowed:
-                if error != "local_only":
-                    local.append((sha,))
-                continue
-            if error == "local_only" and not row["attempts"]:
-                authorized.append((sha,))
-            if len(candidates) >= slots:
-                continue
-            if error != "local_only" and row["attempts"] >= retry_limit_for(error):
-                continue
-            if error != "local_only" and row["next_at"] > now:
-                if self._next_retry is None or row["next_at"] < self._next_retry:
-                    self._next_retry = row["next_at"]
-                continue
-            candidates.append(row)
-        if local or authorized:
-            with db:
-                db.executemany("UPDATE workflow SET error='local_only' WHERE sha256=? AND phase!='ready'", local)
-                db.executemany("UPDATE workflow SET error=NULL,next_at=0 "
-                               "WHERE sha256=? AND phase!='ready' AND error='local_only' AND attempts=0", authorized)
+        candidates, wake = article_queue.candidates(
+            db, allowed=allowed, running=running, attempted=attempted, blocked=ARTICLE_NEEDS_RETRY,
+            retry_limit=retry_limit_for, capacity=self.article_workers - len(self.articles), now=now,
+        )
+        if wake is not None and (self._next_retry is None or wake < self._next_retry):
+            self._next_retry = wake
+
+        def recheck(rows):
+            current = semantic.approved_versions(approvals, destination=required)
+            revoked = [row["sha256"] for row in rows if row["sha256"] not in current]
+            if revoked:
+                with db:
+                    article_queue.pause(db, revoked)
+            return [row for row in rows if row["sha256"] in current]
+
         # 查询额度可能启动供应商 CLI。仅在确有获准任务、到期且有执行名额时查询。
         if not candidates or not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
             return
-        required = config.required_destinations(runtime.ARTICLE_ROLES)
-        current = semantic.approved_versions(approvals, destination=required)
-        candidates = [row for row in candidates if row["sha256"] in current]
+        candidates = recheck(candidates)
         if not candidates:
             return
         worker_cap = self._effective_article_limit(config)
         # 查询额度时可能已经撤权。任务真正调用模型前还会按目的地再检查一次。
-        current = semantic.approved_versions(approvals, destination=required)
-        for row in candidates:
+        for row in recheck(candidates):
             if len(self.articles) >= worker_cap or not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
                 break
             sha = row["sha256"]
-            if sha not in current:
-                continue
             with db:
                 _event(db, sha, "article_started")
             if attempted is not None:
@@ -1518,7 +1499,7 @@ def _apply_retry_locked(db, *, identifier=None, scope=None, all_failed=False, in
             if not include_human and err in ARTICLE_NEEDS_RETRY:
                 continue
             art_changed += db.execute(
-                "UPDATE workflow SET error=NULL,attempts=0,next_at=0 WHERE sha256=? AND phase!='ready'",
+                "UPDATE workflow SET error=NULL,paused_error=NULL,attempts=0,next_at=0 WHERE sha256=? AND phase!='ready'",
                 (sha,),
             ).rowcount
         kb_changed = 0
@@ -1553,7 +1534,7 @@ def _apply_retry_locked(db, *, identifier=None, scope=None, all_failed=False, in
     if identifier in running_articles:
         return {"articles": 0, "knowledge_batches": 0, "skipped_running": True}
     changed = db.execute(
-        "UPDATE workflow SET error=NULL,attempts=0,next_at=0 WHERE sha256=? AND phase!='ready'",
+        "UPDATE workflow SET error=NULL,paused_error=NULL,attempts=0,next_at=0 WHERE sha256=? AND phase!='ready'",
         (identifier,),
     ).rowcount
     kb_changed = 0

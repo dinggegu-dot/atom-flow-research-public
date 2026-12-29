@@ -67,6 +67,56 @@ class PermissionWindowTests(unittest.TestCase):
         self.submit.assert_called_once()
         self.quota.assert_called_once()
 
+    def test_permission_pause_across_restart_preserves_retry_deadline_and_error_class(self):
+        sha = "a" * 64
+        self.permit(sha)
+        self.policy.chmod(0o644)
+        with closing(workflow.database(self.vault)) as db, workflow.WatchJobs() as jobs:
+            with db:
+                db.execute("INSERT INTO workflow(sha256,folder,admitted,error,attempts,next_at) "
+                           "VALUES(?,'sample',1,'codex_timeout',3,1600)", (sha,))
+            jobs.schedule_articles(self.vault, db, self.policy, True, runtime_config=self.config)
+            jobs.schedule_articles(self.vault, db, self.policy, True, runtime_config=self.config)
+            self.assertEqual(tuple(db.execute(
+                "SELECT error,paused_error,attempts,next_at FROM workflow").fetchone()),
+                ("local_only", "codex_timeout", 3, 1600))
+        self.permit(sha)
+        with closing(workflow.database(self.vault)) as db, workflow.WatchJobs() as jobs, \
+                patch.object(jobs._article_pool, "submit") as dispatch:
+            with patch.object(workflow.time, "time", return_value=1000):
+                jobs.schedule_articles(self.vault, db, self.policy, True, runtime_config=self.config)
+            self.assertEqual(jobs._next_retry, 1600)
+            self.assertEqual(tuple(db.execute(
+                "SELECT error,paused_error,attempts,next_at FROM workflow").fetchone()),
+                ("codex_timeout", None, 3, 1600))
+            self.quota.assert_not_called()
+            dispatch.assert_not_called()
+            with patch.object(workflow.time, "time", return_value=1600):
+                jobs.schedule_articles(self.vault, db, self.policy, True, runtime_config=self.config)
+            self.quota.assert_called_once()
+            dispatch.assert_called_once()
+            self.assertEqual(dispatch.call_args.args[2], sha)
+
+    def test_legacy_paused_error_uses_matching_event_and_exhaustion_survives_reactivation(self):
+        sha = "b" * 64
+        self.permit(sha)
+        with closing(workflow.database(self.vault)) as db, workflow.WatchJobs() as jobs, \
+                patch.object(jobs._article_pool, "submit") as dispatch:
+            with db:
+                db.execute("INSERT INTO workflow(sha256,folder,admitted,error,attempts,next_at) "
+                           "VALUES(?,'sample',1,'local_only',3,500)", (sha,))
+                workflow._event(db, sha, "article_failed", "invalid_request", 500)
+                workflow._event(db, sha, "article_failed", "codex_timeout", 450)
+            jobs.schedule_articles(self.vault, db, self.policy, True, runtime_config=self.config)
+            self.assertEqual(tuple(db.execute("SELECT error,attempts FROM workflow").fetchone()),
+                             ("invalid_request", 3))
+            self.policy.chmod(0o644)
+            jobs.schedule_articles(self.vault, db, self.policy, True, runtime_config=self.config)
+            self.permit(sha)
+            jobs.schedule_articles(self.vault, db, self.policy, True, runtime_config=self.config)
+            self.quota.assert_not_called()
+            dispatch.assert_not_called()
+
     def test_no_curator_probe_after_manifest_or_during_replay(self):
         sha, _ = self.fixture.article("临时试验", "机柜样本散热试验结束。", viewpoints=True)
         self.permit(sha)
