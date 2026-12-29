@@ -429,13 +429,16 @@ def open_inbox_files(inbox, fd, *, observations=None, errors=None, delta=None, s
         children, names = [], []
         with os.scandir(parent) as entries:
             for entry in entries:
-                if entry.name.startswith(".") or entry.is_symlink():
+                if entry.name.startswith("."):
+                    continue
+                selected = select_name is None or select_name(directory, entry.name)
+                if entry.is_symlink():
                     continue
                 if entry.is_dir(follow_symlinks=False):
                     children.append((entry.name, entry.inode()))
                 elif not entry.name.startswith("~$"):
                     name = entry.name
-                    if select_name is not None and not select_name(name):
+                    if not selected:
                         continue
                     path = prior.get(name)
                     if current is not None:
@@ -487,46 +490,52 @@ def _rename_exclusive(source, target, dir_fd):
         raise OSError(error, os.strerror(error))
 
 
-def dated_names(inbox, inbox_fd, *, previous=None, observations=None):
-    """同目录同日按修改时间编号，已定下的日期与序号继续占位。"""
-    numbered = defaultdict(set)
-    unnamed = defaultdict(list)
-    ordinary = (previous or {}).get("ordinary", set())
-    current = set()
+def _date_slot(name):
+    stem, suffix = os.path.splitext(name)
+    if suffix.lower() not in SUPPORTED:
+        return None
+    match = _DATED_STEM.fullmatch(stem)
+    if not match:
+        return True if is_generic_title(stem) else None
+    try:
+        day = date.fromisoformat(re.sub(r"\D", "", match[1]))
+    except ValueError:
+        return None
+    ordinal = int(match[2]) if match[2] else int(match[3]) + 1 if match[3] else 1
+    return day, ordinal
 
-    def needs_numbering(name):
-        # 仅复用文件名的分类。涉及日期、占位和改名时仍核实当下的文件。
-        if name not in ordinary:
-            stem, suffix = os.path.splitext(name)
-            if suffix.lower() in SUPPORTED and (_DATED_STEM.fullmatch(stem) or is_generic_title(stem)):
-                return True
-        current.add(name)
+
+def dated_names(inbox, inbox_fd, *, previous=None, observations=None):
+    """按目录和原件日期编号。名称占位只依赖枚举结果，改名仍须重新核实原件字节。"""
+    numbered = defaultdict(int)
+    unnamed = defaultdict(list)
+    cached = (previous or {}).get("date_slots", {})
+    current = {}
+
+    def needs_numbering(directory, name):
+        slot = current[name] = cached[name] if name in cached else _date_slot(name)
+        if slot is True:
+            return True
+        if slot:
+            # 同名目录和符号链接也占位，既不跟随也不覆盖。
+            day, ordinal = slot
+            numbered[directory, day] = max(numbered[directory, day], ordinal)
         return False
 
     for path, parent_fd in open_inbox_files(inbox, inbox_fd, select_name=needs_numbering):
-        match = _DATED_STEM.fullmatch(path.stem)
         try:
             metadata = os.stat(path.name, dir_fd=parent_fd, follow_symlinks=False)
         except FileNotFoundError:
             continue
-        if not stat.S_ISREG(metadata.st_mode):
-            continue
-        if match:
-            try:
-                day = date.fromisoformat(re.sub(r"\D", "", match[1]))
-            except ValueError:
-                continue
-            ordinal = int(match[2]) if match[2] else int(match[3]) + 1 if match[3] else 1
-            numbered[path.parent, day].add(ordinal)
-        else:
+        if stat.S_ISREG(metadata.st_mode):
             unnamed[path.parent, source_day(metadata.st_mtime_ns)].append((metadata.st_mtime_ns, path))
     if observations is not None:
-        observations["ordinary"] = current
+        observations["date_slots"] = current
     targets = {}
     for key, files in unnamed.items():
         _, day = key
         label = day.strftime("%Y年%m月%d日")
-        ordinal = max(numbered[key], default=0)
+        ordinal = numbered[key]
         single = not ordinal and len(files) == 1
         for modified_ns, path in sorted(files):
             ordinal += 1
@@ -535,7 +544,7 @@ def dated_names(inbox, inbox_fd, *, previous=None, observations=None):
     return targets
 
 
-def rename_dated(path, target, sha, modified_ns, dir_fd):
+def rename_dated(path, target, sha, modified_ns, dir_fd, *, observations=None):
     def matches(name):
         metadata = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
         return metadata.st_mtime_ns == modified_ns and digest(source_bytes(name, dir_fd=dir_fd)) == sha
@@ -545,6 +554,9 @@ def rename_dated(path, target, sha, modified_ns, dir_fd):
     try:
         _rename_exclusive(path.name, target, dir_fd)
     except FileExistsError:
+        # 预留号在第二次枚举前被占用。保留双方原件，下轮重新分配序号。
+        if observations is not None:
+            observations["unstable"] = True
         return None
     except OSError as exc:
         if exc.errno in {errno.ENOSYS, errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL}:
@@ -676,14 +688,14 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                         if observations is not None:
                             observations["excluded"][p] = (stamp, sha)
                         check_inbox_identity(inbox, expected_inbox)
-                        if target and rename_dated(p, target, sha, modified_ns, parent_fd):
+                        if target and rename_dated(p, target, sha, modified_ns, parent_fd, observations=observations):
                             renamed += 1
                         continue
                     if sha in present:
                         # 同一轮的每条路径分别验字节，同一固定版本的归档只需验证一次。
                         verified[p] = (stamp, sha)
                         check_inbox_identity(inbox, expected_inbox)
-                        if target and rename_dated(p, target, sha, modified_ns, parent_fd):
+                        if target and rename_dated(p, target, sha, modified_ns, parent_fd, observations=observations):
                             renamed += 1
                         continue
                     row = conn.execute("SELECT folder FROM articles WHERE sha=?", (sha,)).fetchone()
@@ -700,7 +712,7 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                         present[sha] = None
                         verified[p] = (stamp, sha)
                         check_inbox_identity(inbox, expected_inbox)
-                        if target and rename_dated(p, target, sha, modified_ns, parent_fd):
+                        if target and rename_dated(p, target, sha, modified_ns, parent_fd, observations=observations):
                             renamed += 1
                         continue
                     if data is None:
@@ -720,7 +732,7 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
                     verified[p] = (stamp, sha)
                     added.append(dict(sha256=sha,folder=folder,publish_seconds=round(time.monotonic()-t,3)))
                     check_inbox_identity(inbox, expected_inbox)
-                    if target and rename_dated(p, target, sha, modified_ns, parent_fd):
+                    if target and rename_dated(p, target, sha, modified_ns, parent_fd, observations=observations):
                         renamed += 1
                 except InboxChanged:
                     raise

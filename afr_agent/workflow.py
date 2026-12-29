@@ -1357,7 +1357,8 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
         if dates_checked:
             jobs.date_inputs = databases[0]
         # 只有入队事务已提交后才复用本轮文件列表，中断重启会从原件重新核对。
-        if scan_inputs == watch_inventory.context(vault, policy, legacy_db):
+        if (scan_inputs == watch_inventory.context(vault, policy, legacy_db)
+                and watch_inventory.admission_intact(vault, binding, observed["confirmed"], historical)):
             jobs.inventory = watch_inventory.Inventory.capture(
                 options, binding, scan_inputs, databases, observed, collected, inventory, result["articles"],
             )

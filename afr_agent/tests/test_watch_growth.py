@@ -108,6 +108,68 @@ class LiveInventoryTests(unittest.TestCase):
         model.assert_not_called()
         self.assertEqual({row["error"] for row in result["articles"]}, {"local_only"})
 
+    def test_restoring_only_the_binding_table_cannot_freeze_missing_admission(self):
+        workflow.seed_baseline(self.vault, self.inbox)
+        path = self.add(1)
+        normal = workflow.watch_inventory.queue_files
+        reset = []
+
+        def restore(vault):
+            if not reset:
+                with closing(workflow.database(vault)) as db, db:
+                    if db.execute("SELECT 1 FROM automatic_admission").fetchone():
+                        db.execute("DELETE FROM automatic_admission")
+                        reset.append(True)
+            return normal(vault)
+
+        with patch.object(workflow, "process_article", side_effect=RequestError("local_only")):
+            with patch.object(workflow.watch_inventory, "queue_files", new=restore):
+                first = self.cycle(new_articles=True)
+            self.assertTrue(reset)
+            self.assertEqual(len(first["articles"]), 1)
+            self.assertIsNone(self.jobs.inventory)
+            self.cycle(new_articles=True)
+        with closing(workflow.database(self.vault)) as db:
+            self.assertEqual(db.execute("SELECT sha256 FROM automatic_admission").fetchone()[0],
+                             intake.digest(path.read_bytes()))
+
+    def test_date_slot_claimed_between_listings_is_retried_without_overwrite(self):
+        generic = self.inbox / "export_9.md"
+        generic.write_text("后到副本")
+        normal = intake.dated_names
+        claimed = []
+
+        def occupy(*args, **kwargs):
+            targets = normal(*args, **kwargs)
+            target = self.inbox / targets[generic][0]
+            target.write_text("先到合成样本")
+            claimed.append(target)
+            return targets
+
+        with patch.object(intake, "dated_names", new=occupy):
+            self.assertEqual(self.cycle(rename_generic=True)["collected"], 2)
+        second = self.cycle(rename_generic=True)
+        self.assertEqual(second["renamed"], 1)
+        self.assertFalse(generic.exists())
+        self.assertEqual(claimed[0].read_text(), "先到合成样本")
+        self.assertEqual(claimed[0].with_stem(claimed[0].stem + "-02").read_text(), "后到副本")
+        self.assertEqual(len(self.cycle(rename_generic=True)["articles"]), 2)
+
+    def test_named_date_history_does_not_require_one_stat_per_file(self):
+        for n in range(2, 242):
+            (self.inbox / f"2026年08月01日-{n:02}.md").write_text("同一份合成样本")
+        self.cycle(rename_generic=True)
+        self.cycle(rename_generic=True)
+        path = self.inbox / "export_9.md"
+        path.write_text("热追加")
+        os.utime(path, (1785553200, 1785553200))
+        with patch.object(os, "stat", wraps=os.stat) as probe:
+            result = self.cycle(rename_generic=True)
+        self.assertEqual((result["collected"], result["renamed"]), (1, 1))
+        self.assertTrue((self.inbox / "2026年08月01日-242.md").is_file())
+        calls = [c for c in probe.call_args_list if "dir_fd" in c.kwargs and str(c.args[0]).endswith(".md")]
+        self.assertLess(len(calls), 85)
+
     def test_restore_between_queue_commit_and_snapshot_capture_gets_repaired(self):
         self.add(1)
         normal = workflow._maybe_refresh_fast_outputs

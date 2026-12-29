@@ -2,7 +2,7 @@
 from dataclasses import dataclass
 import os
 
-from . import intake, locations
+from . import intake, locations, reading_store
 from .inbox_delta import PROBE_COUNT
 
 
@@ -26,6 +26,23 @@ def _unchanged(snapshot, name, cursor, budget):
             return False
     snapshot[cursor] = position
     return True
+
+
+def admission_intact(vault, binding, confirmed, historical):
+    """事务结束后再对照绑定记录。仅工作流行还在，不能证明自动入队也已保留。"""
+    if not binding:
+        return True
+    required = {sha for _, sha in confirmed.values()} - historical
+    if not required:
+        return True
+    path, _, inode = binding
+    with reading_store.reader(vault, ".afr/workflow.sqlite") as db:
+        if db is None or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='automatic_admission'").fetchone():
+            return False
+        required.difference_update(sha for sha, in db.execute(
+            "SELECT sha256 FROM automatic_admission WHERE inbox_path=? AND inbox_inode=?", (path, inode)))
+    return not required
 
 
 def same_inbox(snapshot):
