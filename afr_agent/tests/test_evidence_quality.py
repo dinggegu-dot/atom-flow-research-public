@@ -87,11 +87,15 @@ class Numbers(unittest.TestCase):
             ("甲厂故障率同比-8%，乙厂同口径故障率同比增长百分之八", "乙厂同口径故障率同比增长8%，甲厂同比则为-8%。"),
             ("甲组用量-8%，乙组增长80‰。", "乙组增长8%，甲组下降8%。"),
             ("甲厂同比-8%；乙厂故障率从0.5%升到0.54%。", "乙厂故障率相较上期增长8%。"),
+            ("甲厂同比-8%；乙厂故障率为上期的1.08倍。", "乙厂故障率相较上期增长8%。"),
             ("主厂收入变动-8亿元，分厂收入增长80,000万元。", "分厂收入增长8亿元。"),
             ("两次复测分别为−8.0%和+8%。", "后一组增长8.0%。"),
         ):
             with self.subTest(claim=claim):
                 self.assertEqual(quality.audit_numbers([card(claim, source)], [{"n": 1, "text": source}])[1], [])
+        source = "甲厂同比-8%；乙厂故障率为上期的1.08倍。"
+        _, errors = quality.audit_numbers([card("甲厂同比增长8%。", source)], [{"n": 1, "text": source}])
+        self.assertEqual(len(errors), 1)
 
 
 class ArticleReview(unittest.TestCase):
@@ -232,6 +236,8 @@ class SignedSourceTests(unittest.TestCase):
             ({"headline": "2025年6月预计试点"}, "viewpoint_headline_mismatch"),
             ({"headline": "两条线已经正式投产"}, "viewpoint_headline_mismatch"),
             ({"headline": "甲厂两条线均已开始试点"}, "viewpoint_headline_mismatch"),
+            ({"headline": "预计两条线试点"}, "viewpoint_headline_mismatch"),
+            ({"headline": "计划三条生产线开始试点"}, "viewpoint_headline_mismatch"),
             ({"headline": "一号线已开始试点"}, "viewpoint_headline_mismatch"),
             ({"headline": "甲厂已于2026年6月交付"}, "viewpoint_headline_mismatch"),
             ({"stage": "投产"}, "viewpoint_stage_mismatch"),
@@ -273,8 +279,13 @@ class SignedSourceTests(unittest.TestCase):
 
     def test_allowed_shorter_headlines_and_same_metric_opposite_direction(self):
         signed = next(iter(self.vps.values()))
-        for headline in ("一号线预计2026年试点", "2026年6月试点，尚未正式投产", "一号线能否投产仍待核"):
+        for headline in ("一号线预计2026年试点", "2026年6月试点，尚未正式投产", "一号线能否投产仍待核",
+                         "一号线预计试点，不意味着全线投产"):
             self.assertIsNone(quality.display_mismatch({"headline": headline}, signed))
+        subset = {**signed, "kind": "reported_fact", "judgment": "仅甲厂一号线试验组的5台设备逐台完成首轮试点。"}
+        self.assertIsNone(quality.display_mismatch({"headline": "甲厂一号线试验组5台设备全部完成首轮试点"}, subset))
+        self.assertEqual(quality.display_mismatch({"headline": "甲厂全厂设备全部完成首轮试点"}, subset),
+                         "viewpoint_headline_mismatch")
         for field in ("headline", "context", "estimate"):
             self.assertEqual(quality.display_mismatch({field: "故障率同比上升8%"}, {**signed, "judgment": "故障率同比下降8%"}),
                              f"viewpoint_{field}_mismatch")

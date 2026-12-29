@@ -215,8 +215,11 @@ _DATES = re.compile(
 _COMPLETION = re.compile(
     r"(?:已(?:经|于)?[^，。；！？]{0,14}|正式|实际|全面)(?:投产|量产|交付|投运|上线|投用|完工|达产|落地|签约|完成|获批|试点|试产|部署|验证)"
 )
-_LIMITED = re.compile(r"仅|只限|只有|只覆盖|只含|只在|暂限|单一|试验组")
-_BROADER = re.compile(r"全部|所有|全面|两条线|多条线|全线|均已|全厂|全行业|全覆盖|都已")
+_LIMITED = re.compile(r"(?<!不)仅|只限|只有|只覆盖|只含|只在|暂限|单一|试验组")
+_WIDE_SCOPE = re.compile(r"(?:两|[二三四五六七八九十多]|[2-9]|\d{2,})条(?:生产|产)?线|全线|全厂|全行业|全覆盖")
+_ALL_ITEMS = re.compile(r"全部|所有|全面|均已|都已")
+_GROUP = re.compile(r"(?:[一二三四五六七八九十\d]+号(?:生产|产)?线|试验组|实验组|样本组|\d+\s*(?:台|套|家|组|个))")
+_EXCLUDED = re.compile(r"(?:不代表|并非|不意味着|不等于|未覆盖|不含|不涉及|尚未|能否|是否)\s*$")
 _PENDING = re.compile(r"预计|可能|或将|尚未|计划|拟于|有望|预期|若|假如|能否|待核|仍需|不等于|并非|未能")
 
 
@@ -230,6 +233,24 @@ def _compatible_date(a, b):
     return a[:precision] == b[:precision]
 
 
+def _wider_scope(judgment, headline):
+    """预计与否不能改变样本范围。组内的「全部」也不必然指整个厂区。"""
+    if not _LIMITED.search(judgment):
+        return False
+    for pattern in (_WIDE_SCOPE, _ALL_ITEMS):
+        for match in pattern.finditer(headline):
+            if _EXCLUDED.search(headline[:match.start()]) or match[0] in judgment:
+                continue
+            if pattern is _ALL_ITEMS:
+                if _ALL_ITEMS.search(judgment):
+                    continue
+                groups = set(_GROUP.findall(headline))
+                if groups and groups.issubset(_GROUP.findall(judgment)):
+                    continue
+            return True
+    return False
+
+
 def display_mismatch(event, record):
     """卡面可以简写。只拦截与签发口径明确冲突的日期、状态和同指标方向。"""
     judgment = record["judgment"]
@@ -239,8 +260,7 @@ def display_mismatch(event, record):
         for stamp in _dates(headline):
             if dates and not any(_compatible_date(stamp, source) for source in dates):
                 return "viewpoint_headline_mismatch"
-        if (_LIMITED.search(judgment) and _BROADER.search(headline)
-                and not _BROADER.search(judgment) and not _PENDING.search(headline)):
+        if _wider_scope(judgment, headline):
             return "viewpoint_headline_mismatch"
         if (record["kind"] in {"forecast", "uncertainty"} or record.get("stage") in {"意向", "试点", "样件"}):
             if (_COMPLETION.search(headline) and not _PENDING.search(headline)
@@ -301,7 +321,10 @@ def audit_numbers(groups, items):
                 candidates = signed.get(amount, ())
                 # 同组有多个同量纲数值时，另一个主体可能按前后值推算出相同变化幅度。
                 # 只有指标也一致时才硬性退回，其余仍给独立校读者核对。
-                unique = len(quantities[amount[0]]) == 1
+                # 另一对象的「上期的 1.08 倍」也可能是增长 8% 的来源。
+                # 涉及倍数与百分比的换算时，必须匹配指标才能硬性退回。
+                ratio = amount[0] == "%" and ("倍" in quantities or "倍" in ambiguous)
+                unique = len(quantities[amount[0]]) == 1 and not ratio
                 metric = _metric(match)
                 if (candidates and amount[0] not in ambiguous and amount not in conflicts
                         and all(d == -direction and unit == match["unit"].strip()
