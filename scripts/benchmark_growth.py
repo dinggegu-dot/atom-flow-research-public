@@ -15,6 +15,7 @@ from pathlib import Path
 import platform
 import resource
 import sqlite3
+import subprocess
 import sys
 from tempfile import TemporaryDirectory
 from threading import Event
@@ -27,7 +28,33 @@ else:
     import benchmark_lowload as bench
 
 
-def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=False, interleaved=False):
+def _peak():
+    size = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return round(size / (1024**2 if sys.platform == "darwin" else 1024), 2)
+
+
+def _fixture(root, source, articles, separate):
+    if not separate:
+        return bench.build_fixture(root, article_count=articles)
+    command = [sys.executable, "-B", str(Path(__file__).resolve()), "--source-root", str(source),
+               "--prepare", str(root), "--articles", str(articles)]
+    with subprocess.Popen(command) as child:
+        print(f"合成资料生成进程 PID {child.pid}", file=sys.stderr, flush=True)
+        status = child.wait()
+        print(f"合成资料生成进程 PID {child.pid} 已退出，状态 {status}", file=sys.stderr, flush=True)
+        if status:
+            raise SystemExit(status)
+    root = root.resolve()
+    fixture = bench.Fixture(root, root / "Synthetic-Vault", root / "Synthetic-Inbox")
+    path = fixture.vault / ".afr/workflow.sqlite"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        fixture.folders = dict(db.execute("SELECT folder,sha256 FROM workflow WHERE phase='ready'"))
+    if len(fixture.versions) != articles:
+        raise RuntimeError("生成进程没有交付指定数量的签发稿")
+    return fixture
+
+
+def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=False, interleaved=False, summary=False):
     from afr_agent import curator, dashboard, intake, knowledge, runtime, workflow
 
     vault, inbox = fixture.vault, fixture.inbox
@@ -56,9 +83,10 @@ def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=Fa
     cache = {"cache": dashboard.DashboardCache()} if hasattr(dashboard, "DashboardCache") else {}
 
     def cycle():
+        options = {"compact": True} if summary else {}
         return workflow.cycle(vault, inbox, policy, settle_seconds=0, preserve_original=True,
                               knowledge_mode="curator", jobs=jobs, new_articles=bound,
-                              rename_generic=rename_generic)
+                              rename_generic=rename_generic, **options)
 
     def home():
         return dashboard.refresh_canvas(vault, **cache)
@@ -112,8 +140,11 @@ def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=Fa
         stack.enter_context(bench.isolated_environment(fixture.root))
         stack.enter_context(workflow.watcher_lock(vault))
         jobs = stack.enter_context(workflow.WatchJobs(article_workers=2, knowledge_workers=1))
+        peaks = {"prepared": _peak()}
         timed("first_scan")
+        peaks["first_scan"] = _peak()
         timed("first_dashboard", home)
+        peaks["first_dashboard"] = _peak()
         for i in range(rounds):
             timed("idle")
             payload = append(i)
@@ -172,14 +203,14 @@ def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=Fa
             finally:
                 release.set()
 
-    peak = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    peaks["all"] = _peak()
     return {
         "latency_ms": {label: bench._stats(values) for label, values in samples.items()},
         "append_probe_calls": dict(counts),
         "confirmed_renames_including_probe": renames,
         "lost_snapshots": lost_snapshots if hasattr(jobs, "inventory") else None,
         "workflow_before_dispatch": state,
-        "peak_rss_mib_including_fixture": round(peak / (1024**2 if sys.platform == "darwin" else 1024), 2),
+        "cumulative_peak_rss_mib": peaks,
     }
 
 
@@ -193,24 +224,34 @@ def main():
     parser.add_argument("--legacy-originals", type=int, default=0, help="既有导入清单中的独立原件数")
     parser.add_argument("--bound", action="store_true", help="使用真实投放目录绑定与历史基线，仍不允许真实模型")
     parser.add_argument("--interleaved", action="store_true", help="在途轮询前由第二个连接提交知识事件")
+    parser.add_argument("--summary", action="store_true", help="以持续监听的进度摘要模式测量")
+    parser.add_argument("--separate-setup", action="store_true", help="另起进程造数，避免把造数峰值计入监听")
+    parser.add_argument("--prepare", type=Path, help=argparse.SUPPRESS)
     parser.add_argument("--rename-generic", action="store_true", help="每轮使用无标题导出名并验证已改名，额外副本用日期名占位")
     parser.add_argument("--check", action="store_true", help="检测全库扫描、重画历史母题和重复入队")
     args = parser.parse_args()
     if min(args.articles, args.rounds) < 1 or min(args.retained_copies, args.legacy_originals) < 0:
         parser.error("文章数和轮数必须为正整数，副本数量不能为负")
     root = bench.select_source(args.source_root)
+    if args.prepare:
+        # build_fixture 只接受现有空目录。此分支不读取任意既有资料库。
+        bench.build_fixture(args.prepare, article_count=args.articles)
+        return
     with TemporaryDirectory(prefix="afr-growth-") as temp:
-        fixture = bench.build_fixture(Path(temp), article_count=args.articles)
+        fixture = _fixture(Path(temp), root, args.articles, args.separate_setup)
         report = measure(fixture, rounds=args.rounds, copies=args.retained_copies, legacy=args.legacy_originals,
-                         bound=args.bound, rename_generic=args.rename_generic, interleaved=args.interleaved)
+                         bound=args.bound, rename_generic=args.rename_generic, interleaved=args.interleaved,
+                         summary=args.summary)
+    field = "peak_rss_mib_excluding_setup" if args.separate_setup else "peak_rss_mib_including_fixture"
+    report[field] = report["cumulative_peak_rss_mib"]["all"]
     report["input"] = {"signed": args.articles, "events": args.articles * bench.EVENTS_PER_ARTICLE,
                        "additional_duplicate_files": args.retained_copies, "rounds": args.rounds,
                        "bound": args.bound, "rename_generic": args.rename_generic, "legacy": args.legacy_originals,
-                       "interleaved": args.interleaved}
+                       "interleaved": args.interleaved, "summary": args.summary, "separate_setup": args.separate_setup}
     report["measurement_notes"] = (
         "耗时不带探针，probe 单独运行。统计 Python os.stat/lstat（不含 DirEntry.stat 和系统内部调用）、"
-        "导航回执元数据查询、卡片构造及部分处理函数的调用次数。峰值内存含夹具生成。"
-    )
+        "导航回执元数据查询、卡片构造及部分处理函数的调用次数。"
+    ) + ("峰值内存排除造数子进程。" if args.separate_setup else "峰值内存含夹具生成。")
     report["environment"] = {"python": platform.python_version(), "sqlite": sqlite3.sqlite_version,
                              "system": platform.system(), "architecture": platform.machine()}
     report["source_files_sha256"] = {
