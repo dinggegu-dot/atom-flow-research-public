@@ -12,6 +12,7 @@ from . import anchor_views, antigravity, entities, knowledge, material_quality, 
 from .codex import measured, run_structured
 from .evidence_quality import excerpt
 from .intake import exclusive_json, inside
+from .knowledge_access import quote_only, visible_events
 from .library import RequestError
 from .presentation import card_body, evidence_for
 
@@ -376,15 +377,19 @@ def _authorized_catalog(state, authorized_versions):
     """构建本批已授权的全库既有主题目录，用于校验 related_event/supersedes（不受 4 篇上限约束）。"""
     catalog = {}
     for identifier, topic in state.get("topics", {}).items():
-        events = [event for event in topic.get("events", ()) if event.get("sha256") in authorized_versions]
+        events, complete = visible_events(topic, authorized_versions)
         if not events:
             continue
+        if not complete:
+            events = [quote_only(event) for event in events]
+        ids = {event["id"] for event in events}
         catalog[identifier] = {
             "id": identifier,
-            "object": topic["object"],
-            "dimension": topic["dimension"],
+            "object": topic["object"] if complete else "",
+            "dimension": topic["dimension"] if complete else "",
             "category": knowledge._category(topic),
-            "main_judgment": topic.get("main_judgment", "") if len(events) == len(topic.get("events", ())) else "",
+            "main_judgment": topic.get("main_judgment", "") if complete else "",
+            "partial_scope": not complete,
             "recent_events": [
                 {
                     "id": event["id"],
@@ -397,9 +402,9 @@ def _authorized_catalog(state, authorized_versions):
                     "origin": event.get("origin", ""),
                     "independence": event.get("independence", ""),
                     "claim": event["claim"],
-                    "supersedes": event.get("supersedes", ""),
-                    "relation": event.get("relation", ""),
-                    "related_event": event.get("related_event", ""),
+                    "supersedes": event.get("supersedes") if event.get("supersedes") in ids else "",
+                    "relation": event.get("relation", "") if complete or event.get("related_event") in ids else "",
+                    "related_event": event.get("related_event") if event.get("related_event") in ids else "",
                     "evidence_links": [
                         {key: evidence.get(key, "") for key in ("sha256", "relation", "origin")}
                         for evidence in event.get("evidence_links", ())
@@ -499,10 +504,12 @@ def _fts_topic_boost(vault, search_terms):
     return boost
 
 
-def _candidate_topic_headers(vault, approvals, destination, search_terms, *, anchor_mode=False):
+def _candidate_topic_headers(vault, approvals, destination, search_terms, *, anchor_mode=False, snapshot=None):
     """通过受控只读 MCP 工具 + FTS5 融合召回全库候选既有主题目录，并紧凑预装 Top-14 老主题近期事件实现 1 轮直交。"""
-    tools = mcp.ResearchTools(vault, approvals, destination=destination)
-    all_topics = tools.call("list_knowledge_topics", {"limit": 500})["topics"]
+    if snapshot is None:
+        snapshot = knowledge._state(inside(vault, f"{knowledge.STATE}/ledger.json"))
+    tools = mcp.ResearchTools(vault, approvals, destination=destination, knowledge_snapshot=snapshot)
+    all_topics = list(tools.ranking_candidates())
     fts_boost = _fts_topic_boost(vault, search_terms)
     ranked = []
     for item in all_topics:
@@ -514,9 +521,11 @@ def _candidate_topic_headers(vault, approvals, destination, search_terms, *, anc
                 f"{chain_text} {ext_text} {item.get('main_judgment', '')}"
             )
         )
-        overlap = len(label_words & search_terms) + fts_boost.get(item["topic_id"], 0)
+        overlap = len(label_words & search_terms)
+        if not item["partial_scope"]:
+            overlap += fts_boost.get(item["topic_id"], 0)
         is_obs = item.get("tier") == "observation"
-        # 母题底座模式下把全部非观察池核心母题全量放进视野（零漏召回）；非底座模式兼容原有逻辑。
+        # 全库排名后再截取输入目录，避免第 501 项以后的高相关主题永远不能入选。
         include_header = (anchor_mode and not is_obs) or overlap > 0 or len(all_topics) <= 25
         if include_header:
             header = {
@@ -525,6 +534,7 @@ def _candidate_topic_headers(vault, approvals, destination, search_terms, *, anc
                 "dimension": item["dimension"],
                 "category": item["category"],
                 "approved_events": item["approved_events"],
+                "partial_scope": item["partial_scope"],
             }
             if item.get("short_title"):
                 header["short_title"] = item["short_title"]
@@ -539,14 +549,17 @@ def _candidate_topic_headers(vault, approvals, destination, search_terms, *, anc
     max_headers = 120 if anchor_mode else MAX_INITIAL_HEADERS
     headers = [entry[3] for entry in ranked[:max_headers]]
 
-    # 紧凑预装最相关的 Top-14 老主题近期事件（约 18–22KB），85%+ 批次可在第 1 轮直接 commit。
+    # 限量预装最相关主题的最新事件。按实际序列化字节扣减。
     preloaded = []
     budget = MAX_PRELOAD_BYTES
     for overlap, _, tid, _ in ranked[:MAX_PRELOAD_TOPICS]:
         if overlap <= 0:
             break
         try:
-            raw_detail = _strip_vault_paths(tools.call("read_knowledge_topic", {"topic_id": tid, "limit": 6}))
+            raw_detail = _strip_vault_paths(tools.call("read_knowledge_topic", {
+                "topic_id": tid, "limit": 6, "newest_first": True,
+            }))
+            raw_detail["events"].reverse()  # 压缩器从末尾保留最近几条。
         except RequestError:
             continue
         detail = _compact_preloaded_topic(raw_detail, max_events=5)
@@ -613,9 +626,9 @@ def _find_commit_conflicts(review, snapshot_topics, current_topics):
     return sorted(conflicts)
 
 
-def _execute_tool_calls(vault, approvals, destination, calls, pointers):
+def _execute_tool_calls(vault, approvals, destination, calls, pointers, *, snapshot=None):
     """在本机受控执行策展 Agent 请求的只读查询，严格按目标供应商许可过滤。"""
-    tools = mcp.ResearchTools(vault, approvals, destination=destination)
+    tools = mcp.ResearchTools(vault, approvals, destination=destination, knowledge_snapshot=snapshot)
     results = []
     budget = MAX_TOOL_RESULT_BYTES
     touched_topic_ids = set()
@@ -710,8 +723,10 @@ def _hydrate_updates(raw_updates, viewpoint_index, catalog, *, anchor_mode=False
         if topic_id and topic_id not in catalog and topic_id in merged_map:
             topic_id = merged_map[topic_id]
         prior = catalog.get(topic_id) if topic_id else None
-        obj = prior["object"] if prior else (raw_topic.get("object") or "").strip()
-        dim = prior["dimension"] if prior else (raw_topic.get("dimension") or "").strip()
+        # 混源主题的历史综合称谓未必获准，只能沿用本次获准材料中独立给出的称谓。
+        full = prior and not prior.get("partial_scope")
+        obj = prior["object"] if full else (raw_topic.get("object") or "").strip()
+        dim = prior["dimension"] if full else (raw_topic.get("dimension") or "").strip()
         category = prior["category"] if prior else (raw_topic.get("category") or "unclassified")
         if category not in knowledge.CATEGORIES:
             category = "unclassified"
@@ -1061,7 +1076,7 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
         }
 
     try:
-        # 阶段 1（短锁快照）：仅在毫秒级锁内读账本快照、查重放回执与生成预装目录，随即释放锁。
+        # 阶段 1 在锁内读取一致的账本与重放回执。
         anchor_mode = False
         merged_into = {}
         with lock_path.open("a") as lock:
@@ -1082,19 +1097,22 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
             else:
                 propose_allowed = authorized_versions(propose_route.destination)
                 snapshot_topics = dict(state.get("topics", {}))
-                catalog = _authorized_catalog(state, propose_allowed)
-                candidate_headers, total_topics, preloaded_topics = _candidate_topic_headers(
-                    vault, approvals, propose_route.destination, search_terms, anchor_mode=anchor_mode,
-                )
-                checkpoint = semantic.fingerprint({
-                    "articles": briefs,
-                    "candidate_headers": candidate_headers,
-                    "total_authorized_topics": total_topics,
-                    "anchor_mode": anchor_mode,
-                })
-                proposal_path = inside(vault, f"{knowledge.STATE}/{batch}-{checkpoint}-proposal.json")
-                review_path = inside(vault, f"{knowledge.STATE}/{batch}-{checkpoint}-review.json")
 
+        # 排名和读取预装事件只用本轮快照，不把其余策展任务堵在账本锁外。
+        if receipt is None:
+            snapshot = {"topics": snapshot_topics, "merged_into": merged_into}
+            catalog = _authorized_catalog(snapshot, propose_allowed)
+            candidate_headers, total_topics, preloaded_topics = _candidate_topic_headers(
+                vault, approvals, propose_route.destination, search_terms, anchor_mode=anchor_mode, snapshot=snapshot,
+            )
+            checkpoint = semantic.fingerprint({
+                "articles": briefs,
+                "candidate_headers": candidate_headers,
+                "total_authorized_topics": total_topics,
+                "anchor_mode": anchor_mode,
+            })
+            proposal_path = inside(vault, f"{knowledge.STATE}/{batch}-{checkpoint}-proposal.json")
+            review_path = inside(vault, f"{knowledge.STATE}/{batch}-{checkpoint}-review.json")
         # 阶段 2（完全无锁并行推理）：多条不重叠领域泳道可在此阶段真正并发调用模型。
         if receipt is None:
             touched_topic_ids = {
@@ -1236,7 +1254,7 @@ def run(vault, new_version_ids, approvals, runner=None, *, runtime_config=None):
                                 authorized_versions(active_route.destination)
                                 calls = turn_out["tool_calls"]
                                 tool_results, new_touched = _execute_tool_calls(
-                                    vault, approvals, active_route.destination, calls, pointers,
+                                    vault, approvals, active_route.destination, calls, pointers, snapshot=snapshot,
                                 )
                                 touched_topic_ids.update(new_touched)
                                 tool_history.append({"round": round_num, "results": tool_results})

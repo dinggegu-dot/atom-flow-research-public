@@ -3,14 +3,16 @@
 import argparse
 import contextlib
 import json
+from itertools import islice
 from pathlib import Path
 import re
 import sqlite3
 import sys
 from urllib.parse import quote
 
-from . import entities, fast_index, knowledge, legacy_mcp, locations, questions, runtime, semantic, storage
+from . import anchor_views, entities, fast_index, knowledge, legacy_mcp, locations, questions, runtime, semantic, storage
 from .intake import check_inbox_identity, inside
+from .knowledge_access import quote_only, visible_events
 from .library import RequestError
 from .presentation import evidence_for
 from .semantic import approved_versions, reviewed_plan
@@ -67,11 +69,11 @@ TOOLS = {
              {"article_sha": SHA, "topic_id": REVISION, "offset": OFFSET, "citation_start": REVISION},
              ["article_sha", "topic_id"]),
         tool("list_knowledge_topics", "列出当前会话获准来源覆盖的知识总结主题及分类。",
-             {"category": CATEGORY, "limit": TOPIC_LIST_LIMIT}, []),
+             {"category": CATEGORY, "limit": TOPIC_LIST_LIMIT, "offset": OFFSET}, []),
         tool("search_knowledge", "按关键词与中英文实体别名检索当前会话获准来源的知识总结主题与时间线事件。",
              {"query": TEXT, "limit": LIMIT, "category": CATEGORY}, ["query", "limit"]),
         tool("read_knowledge_topic", "分页读取知识总结主题的已授权时间线事件、出处、关系与固定原文定位。",
-             {"topic_id": KNOWLEDGE_TOPIC_ID, "offset": OFFSET, "limit": LIMIT}, ["topic_id"]),
+             {"topic_id": KNOWLEDGE_TOPIC_ID, "offset": OFFSET, "limit": LIMIT, "newest_first": BOOL}, ["topic_id"]),
         tool("get_workflow_status", "查看 AFR 知识库当前已签发文章数、排队状态与知识策展实时进度（仅返回脱敏计数与阶段）。",
              {}, []),
         tool("build_research_pack", "毫秒级复合研究包：一次返回已获准来源相关的知识时间线、分歧与待核查点、签发观点、来源胜率、★我的已核验研判、提及实体/阶段及固定原文片段；可选联动本机金融中枢快照。",
@@ -125,7 +127,7 @@ def validate_arguments(schema, args):
 class ResearchTools:
     def __init__(self, vault, approvals, allow_write=False, *, allow_discussion_read=False,
                  destination="OpenAI Codex", allow_signed=False, allow_new=False,
-                 allow_finance_context=False):
+                 allow_finance_context=False, knowledge_snapshot=None):
         self.vault = vault
         self.approvals = approvals
         self.allow_write = allow_write
@@ -134,6 +136,8 @@ class ResearchTools:
         self.allow_signed = bool(allow_signed)
         self.allow_new = bool(allow_new)
         self.allow_finance_context = bool(allow_finance_context)
+        # 仅供一次策展使用，内容快照不含许可。独立 MCP 请求仍按调用时的文件读取。
+        self._snapshot = knowledge_snapshot
 
     def _finance_context_allowed(self):
         """仅当命令行显式开启 --allow-finance-context 且 0600 策略显式授权时才开放金融反馈与行业快照。"""
@@ -356,6 +360,8 @@ class ResearchTools:
         return page
 
     def _knowledge_ledger(self):
+        if self._snapshot is not None:
+            return self._snapshot
         ledger_path = inside(self.vault, f"{knowledge.STATE}/ledger.json")
         if not ledger_path.is_file():
             return {"topics": {}}
@@ -363,16 +369,16 @@ class ResearchTools:
 
     @staticmethod
     def _authorized_topic_events(topic, versions, mapping):
-        from .column_sources import quote_only
+        approved, complete = visible_events(topic, versions)
+        approved.sort(key=knowledge._source_order)
+        return ResearchTools._event_details(approved, complete, versions, mapping), complete
 
-        ordered = sorted(topic.get("events", ()), key=knowledge._source_order)
-        approved = [event for event in ordered if event.get("sha256") in versions]
+    @staticmethod
+    def _event_details(approved, complete, versions, mapping, *, page=None):
         approved_ids = {event["id"] for event in approved}
-        complete = len(approved) == len(ordered) and all(
-            link.get("sha256") in versions for event in ordered for link in event.get("evidence_links", ())
-        )
         sanitized = []
-        for event in approved:
+        selected = approved if page is None else page
+        for event in selected:
             raw = event
             if not complete:
                 event = quote_only(event)
@@ -414,7 +420,7 @@ class ResearchTools:
             if links:
                 item["evidence_links"] = links
             sanitized.append(item)
-        return sanitized, complete
+        return sanitized
 
     @staticmethod
     def _knowledge_topic_summary(identifier, topic, approved_events, all_approved):
@@ -451,23 +457,27 @@ class ResearchTools:
                 ]
         return result
 
-    def list_knowledge_topics(self, versions, *, category=None, limit=50):
+    def _topic_summaries(self, versions, category=None):
         if category is not None and category not in knowledge.CATEGORIES:
             raise RequestError("invalid_request")
-        ledger = self._knowledge_ledger()
-        mapping = locations.load(self.vault)
-        items = []
-        for identifier, topic in sorted(ledger.get("topics", {}).items(),
-                                        key=lambda entry: (entry[1].get("color_index", 0), entry[0])):
+        topics = self._knowledge_ledger().get("topics", {})
+        for identifier, topic in sorted(topics.items(), key=lambda pair: (pair[1].get("color_index", 0), pair[0])):
             if category is not None and knowledge._category(topic) != category:
                 continue
-            approved, all_approved = self._authorized_topic_events(topic, versions, mapping)
-            if not approved:
-                continue
-            items.append(self._knowledge_topic_summary(identifier, topic, approved, all_approved))
-            if len(items) >= limit:
-                break
-        return {"topics": items}
+            approved, complete = visible_events(topic, versions)
+            if approved:
+                yield self._knowledge_topic_summary(identifier, topic, approved, complete)
+
+    def ranking_candidates(self):
+        """在本机遍历授权目录。只有本轮筛出的限量摘要能进入模型输入。"""
+        return self._topic_summaries(self._authorized_versions())
+
+    def list_knowledge_topics(self, versions, *, category=None, limit=50, offset=0):
+        rows = self._topic_summaries(versions, category)
+        if offset > sys.maxsize - limit - 1:
+            raise RequestError("invalid_request")
+        items = list(islice(rows, offset, offset + limit + 1))
+        return {"topics": items[:limit], "next": {"offset": offset + limit} if len(items) > limit else None}
 
     def search_knowledge(self, versions, query, limit, *, category=None):
         groups = entities.query_groups(query)
@@ -515,7 +525,7 @@ class ResearchTools:
         ranked.sort(key=lambda item: (item[0], item[1]))
         return {"hits": [item[2] for item in ranked[:limit]]}
 
-    def read_knowledge_topic(self, versions, topic_id, *, offset=0, limit=20):
+    def read_knowledge_topic(self, versions, topic_id, *, offset=0, limit=20, newest_first=False):
         ledger = self._knowledge_ledger()
         resolved_from = None
         topic = ledger.get("topics", {}).get(topic_id)
@@ -527,18 +537,20 @@ class ResearchTools:
                 topic = ledger["topics"][topic_id]
         if topic is None:
             raise RequestError("not_found")
-        mapping = locations.load(self.vault)
-        approved, all_approved = self._authorized_topic_events(topic, versions, mapping)
+        approved, all_approved = visible_events(topic, versions)
         if not approved:
             raise RequestError("local_only")
         if offset > len(approved):
             raise RequestError("invalid_request")
+        if newest_first:
+            approved.sort(key=anchor_views._event_sort_key_desc, reverse=True)
+        else:
+            approved.sort(key=knowledge._source_order)
         page_events = []
         remaining = ARTICLE_TEXT_BYTES
-        end = min(offset + limit, len(approved))
         index = offset
-        while index < end:
-            event = approved[index]
+        page = approved[offset:offset + limit]
+        for event in self._event_details(approved, all_approved, versions, locations.load(self.vault), page=page):
             size = len(json.dumps(event, ensure_ascii=False).encode("utf-8"))
             if page_events and size > remaining:
                 break
@@ -550,7 +562,8 @@ class ResearchTools:
             result["resolved_from"] = resolved_from
         result["events"] = page_events
         result["total_approved_events"] = len(approved)
-        result["next"] = {"offset": index} if index < len(approved) else None
+        cursor = {"offset": index, **({"newest_first": True} if newest_first else {})}
+        result["next"] = cursor if index < len(approved) else None
         return result
 
     def _match_sources(self, parts, source_path, groups):
@@ -687,7 +700,10 @@ class ResearchTools:
                             batch_counts[str(state)] = count
             except (OSError, sqlite3.Error):
                 pass
-        authorized_topics = len(self.list_knowledge_topics(versions, limit=100)["topics"])
+        authorized_topics = sum(
+            any(event.get("sha256") in versions for event in topic.get("events", ()))
+            for topic in self._knowledge_ledger().get("topics", {}).values()
+        )
         curator_detail = dashboard._knowledge_progress_detail(self.vault)
         result = {
             "authorized_articles": len(versions),
@@ -775,12 +791,13 @@ class ResearchTools:
                 limit=args.get("limit", 40),
             )
         if name == "list_knowledge_topics":
-            return self.list_knowledge_topics(versions, category=args.get("category"), limit=args.get("limit", 50))
+            return self.list_knowledge_topics(versions, category=args.get("category"), limit=args.get("limit", 50),
+                                              offset=args.get("offset", 0))
         if name == "search_knowledge":
             return self.search_knowledge(versions, args["query"], args["limit"], category=args.get("category"))
         if name == "read_knowledge_topic":
-            return self.read_knowledge_topic(versions, args["topic_id"],
-                                             offset=args.get("offset", 0), limit=args.get("limit", 20))
+            return self.read_knowledge_topic(versions, args["topic_id"], offset=args.get("offset", 0),
+                                             limit=args.get("limit", 20), newest_first=args.get("newest_first", False))
         if name == "search_questions":
             result = questions.search(self.vault, args["query"], args["limit"],
                                       visible=lambda record: self.question_allowed(record, versions))
