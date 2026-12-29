@@ -204,6 +204,9 @@ class SignedSourceTests(unittest.TestCase):
         for changes, error in (
             ({"date": "2025-06"}, "viewpoint_date_mismatch"),
             ({"kind": "事实"}, "viewpoint_kind_mismatch"),
+            ({"headline": "2025年6月预计试点"}, "viewpoint_headline_mismatch"),
+            ({"headline": "两条线已经正式投产"}, "viewpoint_headline_mismatch"),
+            ({"headline": "甲厂已于2026年6月交付"}, "viewpoint_headline_mismatch"),
             ({"stage": "投产"}, "viewpoint_stage_mismatch"),
             ({"origin": "另一实验室"}, "viewpoint_origin_mismatch"),
             ({"claim": "已投产两条线"}, "viewpoint_claim_mismatch"),
@@ -226,6 +229,28 @@ class SignedSourceTests(unittest.TestCase):
                                                      self.vps, {})
                     entry, = draft["topics"][0]["events"]
                     self.assertEqual(knowledge._validated_event_with_reason(entry, self.pointers, {})[1], error)
+
+    def test_curator_rejects_a_completed_headline_even_if_review_approves(self):
+        self.link["headline"] = "甲厂两条线已于2025年6月正式投产"
+
+        def reply(_instructions, payload, schema):
+            if schema == curator.CURATOR_TURN_SCHEMA:
+                return {"action": "commit", "tool_calls": [], "updates": [self.topic]}
+            self.assertEqual(payload["draft_validation_issues"][0]["reason"], "viewpoint_headline_mismatch")
+            return {"approved_topic_numbers": [1], "dropped_topic_numbers": [], "patched_topics": [],
+                    "added_topics": []}
+
+        result = curator.run(self.vault, [self.sha], self.policy, reply)
+        self.assertEqual((result["added_events"], result["deferred_topics"]), (0, 1))
+        self.assertFalse(knowledge._state(self.vault / knowledge.STATE / "ledger.json")["topics"])
+
+    def test_allowed_shorter_headlines_and_same_metric_opposite_direction(self):
+        signed = next(iter(self.vps.values()))
+        for headline in ("一号线预计2026年试点", "2026年6月试点，尚未正式投产", "一号线能否投产仍待核"):
+            self.assertIsNone(quality.display_mismatch({"headline": headline}, signed))
+        for field in ("headline", "context", "estimate"):
+            self.assertEqual(quality.display_mismatch({field: "故障率同比上升8%"}, {**signed, "judgment": "故障率同比下降8%"}),
+                             f"viewpoint_{field}_mismatch")
 
     def test_wrong_paragraph_cannot_fall_back_to_first_or_enter_ledger(self):
         self.link["evidence_number"] = 94

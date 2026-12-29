@@ -15,7 +15,7 @@ import unicodedata
 from . import anchor_views, knowledge_hierarchy, locations, reading_canvas, runtime, semantic, storage
 from .board_style import ROOT_COLOR, branch_color
 from .codex import measured, run_structured
-from .evidence_quality import fact_key, opposing_values, valid_date as _valid_date, whole_quote
+from .evidence_quality import display_mismatch, fact_key, opposing_values, valid_date as _valid_date, whole_quote
 from .intake import _file_stamp, digest, exclusive_json, inside, plain, source_bytes, source_day
 from .library import RequestError
 from .presentation import card_body, evidence_for
@@ -277,7 +277,7 @@ def _viewpoint_mismatch(event, record):
         return "viewpoint_origin_mismatch"
     if fact_key(event["claim"]) != fact_key(record["judgment"]):
         return "viewpoint_claim_mismatch"
-    return None
+    return display_mismatch(event, record)
 
 
 def _signed_reading_viewpoints(records, group, parts):
@@ -598,7 +598,8 @@ def _validated_event_with_reason(event, pointers, prior_events):
         # 差量校读可能删掉 viewpoint_id。仍使用同一签发引文时，不得借此改写口径。
         candidates = ([viewpoint_id] if viewpoint_id else [
             vid for vid, quotes in signed_quotes.items()
-            if any(whole_quote(" ".join(q.split()), event["quote"]) for q in quotes)
+            if any(whole_quote(" ".join(q.split()), event["quote"])
+                   or whole_quote(event["quote"], " ".join(q.split())) for q in quotes)
         ])
         conflicts = [_viewpoint_mismatch(event, extra[1][vid]) for vid in candidates]
         if conflicts and all(conflicts):

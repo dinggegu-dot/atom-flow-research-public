@@ -159,6 +159,45 @@ def opposing_values(first, second):
     return False
 
 
+_DATES = re.compile(
+    r"(?<!\d)((?:19|20)\d{2})(?:年(?:(\d{1,2})月(?:(\d{1,2})[日号])?)?|-(\d{2})(?:-(\d{2}))?)"
+)
+_COMPLETION = re.compile(
+    r"(?:已(?:经|于)?[^，。；！？]{0,14}|正式|实际|全面)(?:投产|量产|交付|投运|上线|投用|完工|达产|落地|签约|完成|获批)"
+)
+_PENDING = re.compile(r"预计|可能|或将|尚未|计划|拟于|有望|预期|若|假如|能否|待核|仍需|不等于|并非|未能")
+
+
+def _dates(text):
+    for y, m, d, iso_m, iso_d in _DATES.findall(text.translate(_ASCII)):
+        yield tuple(int(value) for value in (y, m or iso_m, d or iso_d) if value)
+
+
+def _compatible_date(a, b):
+    precision = min(len(a), len(b))
+    return a[:precision] == b[:precision]
+
+
+def display_mismatch(event, record):
+    """卡面可以简写。只拦截与签发口径明确冲突的日期、状态和同指标方向。"""
+    judgment = record["judgment"]
+    headline = event.get("headline", "")
+    if headline and headline != judgment:
+        dates = set(_dates(judgment)) | set(_dates(record.get("event_date", "")))
+        for stamp in _dates(headline):
+            if dates and not any(_compatible_date(stamp, source) for source in dates):
+                return "viewpoint_headline_mismatch"
+        if (record["kind"] in {"forecast", "uncertainty"} or record.get("stage") in {"意向", "试点", "样件"}):
+            if (_COMPLETION.search(headline) and not _PENDING.search(headline)
+                    and not (_COMPLETION.search(judgment) and not _PENDING.search(judgment))):
+                return "viewpoint_headline_mismatch"
+    for field in ("headline", "context", "estimate"):
+        text = event.get(field, "")
+        if text and text != judgment and opposing_values(judgment, text):
+            return f"viewpoint_{field}_mismatch"
+    return None
+
+
 def _fields(group):
     yield "title", group["title"]
     yield "summary", group["summary"]
