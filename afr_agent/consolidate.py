@@ -122,7 +122,8 @@ def _dedupe_events(raw_events):
             ev.get("sha256", ""),
             ev.get("topic_id", 0),
             ev.get("evidence_number", 0),
-            knowledge._normalized(ev.get("claim", "")),
+            ev.get("stage", ""), ev.get("kind", ""), ev.get("date", ""),
+            knowledge.fact_key(ev.get("claim", "")), knowledge.fact_key(ev.get("quote", "")),
         )
         existing_id = None
         if eid in by_id:
@@ -138,7 +139,7 @@ def _dedupe_events(raw_events):
                 prev["extension_label"] = ev["extension_label"]
             if ev.get("evidence_links"):
                 seen_links = {
-                    (l.get("sha256"), l.get("evidence_number"), l.get("relation"), l.get("origin"))
+                    (knowledge._evidence_identity(l), l.get("relation"))
                     for l in (prev.get("evidence_links") or ())
                     if isinstance(l, dict)
                 }
@@ -146,7 +147,7 @@ def _dedupe_events(raw_events):
                 for lnk in ev["evidence_links"]:
                     if not isinstance(lnk, dict):
                         continue
-                    key = (lnk.get("sha256"), lnk.get("evidence_number"), lnk.get("relation"), lnk.get("origin"))
+                    key = (knowledge._evidence_identity(lnk), lnk.get("relation"))
                     if key not in seen_links:
                         seen_links.add(key)
                         merged_links.append(lnk)

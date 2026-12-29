@@ -13,7 +13,7 @@ import tempfile
 from threading import Event, Lock
 import time
 
-from . import codex, filing, locations, runtime
+from . import codex, evidence_quality, filing, locations, runtime
 from .intake import check_inbox_identity, inside, exclusive_json, private_json, source_bytes
 from .library import RequestError
 from .presentation import (ARCHIVE_BOARD_LAYOUT, CHAPTER_READING_LAYOUT, ORIGINAL_ARGUMENT, PASTEL_ARCHIVE_BOARD_LAYOUT,
@@ -104,7 +104,7 @@ evidence 至少提供一条组内固定段落号 number 及该段中可直接核
 返工时同步修正受影响的结构化观点及其证据，保留仍然成立的观点。"""
 
 VIEWPOINT_REVIEW_INSTRUCTIONS = """若组有 viewpoints，逐条核对原发言者、判断类型、完整依据与适用条件及各条逐字证据是否支持判断。
-核对可跟踪的核心主张是否已落到记录中，也检查卡面与记录是否遵循相同的原文口径。对实质错误按现有 issues 格式标注组和段号。"""
+核对可跟踪的核心主张是否已落到记录中，也检查卡面与记录是否遵循相同的原文口径。\n若有 numeric_audit_hints，复核漏写和新增的数值、正负号、单位与分母。允许有依据的等价换算，不能把提示直接视作错误。对实质错误按现有 issues 格式标注组和段号。"""
 
 INSTRUCTIONS = READER_INSTRUCTIONS + "\n\n" + VIEWPOINT_INSTRUCTIONS
 
@@ -135,7 +135,7 @@ _QUOTE_PUNCT_MAP = str.maketrans({
     "『": '"', "』": '"', "“": '"', "”": '"', "‘": "'", "’": "'",
     "％": "%", "－": "-", "—": "-", "–": "-",
 })
-_SALIENT_NUMBER = re.compile(r"\d+(?:\.\d+)?\s*(?:%|％|亿元|万元|亿|万|GW|MW|TB|GB|nm|台|套|条|家|倍|美元|元)")
+
 
 
 def validate_viewpoints(group):
@@ -322,27 +322,8 @@ def snap_viewpoint_quotes(groups, items):
 
 
 def numeric_coverage_hints(groups, items):
-    """毫秒级确定性数值留存检查，提醒独立校读重点核对可能漏写的关键数值与分母。"""
-    by_number = {item["n"]: item["text"] for item in items}
-    hints = []
-    for group in groups:
-        source_text = " ".join(by_number.get(n, "") for n in range(group["start"], group["end"] + 1))
-        source_nums = list(dict.fromkeys(
-            re.sub(r"\s+", "", m.group(0)).replace("％", "%")
-            for m in _SALIENT_NUMBER.finditer(source_text)
-        ))
-        if not source_nums:
-            continue
-        card_text = " ".join([
-            group.get("title", ""), group.get("summary", ""), group.get("argument", ""),
-            *(f"{vp.get('judgment', '')} {' '.join(vp.get('grounds', ()))} {' '.join(vp.get('conditions', ()))}"
-              for vp in group.get("viewpoints", ())),
-        ]).replace("％", "%")
-        card_compact = re.sub(r"\s+", "", card_text)
-        missing = [num for num in source_nums if num not in card_compact]
-        if missing and (len(missing) == len(source_nums) or (len(source_nums) <= 6 and len(missing) * 2 > len(source_nums))):
-            hints.append({"start": group["start"], "source_numbers_missing_from_card": missing[:6]})
-    return hints
+    """兼容现有校读器，返回需人工或模型核对的双向数值差异。"""
+    return evidence_quality.audit_numbers(groups, items)[0]
 
 
 def viewpoint_source_quote(group, citation, parts):
@@ -874,7 +855,8 @@ def stages(vault, identifier, approvals, items, draft=None, *, preserve_original
                 raise
         raise last_exc or RequestError("antigravity_failed")
 
-    def checkpoint(role, payload, instructions, schema, *, input_key=None, groups_only=False, validator=None):
+    def checkpoint(role, payload, instructions, schema, *, input_key=None, groups_only=False, validator=None,
+                   local_issues=()):
         nonlocal extracted_domain
         role_name = "article_reviewer" if role in REVIEW_ROLES else "article_reader"
         route = config.for_role(role_name)
@@ -908,6 +890,9 @@ def stages(vault, identifier, approvals, items, draft=None, *, preserve_original
                 saved = {"input_sha256": key, "harness": harness, "role": role, "state": "completed",
                          "usage": timing.get("usage", "unavailable"), "timing": timing,
                          "output": output}
+                if local_issues:
+                    # 保留模型原始回执。程序独立发现的问题也要能从人工复核和定向返工读到。
+                    saved["local_issues"] = local_issues
                 if isinstance(result, dict) and result.get("domain") in ARTICLE_DOMAINS:
                     saved["domain"] = result["domain"]
                 if validator is not None:
@@ -995,11 +980,13 @@ def stages(vault, identifier, approvals, items, draft=None, *, preserve_original
                         f"\n未修改的卡片（start={sorted(locked_starts)}）已由前轮通过并锁定，不要对其提出新问题。"
                         "请仅核查本次提供的 groups 及其相邻边界。"
                     )
-        audit_hints = numeric_coverage_hints(payload["groups"], payload["evidence"])
+        all_hints, number_issues = evidence_quality.audit_numbers(candidate, items)
+        audit_hints = [hint for hint in all_hints if hint["start"] not in locked_starts]
+        det_issues = [*viewpoint_quote_issues(candidate, items), *number_issues]
         if audit_hints:
             payload["numeric_audit_hints"] = audit_hints
         verdict = checkpoint(role, payload, instructions, REVIEW_SCHEMA,
-                             input_key=full_key,
+                             input_key=full_key, local_issues=det_issues,
                              validator=lambda out: validate_review(out, candidate, first, last))
         validate_review(verdict, candidate, first, last)
         if locked_starts and verdict["issues"]:
@@ -1009,7 +996,7 @@ def stages(vault, identifier, approvals, items, draft=None, *, preserve_original
         empty = [{"start": start, "source": start, "kind": "coverage",
                   "detail": "summary 只有标题或跳转提示。请从这组固定原文恢复主张、必要推导和适用条件。"}
                  for start in missing_card_bodies(candidate) if start not in reported]
-        det_issues = [*empty, *viewpoint_quote_issues(candidate, items)]
+        det_issues.extend(empty)
         if det_issues:
             return {"passed": False, "issues": verdict["issues"] + det_issues}
         return verdict
@@ -1456,8 +1443,8 @@ def inspect_human_review(vault, identifier):
                 if isinstance(out, dict) and isinstance(out.get("issues"), list):
                     latest_review = {
                         "role": role,
-                        "passed": bool(out.get("passed")),
-                        "issues": out["issues"],
+                        "passed": bool(out.get("passed")) and not saved.get("local_issues"),
+                        "issues": [*out["issues"], *saved.get("local_issues", ())],
                         "file": p.name,
                     }
             if latest_draft is None and role in {

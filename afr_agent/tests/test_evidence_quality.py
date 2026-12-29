@@ -1,0 +1,240 @@
+"""确定性反例与模拟校读。所有数值和机构均为合成。"""
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from afr_agent import consolidate, curator, evidence_quality as quality, intake, knowledge, semantic
+from afr_agent.library import RequestError
+
+
+TEXT = "试验组本期故障率同比变动为−8%；另有2台因仪器故障剔除。"
+
+
+def card(claim, quote):
+    return {
+        "title": "试验组故障率", "branch": "质量", "start": 1, "end": 1,
+        "summary": claim, "argument": claim,
+        "viewpoints": [{"speaker": "虚构实验室", "kind": "reported_fact", "judgment": claim,
+                        "grounds": [], "conditions": [], "evidence": [{"number": 1, "quote": quote}]}],
+    }
+
+
+def event(claim, sha="a" * 64, **extra):
+    return dict(sha256=sha, topic_id=1, evidence_number=1, quote=claim, claim=claim,
+                origin="虚构实验室", independence="独立", stage="试点", kind="事实",
+                date="2026-06", supersedes="", **extra)
+
+
+def validated(value):
+    pointer = value["sha256"], value["topic_id"], value["evidence_number"]
+    return knowledge._validated_event(value, {pointer: ("合成实验记录", value["quote"])}, set())
+
+
+class Numbers(unittest.TestCase):
+    def test_quote_must_preserve_the_entire_quantity_in_at_least_one_occurrence(self):
+        for source, fragment in (
+            ("同比变动为−8%", "8%"), ("全组同比为 - 8 ％", "8 ％"), ("均值12.5%", "5%"),
+            ("当月12.5%", "当月12"), ("样本120台", "20台"), ("组内不足18万元", "组内不足18万"),
+            ("折合１，８００台", "８００台"), ("达到≤3.5‰", "3.5‰"), ("总量12亿元", "总量12"),
+        ):
+            with self.subTest(source=source):
+                self.assertFalse(quality.whole_quote(source, fragment))
+                self.assertTrue(quality.whole_quote(source, source))
+        self.assertTrue(quality.whole_quote("旧值−8%，新值8%。", "8%"))
+        self.assertTrue(quality.whole_quote("本月合格率=90%", "90%"))
+        self.assertTrue(quality.whole_quote("试验期5%-8%", "8%"))
+        self.assertFalse(quality.whole_quote("错段", "8%"))
+
+    def test_calendar_validation_only_on_new_reviews(self):
+        sample = card(TEXT, TEXT)
+        for day, valid in (("2026-02-29", False), ("2024-02-29", True), ("2026-04-31", False),
+                           ("2026", True), ("2026-02", True), ("", True)):
+            sample["viewpoints"][0]["event_date"] = day
+            semantic.validate_viewpoints(sample)
+            issues = quality.audit_numbers([sample], [{"n": 1, "text": TEXT}])[1]
+            self.assertEqual(not issues, valid)
+
+    def test_no_substring_match_and_no_majority_rule_for_omissions(self):
+        hints, issues = quality.audit_numbers([card("100台中有12台，比例12%。", "100台")],
+                                             [{"n": 1, "text": "100台中有12台，比例12%，另有2台待验。"}])
+        self.assertEqual(issues, [])
+        self.assertEqual(hints, [{"start": 1, "source_numbers_missing_from_card": ["2台"]}])
+
+    def test_direction_is_strict_only_for_unambiguous_explicit_signs(self):
+        bad = card("同比上升8%，需要复核基数。", TEXT)
+        hints, issues = quality.audit_numbers([bad], [{"n": 1, "text": TEXT}])
+        self.assertIn("-8%", hints[0]["source_numbers_missing_from_card"])
+        self.assertIn("8%", hints[0]["card_numbers_to_verify"])
+        self.assertEqual(len(issues), 1)
+        self.assertEqual(issues[0]["source"], 1)
+        for source, claim in (
+            (TEXT, "同比下降 8%。"), (TEXT, "本月未增长8%。"), (TEXT, "下降幅度相当于8%。"),
+            ("本期-8%，上期+8%。", "上期上升8%。"), ("允许误差为5%-8%。", "上限增加8%。"),
+            ("一号线共2亿元。", "折合20,000万元。"),
+        ):
+            with self.subTest(claim=claim):
+                self.assertEqual(quality.audit_numbers([card(claim, source)], [{"n": 1, "text": source}])[1], [])
+
+
+class ArticleReview(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.vault, inbox, self.policy = (root / name for name in ("vault", "inbox", "policy"))
+        self.vault.mkdir()
+        inbox.mkdir()
+        (inbox / "合成记录.md").write_text(TEXT)
+        self.sha = intake.scan(self.vault, inbox)["added"][0]["sha256"]
+        self.policy.touch(mode=0o600)
+        self.policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": [self.sha]}))
+        self.bad = card("试验组同比增加8%，另有2台剔除。", "8%")
+        self.good = card("试验组同比下降8%，另有2台剔除。", "故障率同比变动为−8%")
+        self.passed = {"passed": True, "issues": []}
+
+    def test_green_reviewer_alone_cannot_publish_a_wrong_direction(self):
+        replies = [{"groups": [self.bad]}, self.passed, {"groups": [self.good]}, self.passed]
+        with patch.object(semantic.codex, "run_structured", side_effect=replies) as model:
+            result = semantic.process(self.vault, self.sha, self.policy, preserve_original=True)
+        self.assertEqual(result["state"], "published")
+        issues = model.call_args_list[2].args[1]["issues"]
+        self.assertEqual({issue["kind"] for issue in issues}, {"unsupported"})
+        self.assertTrue(any("截断" in i["detail"] for i in issues))
+        self.assertTrue(any("相反" in i["detail"] for i in issues))
+        self.assertEqual(model.call_count, 4)
+        plan = semantic.reviewed_plan(self.vault, self.sha)
+        self.assertEqual(plan["groups"][0]["viewpoints"], self.good["viewpoints"])
+        with patch.object(semantic.codex, "run_structured", side_effect=AssertionError):
+            replay = semantic.process(self.vault, self.sha, self.policy)
+        self.assertEqual(replay["state"], "already_published")
+
+    def test_local_failure_remains_visible_after_retry_exhaustion(self):
+        with patch.object(semantic.codex, "run_structured",
+                          side_effect=[{"groups": [self.bad]}, self.passed] * 3):
+            with self.assertRaisesRegex(RequestError, "^review_requires_human$"):
+                semantic.process(self.vault, self.sha, self.policy, preserve_original=True)
+        info = semantic.inspect_human_review(self.vault, self.sha)
+        self.assertTrue(any("截断" in i["detail"] for i in info["issues"]))
+        self.assertFalse(semantic.receipt(self.vault, self.sha, "publication").exists())
+
+
+class FactIdentity(unittest.TestCase):
+    def test_distinct_in_same_paragraph_during_consolidation_and_across_sources(self):
+        for left, right in (("+8%", "-8%"), ("-1.2%", "-12%"), ("8%", "8‰"), ("<8%", ">8%"),
+                            ("1/2", "12"), ("5~8台", "58台"), ("8", "-8")):
+            with self.subTest(left=left, right=right):
+                a, b = [event(f"试验同比变动为{x}") for x in (left, right)]
+                pointers = {(a["sha256"], 1, 1): ("合成数据", a["quote"] + "；" + b["quote"])}
+                items = knowledge._related_events([a, b], pointers, {})
+                self.assertEqual(len({item["id"] for item in items}), 2)
+                self.assertEqual(len(consolidate._dedupe_events(items)), 2)
+                other = validated({**b, "sha256": "b" * 64})
+                history, new, links = knowledge._merge_events(items[:1], [other], {items[0]["id"]}, "today")
+                self.assertEqual((len(history), new, links), (2, [other["id"]], []))
+        self.assertEqual(quality.fact_key("同比 −８．２％。"), quality.fact_key("同比-8.2%"))
+        self.assertEqual(quality.fact_key("同比≥8%"), quality.fact_key("同比>=8%"))
+        self.assertEqual(quality.fact_key("合计1,200万元"), quality.fact_key("合计1200万元"))
+
+    def test_legacy_event_replays_in_place_without_overwriting_old_id(self):
+        same = validated(event("同比变动为−8%"))
+        previous = {**same, "id": "e-" + semantic.fingerprint([
+            same["sha256"], 1, 1, same["stage"], same["kind"], same["date"], knowledge._normalized(same["claim"])
+        ])[:24]}
+        incoming = validated(event("同比变动为8"))
+        history, new, _ = knowledge._merge_events([previous], [same, incoming], {previous["id"]}, "today")
+        self.assertEqual(history[0], previous)
+        self.assertEqual(len(history), 2)
+        self.assertEqual(new, [incoming["id"]])
+        self.assertEqual(knowledge._merge_events(history, [same, incoming], set(), "later")[1:], ([], []))
+
+    def test_explicit_support_with_reversed_sign_is_deferred(self):
+        original = validated(event("试验同比变动为+8%"))
+        bad = event("试验同比变动为-8%", "b"*64, relation="佐证", related_event=original["id"])
+        bad["origin"] = "虚构复算小组"
+        pointers = {(bad["sha256"], 1, 1): ("合成数据", bad["quote"])}
+        accepted, issues = knowledge._related_events_isolated([bad], pointers, {original["id"]: original})
+        self.assertFalse(accepted)
+        self.assertEqual(issues[0]["reason"], "conflicting_numeric_evidence")
+
+
+class SignedSourceTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name).resolve()
+        self.vault, inbox, self.policy = (root / name for name in ("vault", "inbox", "policy"))
+        self.vault.mkdir()
+        inbox.mkdir()
+        text = "虚构实验室预计2026年6月仅一号线开始试点。"
+        (inbox / "合成实验.md").write_text(text)
+        self.sha = intake.scan(self.vault, inbox)["added"][0]["sha256"]
+        self.policy.touch(mode=0o600)
+        self.policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": [self.sha]}))
+        group = card(text, text)
+        group["viewpoints"][0].update(kind="forecast", stage="试点", event_date="2026-06")
+        with patch.object(semantic.codex, "run_structured",
+                          side_effect=[{"groups": [group]}, {"passed": True, "issues": []}]):
+            semantic.process(self.vault, self.sha, self.policy, preserve_original=True)
+        _, self.vps, self.pointers, _ = curator._build_source_manifest(self.vault, [self.sha])
+        self.link = {"viewpoint_id": next(iter(self.vps)), "evidence_number": 0, "relation": "新增",
+                     "independence": "独立", "kind": "预期", "stage": "试点"}
+        self.topic = {"object": "合成设备", "dimension": "试点进度", "category": "other",
+                      "links": [self.link]}
+
+    def test_signatures_and_explicit_pointers_survive_draft_and_review(self):
+        for changes, error in (
+            ({"date": "2025-06"}, "viewpoint_date_mismatch"),
+            ({"kind": "事实"}, "viewpoint_kind_mismatch"),
+            ({"stage": "投产"}, "viewpoint_stage_mismatch"),
+            ({"origin": "另一实验室"}, "viewpoint_origin_mismatch"),
+            ({"claim": "已投产两条线"}, "viewpoint_claim_mismatch"),
+            ({"evidence_number": 94}, "invalid_source_pointer"),
+            ({"card_id": 12}, "invalid_source_pointer"),
+            ({"sha256": "b" * 64}, "invalid_source_pointer"),
+            ({"viewpoint_id": "v-" + "e" * 24}, "viewpoint_quote_mismatch"),
+        ):
+            with self.subTest(changes=changes):
+                hydrated = curator._hydrate_updates([self.topic], self.vps, {})
+                item = hydrated["topics"][0]["events"][0]
+                self.assertEqual(item["date"], "2026-06")
+                self.assertEqual(item["evidence_number"], 1)
+                copied = {**item, **changes}
+                if "card_id" in copied:
+                    copied["topic_id"] = copied.pop("card_id")
+                self.assertEqual(knowledge._validated_event_with_reason(copied, self.pointers, {})[1], error)
+                if "viewpoint_id" not in changes:
+                    draft = curator._hydrate_updates([{**self.topic, "links": [{**self.link, **changes}]}],
+                                                     self.vps, {})
+                    entry, = draft["topics"][0]["events"]
+                    self.assertEqual(knowledge._validated_event_with_reason(entry, self.pointers, {})[1], error)
+
+    def test_wrong_paragraph_cannot_fall_back_to_first_or_enter_ledger(self):
+        self.link["evidence_number"] = 94
+
+        def reply(_instructions, payload, schema):
+            if schema == curator.CURATOR_TURN_SCHEMA:
+                return {"action": "commit", "tool_calls": [], "updates": [self.topic]}
+            self.assertEqual(payload["draft_validation_issues"][0]["reason"], "invalid_source_pointer")
+            return {"approved_topic_numbers": [1], "dropped_topic_numbers": [], "patched_topics": [],
+                    "added_topics": []}
+
+        result = curator.run(self.vault, [self.sha], self.policy, reply)
+        self.assertEqual((result["added_events"], result["deferred_topics"]), (0, 1))
+        self.assertFalse(knowledge._state(self.vault / knowledge.STATE / "ledger.json")["topics"])
+
+    def test_delta_reviewer_cannot_relabel_forecast_as_actual_by_dropping_id(self):
+        def reply(_instructions, payload, schema):
+            if schema == curator.CURATOR_TURN_SCHEMA:
+                return {"action": "commit", "tool_calls": [], "updates": [self.topic]}
+            self.assertNotIn("draft_validation_issues", payload)
+            topic = payload["draft"]["topics"][0].copy()
+            topic.pop("topic_number")
+            topic["events"][0].update(viewpoint_id="", kind="事实", claim="已经投产两条线")
+            return {"approved_topic_numbers": [], "dropped_topic_numbers": [], "added_topics": [],
+                    "patched_topics": [{"topic_number": 1, "topic": topic}]}
+
+        result = curator.run(self.vault, [self.sha], self.policy, reply)
+        self.assertEqual(result["added_events"], 0)
+        self.assertEqual(result["deferred_reasons"][0]["reason"], "viewpoint_kind_mismatch")

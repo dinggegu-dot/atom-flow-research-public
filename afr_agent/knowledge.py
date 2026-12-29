@@ -15,6 +15,7 @@ import unicodedata
 from . import anchor_views, knowledge_hierarchy, locations, reading_canvas, runtime, semantic, storage
 from .board_style import ROOT_COLOR, branch_color
 from .codex import measured, run_structured
+from .evidence_quality import fact_key, valid_date as _valid_date, whole_quote
 from .intake import digest, exclusive_json, inside, plain, source_bytes, source_day
 from .library import RequestError
 from .presentation import card_body, evidence_for
@@ -108,6 +109,8 @@ SCHEMA = _object({"topics": _array(TOPIC)})
 PROPOSE = "第一轮。先查跨篇候选，再遍历篇内卡补漏。围绕具体对象和维度找有出处的新进展，单篇可建立值得持续跟踪的主题。最多 18 个主题，每主题最多 24 条事件。"
 REVIEW = "第二轮。对照固定片段独立校读，另查候选遗漏。草案为空时仍逐组检查证据。最多 18 个主题，每主题最多 24 条事件。"
 FIELD_LIMITS_NOTE = (
+    "引用签发观点时，claim、origin 沿用 judgment、speaker；有日期与阶段时照录，保留事实、预期和观点的区别。"
+    "概述写在 headline，观点有已知条件时在 context 中保留。"
     "字段长度与格式约束（超限或格式错误会被系统拒收）："
     "object、dimension、origin、headline、reading_branches.title、arguments.title 各不超过 100 字；"
     "main_judgment 不超过 120 字；follow_up、arguments.scope 不超过 160 字；"
@@ -246,6 +249,37 @@ def _card_directory(cards, limit):
     return cards
 
 
+def _source_pointer(title, passages, by_id, signed):
+    """前两项兼容无观点旧卡，第三项是签发引文，第四项仅供本机核对签发口径。"""
+    pointer = title, " … ".join(dict.fromkeys(passages))
+    if not by_id:
+        return pointer
+    quotes = {vid: tuple(items) for vid, items in by_id.items()}
+    return (*pointer, quotes, {vid: signed[vid] for vid in quotes})
+
+
+def _viewpoint_mismatch(event, record):
+    """不用策展或差量校读输出替换已签发事实。旧卡没有的可选字段仍允许补全。"""
+    if not record:
+        return None
+    allowed_kind = {
+        "reported_fact": {"事实", "更正", "撤回"}, "forecast": {"预期"},
+        "interpretation": {"观点"}, "recommendation": {"观点"}, "uncertainty": {"观点", "预期"},
+    }
+    if event["kind"] not in allowed_kind.get(record["kind"], ()):
+        return "viewpoint_kind_mismatch"
+    if record.get("event_date") and event["date"] != record["event_date"]:
+        return "viewpoint_date_mismatch"
+    if record.get("stage") in STAGES and record["stage"] not in {"未知", "其他"} and event["stage"] != record["stage"]:
+        return "viewpoint_stage_mismatch"
+    speaker = " ".join(record["speaker"].split())
+    if speaker and event["origin"] != speaker:
+        return "viewpoint_origin_mismatch"
+    if fact_key(event["claim"]) != fact_key(record["judgment"]):
+        return "viewpoint_claim_mismatch"
+    return None
+
+
 def _signed_reading_viewpoints(records, group, parts):
     for record in records:
         citations = []
@@ -380,7 +414,8 @@ def _article_payload(vault, scope):
         for card in article["cards"]:
             passages = defaultdict(list)
             viewpoints = defaultdict(lambda: defaultdict(list))
-            for record in card.get("viewpoints", ()):
+            signed = {vp["id"]: vp for vp in card.get("viewpoints", ())}
+            for record in signed.values():
                 for citation in record["evidence"]:
                     number, quote = citation["number"], citation["quote"]
                     passages[number].append(quote)
@@ -395,10 +430,7 @@ def _article_payload(vault, scope):
             if omitted := end - start + 1 - len(passages):
                 card["omitted_paragraphs"] = omitted
             for number, quotes in passages.items():
-                pointer = (title, " … ".join(dict.fromkeys(quotes)))
-                if viewpoints[number]:
-                    pointer += ({key: tuple(items) for key, items in viewpoints[number].items()},)
-                pointers[sha, card["id"], number] = pointer
+                pointers[sha, card["id"], number] = _source_pointer(title, quotes, viewpoints[number], signed)
     return records, pointers, candidates
 
 
@@ -455,18 +487,6 @@ def _topic_digest(topics, articles, scope, new_sources=None):
 def _bounded_string(value, maximum, *, empty=False):
     return (isinstance(value, str) and (empty or bool(value)) and value == value.strip()
             and len(value) <= maximum and not any(ord(char) < 32 for char in value))
-
-
-def _valid_date(value):
-    if value == "":
-        return True
-    if not isinstance(value, str) or not re.fullmatch(r"\d{4}(?:-\d{2}(?:-\d{2})?)?", value):
-        return False
-    try:
-        date.fromisoformat(value + {4: "-01-01", 7: "-01", 10: ""}[len(value)])
-    except ValueError:
-        return False
-    return True
 
 
 def _topic_id(subject, dimension):
@@ -550,8 +570,11 @@ def _validated_event_with_reason(event, pointers, prior_events):
     signed_quotes = extra[0] if extra else {}
     if not _bounded_string(event["quote"], 220) or len(event["quote"]) < 4 or " … " in event["quote"]:
         return None, "quote_length_or_format_invalid"
-    if event["quote"] not in " ".join(excerpt.split()):
+    source = " ".join(excerpt.split())
+    if event["quote"] not in source:
         return None, "quote_not_in_source"
+    if not whole_quote(source, event["quote"]):
+        return None, "quote_truncates_number"
     if not _bounded_string(event["claim"], 500):
         return None, "event_field_invalid:claim"
     if not _bounded_string(event["origin"], 100, empty=True):
@@ -568,9 +591,18 @@ def _validated_event_with_reason(event, pointers, prior_events):
         return None, "invalid_event_enum"
     if not _bounded_string(viewpoint_id, 26, empty=True):
         return None, "invalid_viewpoint_id"
-    if viewpoint_id and not any(event["quote"] in " ".join(quote.split())
+    if viewpoint_id and not any(whole_quote(" ".join(quote.split()), event["quote"])
                                 for quote in signed_quotes.get(viewpoint_id, ())):
         return None, "viewpoint_quote_mismatch"
+    if len(extra) > 1:
+        # 差量校读可能删掉 viewpoint_id。仍使用同一签发引文时，不得借此改写口径。
+        candidates = ([viewpoint_id] if viewpoint_id else [
+            vid for vid, quotes in signed_quotes.items()
+            if any(whole_quote(" ".join(q.split()), event["quote"]) for q in quotes)
+        ])
+        conflicts = [_viewpoint_mismatch(event, extra[1][vid]) for vid in candidates]
+        if conflicts and all(conflicts):
+            return None, conflicts[0]
     if not _bounded_string(event.get("related_event", ""), 64, empty=True):
         return None, "invalid_related_event"
     if not _bounded_string(event.get("ref", ""), 40, empty=True) or (
@@ -578,9 +610,9 @@ def _validated_event_with_reason(event, pointers, prior_events):
         return None, "invalid_ref_format"
     if event["independence"] == "独立" and not _normalized(event["origin"]):
         return None, "missing_independent_origin"
-    stable_fields = [*pointer, event["stage"], event["kind"], event["date"], _normalized(event["claim"])]
+    stable_fields = [*pointer, event["stage"], event["kind"], event["date"], fact_key(event["claim"])]
     if event.get("relation") in EVIDENCE_RELATIONS:
-        stable_fields.extend((_normalized(event["origin"]), _normalized(event["quote"])))
+        stable_fields.extend((_normalized(event["origin"]), fact_key(event["quote"])))
     return {**event, "id": "e-" + semantic.fingerprint(stable_fields)[:24], "article_title": article_title}, None
 
 
@@ -661,6 +693,13 @@ def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=N
                     removed = True
                     continue
                 if relation in EVIDENCE_RELATIONS:
+                    # 显式“佐证/转载”也不能把同一句里的相反方向或小数差异挂成同一判断。
+                    prior_claim = target.get("claim", "")
+                    if (_normalized(prior_claim) == _normalized(event["claim"])
+                            and fact_key(prior_claim) != fact_key(event["claim"])):
+                        issues.append({"event_index": index, "reason": "conflicting_numeric_evidence"})
+                        removed = True
+                        continue
                     origin = _normalized(event["origin"])
                     same_origin = origin == _normalized(target["origin"])
                     raw_links = target.get("evidence_links")
@@ -801,10 +840,13 @@ def _inspect_topic_updates(result, pointers, known, catalog, new_sources, *, rev
             continue
         index_map = {orig_index: new_index for new_index, (orig_index, _) in enumerate(resolved, 1)}
         branches = _remap_reading_branches(topic.get("reading_branches"), index_map)
+        if event_issues:
+            # 被隔离事件可能是主题概述的唯一依据。有效记录可发布，不用混合文案覆盖旧概述。
+            topic = {k: v for k, v in topic.items() if k not in TOPIC_CARD_FIELDS}
         updates[identifier] = {"object": topic["object"], "dimension": topic["dimension"],
                                "category": _category(topic),
                                "events": events, "permitted_event_ids": set(permitted),
-                               "reading_branches": knowledge_hierarchy.candidate(branches, events, _normalized),
+                               "reading_branches": knowledge_hierarchy.candidate(branches, events, fact_key),
                                **{key: topic[key] for key in TOPIC_CARD_FIELDS if topic.get(key)},
                                **{key: topic[key] for key in TOPIC_ANCHOR_FIELDS if topic.get(key)}}
     return updates, deferred, diagnostics
@@ -820,7 +862,7 @@ def _same_origin_claim(event, previous):
             and event["date"] == previous["date"]
             and bool(_normalized(event["origin"]))
             and _normalized(event["origin"]) == _normalized(previous["origin"])
-            and _normalized(event["claim"]) == _normalized(previous["claim"]))
+            and fact_key(event["claim"]) == fact_key(previous["claim"]))
 
 
 def _evidence_key(event):
@@ -832,13 +874,13 @@ def _recorded_event(event, history):
         _evidence_key(event) == _evidence_key(previous)
         and event["stage"] == previous["stage"] and event["kind"] == previous["kind"]
         and event["date"] == previous["date"]
-        and _normalized(event["quote"]) == _normalized(previous["quote"])
-        and _normalized(event["claim"]) == _normalized(previous["claim"])
+        and fact_key(event["quote"]) == fact_key(previous["quote"])
+        and fact_key(event["claim"]) == fact_key(previous["claim"])
     )), None)
 
 
 def _evidence_identity(event):
-    key = [*_evidence_key(event), _normalized(event["quote"]), _normalized(event["origin"])]
+    key = [*_evidence_key(event), fact_key(event["quote"]), _normalized(event["origin"])]
     return "p-" + semantic.fingerprint(key)[:24]
 
 
@@ -881,7 +923,7 @@ def _merge_events(history, fresh, comparable, stamp):
         linked_before = next((previous["id"] for previous in history.values()
                               for proof in previous.get("evidence_links", ())
                               if _evidence_key(event) == _evidence_key(proof)
-                              and _normalized(event["claim"]) == _normalized(proof.get("claim", ""))), "")
+                              and fact_key(event["claim"]) == fact_key(proof.get("claim", ""))), "")
         if linked_before and relation == "新增" and not event["supersedes"] and event["id"] not in references:
             aliases[event["id"]] = linked_before
             continue
@@ -952,7 +994,7 @@ def _checked_evidence(vault, events):
             cache[key] = read_topic(vault, *key)
         topic = cache[key]
         citation = next((item for item in topic["citations"] if item["number"] == number), None)
-        if not citation or event["quote"] not in " ".join(citation["text"].split()):
+        if not citation or not whole_quote(" ".join(citation["text"].split()), event["quote"]):
             raise RequestError("knowledge_evidence_changed")
         if sha not in publications:
             source = evidence_for(vault, sha)
@@ -961,7 +1003,7 @@ def _checked_evidence(vault, events):
                 signed_viewpoints[sha] = _signed_viewpoint_quotes(vault, sha, source)
         if viewpoint_id := event.get("viewpoint_id"):
             quotes = signed_viewpoints[sha].get((card, number, viewpoint_id), ())
-            if not any(event["quote"] in quote for quote in quotes):
+            if not any(whole_quote(quote, event["quote"]) for quote in quotes):
                 raise RequestError("knowledge_evidence_changed")
         for label, path in (("card_path", topic["path"]), ("source_path", citation["path"])):
             event[label] = locations.resolve(path, mapping, reverse=True)
@@ -1055,7 +1097,7 @@ def _apply(vault, state, updates, new_sources):
                 topic["extensions"] = list(by_label.values())
             hierarchy = knowledge_hierarchy.admitted(
                 _title(topic), _topic_overview(topic), item.get("reading_branches", []), history, new_records,
-                _normalized, prior=(prior or {}).get("reading_hierarchy"))
+                fact_key, prior=(prior or {}).get("reading_hierarchy"))
             if hierarchy:
                 topic["reading_hierarchy"] = hierarchy
                 topic["retain_full_timeline"] = True
@@ -1127,7 +1169,7 @@ def _topic_overview(topic):
 
 def _record_details(event):
     lines = []
-    if _normalized(_headline(event)) != _normalized(event["claim"]):
+    if fact_key(_headline(event)) != fact_key(event["claim"]):
         lines.append(plain(event["claim"]))
     for key, label in (("context", "为什么关注"), ("estimate", "测算"), ("to_verify", "待核对")):
         if event.get(key):
@@ -1441,7 +1483,7 @@ def _render_topic(identifier, topic, mapping, topic_paths=None, *, vault=None, s
         if steps:
             lead = steps[0]["body"]
         else:
-            lead = event.get("context") or (event["claim"] if _normalized(event["claim"]) != _normalized(_headline(event))
+            lead = event.get("context") or (event["claim"] if fact_key(event["claim"]) != fact_key(_headline(event))
                                             else event["quote"])
         references = " · ".join(filter(None, (f"[[{paths[identifier]}|读作者的理由]]",
                     _related_record_link(event, paths), f"[[{source}|固定原文]]")))

@@ -168,6 +168,7 @@ CURATOR_INSTRUCTIONS = """你是 AFR 的增量知识策展 Agent。输入包含�
 
 关键省力规则（一次萃取、直接继承）：
 - 在每条 link 中，**优先填写 viewpoint_id（如 v-xxxx）**：程序会自动从已签发观点确定性继承 sha256、card_id、evidence_number、逐字原文 quote，以及（当留空时）claim、origin、date、context，无需手抄长原文！只有该卡片没有 viewpoints 时才手填 sha256、card_id、evidence_number 和逐字 quote。
+- 引用 viewpoint_id 时请留空 claim、origin、date，沿用签发性质和阶段。可在 headline 中概括，保留条件。多个证据段时给出准确 evidence_number，单一证据段才可填 0。forecast 对应预期，reported_fact 对应事实，解释和建议对应观点。不能用预测支撑已经发生的事实。
 - 若匹配已有主题，topic_id 填其精确 k-... 标识，object 与 dimension 与原主题保持一致；若新建主题，topic_id 留空，以「具体对象 × 持续跟踪维度」命名并选定准确 category。
 - 严格区分新增、进展、佐证、转载、分歧与更正（更正/撤回填 supersedes）。仅提交有明确证据支撑的实质知识更新；若整批材料均无值得长期跟踪的判断，提交空 updates。
 
@@ -343,10 +344,9 @@ def _build_source_manifest(vault, new_sources):
                     if text:
                         passages[number].append(text)
             for number, quotes in passages.items():
-                pointer = (title, " … ".join(dict.fromkeys(quotes)))
-                if vp_quotes_by_num[number]:
-                    pointer += ({key: tuple(items) for key, items in vp_quotes_by_num[number].items()},)
-                pointers[sha, card_id, number] = pointer
+                pointers[sha, card_id, number] = knowledge._source_pointer(
+                    title, quotes, vp_quotes_by_num[number], viewpoint_index,
+                )
 
         brief = {
             "sha256": sha,
@@ -715,19 +715,24 @@ def _hydrate_updates(raw_updates, viewpoint_index, catalog, *, anchor_mode=False
             vid = (link.get("viewpoint_id") or "").strip()
             vp = viewpoint_index.get(vid) if vid else None
             if vp is not None:
-                sha = vp["sha256"]
-                card_id = vp["card_id"]
-                req_num = link.get("evidence_number") or 0
-                chosen_ev = next((item for item in vp["evidence"] if item["number"] == req_num), vp["evidence"][0])
-                ev_num = chosen_ev["number"]
-                quote = chosen_ev["quote"]
-                claim = (link.get("claim") or "").strip() or vp["judgment"]
-                origin = (link.get("origin") or "").strip() or vp["speaker"] or vp["article_title"]
+                sha = (link.get("sha256") or "").strip() or vp["sha256"]
+                card_id = link.get("card_id") or vp["card_id"]
+                ev_num = link.get("evidence_number", 0)
+                citations = vp["evidence"]
+                if type(ev_num) is int and ev_num == 0 and len({item["number"] for item in citations}) == 1:
+                    ev_num = citations[0]["number"]
+                # 无效指针交给逐条校验和独立校读，绝不悄悄改成首条凭据。
+                quote = (link.get("quote") or "").strip() or next(
+                    (item["quote"] for item in citations if item["number"] == ev_num), "")
+                claim = (link.get("claim") or "").strip() or " ".join(vp["judgment"].split())
+                origin = (link.get("origin") or "").strip() or " ".join(vp["speaker"].split()) or vp["article_title"]
                 date_val = (link.get("date") or "").strip() or vp.get("event_date", "")
                 vp_stage = vp.get("stage", "")
                 if vp_stage == "不适用":
                     vp_stage = ""
                 stage_val = link.get("stage") or vp_stage or "其他"
+                if stage_val in {"其他", "未知"} and vp_stage:
+                    stage_val = vp_stage
                 if stage_val not in knowledge.STAGES:
                     stage_val = "其他"
                 context = (link.get("context") or "").strip()
@@ -756,17 +761,17 @@ def _hydrate_updates(raw_updates, viewpoint_index, catalog, *, anchor_mode=False
                 "topic_id": card_id,
                 "evidence_number": ev_num,
                 "quote": quote,
-                "origin": knowledge._short(origin, 80),
+                "origin": origin,
                 "independence": link.get("independence") if link.get("independence") in knowledge.INDEPENDENCE else "待核",
                 "stage": stage_val,
                 "date": date_val,
                 "kind": link.get("kind") if link.get("kind") in knowledge.KINDS else "观点",
-                "claim": knowledge._short(claim, 220),
+                "claim": claim,
                 "supersedes": (link.get("supersedes") or "").strip(),
                 "relation": link.get("relation") if link.get("relation") in knowledge.RELATIONS else "新增",
                 "related_event": (link.get("related_event") or "").strip(),
                 "ref": (link.get("ref") or "").strip(),
-                "viewpoint_id": vid if vp is not None else "",
+                "viewpoint_id": vid,
                 "headline": knowledge._short(headline, knowledge.EVENT_CARD_FIELDS["headline"]),
                 "context": knowledge._short(context, knowledge.EVENT_CARD_FIELDS["context"]),
                 "estimate": knowledge._short((link.get("estimate") or "").strip(), knowledge.EVENT_CARD_FIELDS["estimate"]),

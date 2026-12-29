@@ -350,8 +350,8 @@ class MultiRuntimeEndToEndTests(unittest.TestCase):
             "summary": "厂商上调 2026 年 HBM 资本开支，但先进封装 CoWoS 仍是阶段性约束。",
             "argument": "保留固定原文",
             "viewpoints": [{
-                "judgment": "2026 年 HBM 资本开支上调但 CoWoS 仍构成产能瓶颈",
-                "speaker": "研报作者",
+                "judgment": quote,
+                "speaker": "合成调研组" if "供应链" in quote else "合成法说会",
                 "kind": "reported_fact",
                 "grounds": ["多家存储厂商在二季度法说会调高全年资本开支指引"],
                 "conditions": ["假设 CoWoS 扩产节奏维持当前规划"],
@@ -362,23 +362,25 @@ class MultiRuntimeEndToEndTests(unittest.TestCase):
     def _sample_knowledge_proposal(self, articles):
         events = []
         for idx, (sha, quote) in enumerate(articles):
+            # 两篇材料的来源与主张必须沿用各自签发的观点。
+            signed = self._sample_article_group(quote)["viewpoints"][0]
             events.append({
                 "sha256": sha,
                 "topic_id": 1,
                 "evidence_number": 1,
                 "quote": quote,
-                "origin": f"机构{idx + 1}",
+                "origin": signed["speaker"],
                 "independence": "独立",
                 "stage": "实际建设",
                 "date": "2026-06-01",
                 "kind": "事实",
-                "claim": f"机构{idx + 1}确认 HBM 资本开支上调且先进封装仍是瓶颈",
+                "claim": signed["judgment"],
                 "supersedes": "",
                 "relation": "新增" if idx == 0 else "进展",
                 "related_event": "" if idx == 0 else "r-1",
                 "ref": f"r-{idx + 1}",
                 "viewpoint_id": "",
-                "headline": f"机构{idx + 1}确认 HBM 扩产与封装约束",
+                "headline": signed["judgment"],
                 "context": "先进封装良率与设备交付周期共同限制出货节奏。",
                 "estimate": "",
                 "to_verify": "",
@@ -466,6 +468,7 @@ class MultiRuntimeEndToEndTests(unittest.TestCase):
                 result["knowledge_summary"]["state"], "ready",
                 msg=json.dumps(result["knowledge_summary"], ensure_ascii=False),
             )
+            self.assertEqual(result["knowledge_summary"]["result"]["added_events"], 2)
             self.assertGreaterEqual(len(calls), 6)  # 2 articles * (reader + review) + knowledge (propose + review)
 
             # Verify stage receipts record antigravity_cli harness and reviewed_plan validates cleanly.

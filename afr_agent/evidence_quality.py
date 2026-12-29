@@ -1,0 +1,173 @@
+"""跨篇事实身份与篇内数字校验。只在原文有明确依据时阻止自动签发。"""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import date
+import re
+import unicodedata
+
+
+# 引文定位要保留字符偏移。全半角转换必须等长，不能在这里对全文做 NFKC。
+_ASCII = str.maketrans("０１２３４５６７８９．，＋－％＜＞＝～／−﹣﹢", "0123456789.,+-%<>=~/--+")
+_MARKS = str.maketrans({"−": "-", "–": "-", "—": "-", "﹣": "-", "〜": "~"})
+# 明确列出单位，避免把版本号、产品代号和标题序号当作缺失数据。
+_UNITS = (
+    "个百分点", "万亿元", "亿美元", "万美元", "亿元", "万元", "美元", "人民币", "基点",
+    "亿", "万", "元", "%", "‰", "台", "套", "条", "家", "倍", "吨", "公里", "千瓦时",
+    "GWh", "MWh", "kWh", "GW", "MW", "kW", "TB", "GB", "MB", "nm", "bps", "bp",
+)
+_UNIT_ENDINGS = frozenset("".join(_UNITS) + ".,，．")
+_UNIT = "|".join(map(re.escape, _UNITS))
+_NUMBER = re.compile(
+    r"(?P<op><=|>=|[<>≤≥≈])?(?(op)\s*)(?P<sign>[+±-])?(?(sign)\s*)"
+    r"(?P<number>\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?P<decimal>\.\d+)?"
+    rf"(?P<unit>\s*(?:{_UNIT}))?"
+)
+_UP = re.compile(r"(?:上升|增长|增加|增幅为|提高|上调|上涨|提升|涨幅为|升幅为|上行)(?:了|约|近)?\s*$")
+_DOWN = re.compile(r"(?:下降|降低|减少|降幅为|下调|下跌|下滑|跌幅为|下行)(?:了|约|近)?\s*$")
+_NEGATED = re.compile(r"(?:没有|并非|并未|不再|未|非|不)$")
+
+
+def valid_date(value):
+    if value == "":
+        return True
+    if not isinstance(value, str) or not re.fullmatch(r"\d{4}(?:-\d{2}(?:-\d{2})?)?", value):
+        return False
+    try:
+        date.fromisoformat(value + {4: "-01-01", 7: "-01", 10: ""}[len(value)])
+    except ValueError:
+        return False
+    return True
+
+
+def fact_key(text: str) -> str:
+    """检索可忽略标点，事实的身份必须区分方向、量纲、分数、区间与小数点。"""
+    text = unicodedata.normalize("NFKC", text).casefold().translate(_MARKS)
+    if not any(c.isdecimal() for c in text):
+        return "".join(c for c in text if c.isalnum())
+    text = text.replace("≤", "<=").replace("≥", ">=")
+    # 用数字专属前缀避开历史“去掉所有符号”的 ID。重放按完整证据比对并沿用旧 ID。
+    text = re.sub(r"(?<=\d),(?=\d{3}(?!\d))", "", text)
+    text = re.sub(r"(?<=\d)\s+(?=\d)", "·", text)
+    text = re.sub(r"\.(?!\d)|:(?!\d)", "", text)
+    return "n:" + "".join(c for c in text if c.isalnum() or c in "+-±%‰/><=≈~$¥€£×÷:·.")
+
+
+def _token(match: re.Match) -> str:
+    return "".join(match[0].split()).replace(",", "").replace("≤", "<=").replace("≥", ">=")[:64]
+
+
+def _numbers(text: str):
+    return _NUMBER.finditer(text.translate(_ASCII))
+
+
+def whole_quote(source: str, quote: str) -> bool:
+    """输入已按签发合同折叠空白。任一连续命中有完整数字边界即可。"""
+    first = source.find(quote)
+    if not quote or first < 0:
+        return False
+    if quote == source or not any(c.isdecimal() for c in quote):
+        return True
+    # 切点都在普通文字处时，不必解析整段。只标记可能被切开的数字，内存与段长成正比。
+    if (not quote[0].isdecimal() and quote[0] not in "+-±−－＋.．"
+            and not quote[-1].isdecimal() and quote[-1] not in _UNIT_ENDINGS):
+        return True
+    boundaries = bytearray(len(source) + 1)
+    for m in _numbers(source):
+        left = m.start()
+        # 日期、编号和区间中的连接号不作为末项的负号。
+        if m["sign"] == "-" and left and (source[left-1].isascii() and source[left-1].isalnum()
+                                         or source[left-1] in "%％‰"):
+            left = m.start("number")
+        boundaries[left + 1:m.end()] = b"\x01" * (m.end() - left - 1)
+    while first >= 0:
+        if not boundaries[first] and not boundaries[first + len(quote)]:
+            return True
+        first = source.find(quote, first + 1)
+    return False
+
+
+def _direction(match: re.Match) -> int:
+    if match["op"] or match["sign"] == "±":
+        return 0
+    if match["sign"]:
+        if re.search(r"[\da-zA-Z%‰~]$", match.string[max(0, match.start()-8):match.start()].rstrip()):
+            return 0
+        return 1 if match["sign"] == "+" else -1
+    before = match.string[max(0, match.start() - 12):match.start()]
+    for pattern, sign in ((_UP, 1), (_DOWN, -1)):
+        hit = pattern.search(before)
+        if hit and not _NEGATED.search(before[:hit.start()]):
+            return sign
+    return 0
+
+
+def _amount(match: re.Match) -> str:
+    return match["number"].replace(",", "") + (match["decimal"] or "") + match["unit"].strip()
+
+
+def _fields(group):
+    yield "title", group["title"]
+    yield "summary", group["summary"]
+    yield "argument", group["argument"]
+    for vp in group.get("viewpoints", ()):
+        yield "judgment", vp["judgment"]
+        yield from (("grounds", text) for text in vp["grounds"])
+        yield from (("conditions", text) for text in vp["conditions"])
+
+
+def audit_numbers(groups, items):
+    """单次提取数值供提示与返工使用。遗漏或换算只提示，不推测语义和计算方法。"""
+    sources = {item["n"]: " ".join(item["text"].split()) for item in items}
+    hints, issues = [], []
+    for group in groups:
+        start = group["start"]
+        seen = {}
+        signed = defaultdict(set)
+        for n in range(start, group["end"] + 1):
+            for match in _numbers(sources.get(n, "")):
+                if not match["unit"]:
+                    continue
+                token = _token(match)
+                seen.setdefault(token, n)
+                # 只以原文显式正负号为判据。区间、日期与带条件的不等式只供校读。
+                direction = _direction(match) if match["sign"] else 0
+                signed[_amount(match)].add((direction, n, token))
+        present, conflicts = {}, set()
+        for field, text in _fields(group):
+            for match in _numbers(text):
+                if not match["unit"]:
+                    continue
+                token = _token(match)
+                present[token] = None
+                direction = _direction(match)
+                if not direction:
+                    continue
+                amount = _amount(match)
+                candidates = signed.get(amount, ())
+                if candidates and all(d == -direction for d, _, _ in candidates) and amount not in conflicts:
+                    _, n, original = min(candidates)
+                    conflicts.add(amount)
+                    issues.append({"start": start, "source": n, "kind": "unsupported",
+                                   "detail": f"{field} 的数值方向与第 {n} 段的 {original} 相反，请核对符号和口径。"})
+        for vp in group.get("viewpoints", ()):
+            # 已签发的历史回执沿用原合同，仅对要签发的新稿提出日期问题。
+            if not valid_date(vp.get("event_date", "").strip()):
+                n = vp["evidence"][0]["number"]
+                issues.append({"start": start, "source": n, "kind": "unsupported",
+                               "detail": f"第 {n} 段对应的事件日期不存在。请按原文核对，无法确认时留空。"})
+            for citation in vp["evidence"]:
+                n = citation["number"]
+                quote = " ".join(citation["quote"].split())
+                source = sources.get(n, "")
+                if quote and quote in source and not whole_quote(source, quote):
+                    issues.append({"start": start, "source": n, "kind": "unsupported",
+                                   "detail": f"第 {n} 段引文截断了数字、符号或单位。请引用完整数值及其上下文。"})
+        missing = [token for token in seen if token not in present]
+        extra = [token for token in present if token not in seen]
+        if (missing or extra) and len(hints) < 32:
+            hint = {"start": start, "source_numbers_missing_from_card": missing[:6]}
+            if extra:
+                hint["card_numbers_to_verify"] = extra[:6]
+            hints.append(hint)
+    return hints, issues
