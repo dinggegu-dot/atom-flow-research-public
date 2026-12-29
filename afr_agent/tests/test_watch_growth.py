@@ -9,7 +9,7 @@ from threading import Event
 import unittest
 from unittest.mock import patch
 
-from afr_agent import anchor_views, intake, knowledge, workflow
+from afr_agent import anchor_views, intake, knowledge, storage, workflow
 from afr_agent.library import RequestError
 
 
@@ -220,6 +220,28 @@ class LiveInventoryTests(unittest.TestCase):
         self.assertEqual((result["settling"], result["collected"]), (1, 2))
         self.assertFalse(self.jobs.inventory.complete)
 
+    def test_temporarily_inaccessible_subfolder_wakes_without_a_new_parent_entry(self):
+        child = self.inbox / "暂不可读"
+        child.mkdir()
+        self.cycle()
+        (child / "新稿.md").write_text("恢复后应当可读。")
+        self.add(7)
+        real_open = os.open
+
+        def deny(name, *args, **kwargs):
+            if name == child.name:
+                raise PermissionError("synthetic")
+            return real_open(name, *args, **kwargs)
+
+        with patch.object(intake.os, "open", new=deny):
+            state = self.cycle()
+            self.assertEqual(state["errors"], [{"file": child.name, "error": "directory_unreadable"}])
+            self.assertEqual(state["collected"], 1)
+        state = self.cycle()
+        self.assertEqual(state["collected"], 1)
+        self.assertFalse(state["errors"])
+        self.assertEqual(len(self.cycle()["articles"]), 2)
+
     def test_failed_or_unstable_paths_and_symlinks_do_not_augment_a_snapshot(self):
         path = self.add(1)
         self.assertEqual(self.cycle(settle_seconds=3600)["settling"], 1)
@@ -257,6 +279,7 @@ class SourceDates(unittest.TestCase):
         inbox.mkdir()
         sample = inbox / "合成.md"
         sample.write_text("仅供合成测试。")
+        self.inbox = inbox
         self.sha = intake.scan(self.vault, inbox)["added"][0]["sha256"]
         self.path = self.vault / knowledge.STATE / "ledger.json"
         self.path.parent.mkdir(parents=True)
@@ -288,8 +311,27 @@ class SourceDates(unittest.TestCase):
                 patch.object(knowledge, "_publish", return_value=[]) as publish:
             self.sync({"d" * 64})
             self.assertEqual(publish.call_args.args[3], {"previous": b"protected"})
+            self.assertEqual(publish.call_args.kwargs["selected"], {"k-test"})
             event = publish.call_args.args[2]["topics"]["k-test"]["events"][0]
             self.assertEqual(event["source_modified_ns"], self.modified)
+
+    def test_external_database_date_repair_is_seen_in_live_watch(self):
+        with workflow.WatchJobs() as jobs:
+            def cycle():
+                return workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
+
+            (self.inbox / "追加.md").write_text("无关样本")
+            cycle()
+            cycle()
+            self.assertIn(self.sha, jobs.dates.sources)
+            with closing(storage.connect(self.vault / ".afr/intake.sqlite")) as db, db:
+                db.execute("UPDATE source_times SET modified_ns=1 WHERE sha=?", (self.sha,))
+            (self.inbox / "再次追加.md").write_text("另一份无关样本")
+            with patch.object(knowledge, "_projections", return_value={}), \
+                    patch.object(knowledge, "_publish", return_value=[]) as publish:
+                self.assertEqual(cycle()["collected"], 1)
+                self.assertEqual(publish.call_args.kwargs["selected"], {"k-test"})
+                self.assertEqual(publish.call_args.args[2]["topics"]["k-test"]["events"][0]["source_modified_ns"], 1)
 
     def test_concurrent_writer_cannot_lose_dirty_mark(self):
         with (self.path.parent / "lock").open("a") as held:

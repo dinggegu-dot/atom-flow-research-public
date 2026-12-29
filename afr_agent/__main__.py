@@ -237,7 +237,7 @@ def main():
                     # 首页不展示本轮收录计数，归零不需要再刷新同一批文章。
                     snapshot = ({k: v for k, v in data.items() if k not in ("collected", "settling", "renamed")},
                                 active)
-                    if snapshot != dashboard_state:
+                    if snapshot != dashboard_state or home_cache.changed(vault, active):
                         try:
                             dashboard.refresh_canvas(
                                 vault,

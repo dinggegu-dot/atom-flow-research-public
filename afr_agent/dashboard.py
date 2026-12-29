@@ -314,11 +314,47 @@ class DashboardCache:
 
     def __init__(self):
         self.key = None
+        self.source = None
         self.dependencies = {}
         self.categories = {}
         self.boards = {}
         self.entries = {}
         self.heights = {}
+        self.cursor = 0
+        self.probes = []
+        self.progress = ()
+
+    def changed(self, vault, active):
+        """外部补签、手改与进度回执不一定改变工作流行。每轮只检查有限数量的旧入口。"""
+        if self.source != (
+            vault, stamp(vault / knowledge.STATE / "ledger.json"), stamp(vault / locations.MANIFEST),
+        ):
+            return True
+        if self.progress != self._progress(vault, active):
+            return True
+        if any(stamp(inside(vault, name)) != prior for name, prior in self.dependencies.items()):
+            return True
+        for _ in range(min(64, len(self.probes))):
+            self.cursor %= len(self.probes)
+            path, prior = self.probes[self.cursor]
+            self.cursor += 1
+            if stamp(path) != prior:
+                return True
+        return False
+
+    @staticmethod
+    def _progress(vault, active):
+        return (stamp(vault / knowledge.STATE),
+                *(stamp(vault / ".afr" / "analysis" / sha / "progress.json") for sha in sorted(active)))
+
+    def track(self, vault):
+        self.probes = [(path, key[0]) for path, (key, _) in self.entries.items()]
+        root = vault / ".afr" / "analysis"
+        for sha, (key, _, _) in self.boards.items():
+            if key:
+                self.probes.append((root / sha / "publication.json", key[4]))
+                if key[5] is not False:
+                    self.probes.append((root / sha / "review.json", key[5]))
 
     def history(self, vault, result, mapping, completed, as_canvas):
         path = inside(vault, f"{knowledge.STATE}/ledger.json")
@@ -346,6 +382,7 @@ class DashboardCache:
         if as_canvas:
             self.categories = _categories(ledger, mapping)
         self.summary = anchor_mode, protected, published
+        self.source = key[:3]
         if reusable:
             self.key = key
         return self.summary
@@ -675,6 +712,7 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
     from .workflow import database
 
     cache = cache or DashboardCache()
+    cache.progress = cache._progress(vault, active)
     manifest = inside(vault, ".afr/reading-canvas-home.json")
     with inside(vault, ".afr/reading-home.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
@@ -688,6 +726,7 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
             vault, categories, knowledge._text_node, _compact_canvas, knowledge._card_height,
             signed_boards=signed_boards, entry_cache=cache.entries, heights=cache.heights,
         )
+        cache.track(vault)
         pages[reading_canvas.HOME] = home
         try:
             old = source_bytes(manifest)

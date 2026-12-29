@@ -847,7 +847,7 @@ def open_inbox(inbox, expected):
         os.close(fd)
 
 
-def open_inbox_files(inbox, fd, *, observations=None):
+def open_inbox_files(inbox, fd, *, observations=None, errors=None):
     """枚举前记录目录签名。列举期间新到的文件即使错过本轮，下轮也一定重新检查。"""
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
@@ -870,8 +870,8 @@ def open_inbox_files(inbox, fd, *, observations=None):
             try:
                 child = os.open(name, flags, dir_fd=parent)
             except OSError as exc:
-                if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
-                    raise
+                if exc.errno not in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP) and errors is not None:
+                    errors.append(dict(file=str((directory / name).relative_to(inbox)), error="directory_unreadable"))
                 if observations is not None:
                     observations["unstable"] = True
                 continue
@@ -1036,7 +1036,7 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
             verified = {}
             settling = 0
             unsupported = []
-            for p, parent_fd in open_inbox_files(inbox, inbox_fd, observations=observations):
+            for p, parent_fd in open_inbox_files(inbox, inbox_fd, observations=observations, errors=errors):
                 name = p.name
                 try:
                     metadata = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)

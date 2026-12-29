@@ -34,10 +34,13 @@ def context(vault, approvals, legacy_db):
     return tuple(stamp(path) for path in paths)
 
 
+def database_files(vault, name):
+    return tuple(stamp(vault / ".afr" / (name + suffix)) for suffix in ("", "-wal"))
+
+
 def queue_files(vault):
     # 外部补录、恢复或替换数据库后，需要重新核对收录与入队的对应关系。
-    return tuple(stamp(vault / ".afr" / (name + suffix))
-                 for name in ("intake.sqlite", "workflow.sqlite") for suffix in ("", "-wal"))
+    return database_files(vault, "intake.sqlite"), database_files(vault, "workflow.sqlite")
 
 
 @dataclass

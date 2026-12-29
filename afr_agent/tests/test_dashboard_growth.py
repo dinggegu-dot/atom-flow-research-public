@@ -7,7 +7,7 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from afr_agent import dashboard, domain_index, knowledge, reading_canvas, semantic, workflow
+from afr_agent import __main__, dashboard, domain_index, knowledge, reading_canvas, semantic, workflow
 from afr_agent.tests import test_questions
 
 
@@ -93,6 +93,32 @@ class ReadingHomeTests(unittest.TestCase):
         cached = page.read_bytes()
         dashboard.refresh_canvas(self.vault)
         self.assertEqual(page.read_bytes(), cached)
+
+    def test_live_cli_detects_republished_board_without_queue_change(self):
+        sha, folder = self.fixture.article("合成别名", "合成的两组内容。")
+        relative = folder.relative_to(self.vault).as_posix()
+        with closing(workflow.database(self.vault)) as db, db:
+            db.execute("INSERT INTO workflow(sha256,folder,admitted,phase) VALUES(?,?,1,'ready')", (sha, relative))
+        paths = {"canvas": f"{relative}/文章白板（本轮校读）.canvas", "reading": f"{relative}/完整阅读（本轮校读）.md"}
+        receipt = semantic.receipt(self.vault, sha, "publication")
+        page = folder.parent / f"{folder.parent.name}.canvas"
+        loops = []
+
+        def step(*_):
+            loops.append(None)
+            if len(loops) == 1:
+                self.assertIn("文章白板.canvas", page.read_text())
+                (folder / "文章白板.canvas").rename(self.vault / paths["canvas"])
+                (folder / "完整阅读.md").rename(self.vault / paths["reading"])
+                receipt.write_text(json.dumps({**json.loads(receipt.read_bytes()), "paths": paths}))
+            elif len(loops) >= 3:
+                raise KeyboardInterrupt
+
+        args = ["afr_agent", "watch", "--vault", str(self.vault), "--inbox", str(self.fixture.inbox),
+                "--settle-seconds", "0"]
+        with patch.object(sys, "argv", args), patch("builtins.print"), patch.object(workflow.WatchJobs, "wait", step):
+            self.assertEqual(__main__.main(), 130)
+        self.assertIn(paths["canvas"], page.read_text())
 
     def test_large_batch_progress_and_human_totals(self):
         for i in range(25):

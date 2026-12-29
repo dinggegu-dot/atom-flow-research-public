@@ -877,6 +877,7 @@ class WatchJobs:
         self._settle_at = None
         from .knowledge import SourceDateIndex
         self.dates = SourceDateIndex()
+        self.date_inputs = None
 
     def __enter__(self):
         return self
@@ -1192,6 +1193,8 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             warning = {"code": str(exc), "mode": "local_intake_only"}
     inventory = None
     incremental = jobs is not None and warning is None
+    external_dates = (incremental and jobs.date_inputs is not None
+                      and jobs.date_inputs != watch_inventory.database_files(vault, "intake.sqlite"))
     if jobs is not None:
         previous, jobs.inventory = jobs.inventory, None
         jobs._settle_at = None
@@ -1230,13 +1233,20 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     if warning is not None:
         # 只冻结本地原文。待识别到获准投放目录后，再把仍在其中的版本纳入处理队列。
         return {**result, **status(vault), "warning": warning}
-    if collected.get("dates_recorded"):
+    dates_checked = True
+    if collected.get("dates_recorded") or external_dates:
         from . import knowledge
+        if external_dates:
+            # 备份恢复或库外补录可能改了旧日期，不能只按本轮新增的版本判断。
+            jobs.dates = knowledge.SourceDateIndex()
         try:
             knowledge.refresh_views(vault, source_dates_changed=True,
                                     date_index=jobs.dates if jobs is not None else None,
                                     changed_sources=observed.get("dated_sources", ()))
         except (RequestError, OSError, sqlite3.Error) as exc:
+            dates_checked = False
+            if jobs is not None:
+                jobs.date_inputs = ()
             result["errors"].append({"file": knowledge.OVERVIEW,
                                      "error": str(exc) if isinstance(exc, RequestError) else "local_io_failed"})
     admitted = {row["sha256"]: row["folder"] for row in collected["versions"]}
@@ -1334,6 +1344,8 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
     if external_write or databases != outputs[0]:
         return result
     if incremental:
+        if dates_checked:
+            jobs.date_inputs = databases[0]
         # 只有入队事务已提交后才复用本轮文件列表，中断重启会从原件重新核对。
         if scan_inputs == watch_inventory.context(vault, policy, legacy_db):
             jobs.inventory = watch_inventory.Inventory.capture(

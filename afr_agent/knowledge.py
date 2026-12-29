@@ -1803,11 +1803,11 @@ def _source_time_updates(vault, topics):
             return []
         dates = dict(db.execute("SELECT sha, modified_ns FROM source_times"))
     changes = []
-    for topic in topics.values():
+    for identifier, topic in topics.items():
         for event in topic["events"]:
             modified = dates.get(event["sha256"])
             if modified is not None and event.get("source_modified_ns") != modified:
-                changes.append((event, modified))
+                changes.append((identifier, event, modified))
     return changes
 
 
@@ -1957,7 +1957,7 @@ def _publish_projections(vault, path, state, previous=None, *, selected=None, ca
         selected = None
     topics = state["topics"]
     affected = topics if selected is None else {key: topics[key] for key in selected if key in topics}
-    for event, modified in _source_time_updates(vault, affected):
+    for _, event, modified in _source_time_updates(vault, affected):
         event["source_modified_ns"] = modified
     projections = _projections(vault, topics, selected, categories, state=state)
     live_categories = {_category(topic) for topic in topics.values() if not (anchor_mode and anchor_views.is_observation(topic))}
@@ -2096,9 +2096,15 @@ def refresh_views(vault, *, source_dates_changed=False, force=False, selected=No
             if only_dates:
                 date_index.remember(signature, topics)
             return
+        if (updates and selected is None and state.get("view_revision") == VIEW_REVISION
+                and not force and not pending_markdown and not display_pending
+                and not state.get("pending_topic_moves") and not inside(vault, VIEWS_DIRTY).exists()):
+            # 日期补录不会更名或改变归属。只重画受影响的母题、所在分类与总览。
+            selected = {key for key, _, _ in updates}
+            affected = {key: topics[key] for key in selected}
         # 只有确实要发布时才需要变更前的字节，用于识别手写保护。
         previous = _projections(vault, topics, selected, state=state) if source_dates_changed else None
-        for event, modified in updates:
+        for _, event, modified in updates:
             event["source_modified_ns"] = modified
         publications = {}
         for topic in affected.values():
