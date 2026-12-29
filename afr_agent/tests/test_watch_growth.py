@@ -9,6 +9,7 @@ from threading import Event
 import time
 import unittest
 from unittest.mock import patch
+import weakref
 
 from afr_agent import anchor_views, intake, knowledge, storage, watch_inventory, workflow
 from afr_agent.library import RequestError
@@ -33,6 +34,17 @@ class LiveInventoryTests(unittest.TestCase):
         path = self.inbox / f"{n:04}.md"
         path.write_text(text or f"虚构实验第 {n} 组。")
         return path
+
+    def test_directory_enumeration_releases_prior_inventory_without_cyclic_gc(self):
+        class Prior(dict):
+            pass
+
+        self.add(1)
+        prior = Prior()
+        reference = weakref.ref(prior)
+        intake.scan(self.vault, self.inbox, observations={}, previous_scan=prior)
+        del prior
+        self.assertIsNone(reference())
 
     def cycle(self, **kwargs):
         return workflow.cycle(self.vault, self.inbox, self.policy, jobs=self.jobs,

@@ -111,9 +111,9 @@ def archive_entries(vault, categories, signed_boards, *, cache=None, dirty=None,
             for folder in folders:
                 relative = f"{top}/{item.name}" if direct else f"{top}/{item.name}/{folder.name}"
                 area = item.name if item.name in AREAS else categories.get(relative, "综合研究")
-                board = signed_boards.get(relative, f"{relative}/文章白板.canvas")
+                signed = signed_boards.get(relative)
                 previous = cache.get(folder.path) if cache is not None else None
-                metadata = (board, area, relative in signed_boards)
+                metadata = (signed, area)
                 if (previous and dirty is not None and folder.path not in dirty
                         and folder.inode() == previous[0][0][1] and previous[0][1:] == metadata):
                     key, entry = previous
@@ -124,6 +124,7 @@ def archive_entries(vault, categories, signed_boards, *, cache=None, dirty=None,
                         continue
                     entry = None
                     if direct or _regular(f"{folder.path}/固定原文.md"):
+                        board = signed or f"{relative}/文章白板.canvas"
                         entry = (area, relative, folder.name.rsplit(" · ", 1)[0],
                                  board if _regular(inside(vault, board)) else None)
                 current[folder.path] = key, entry

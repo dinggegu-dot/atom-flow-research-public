@@ -77,7 +77,7 @@ class IntakeWindow:
         if self.due and path not in self.due:
             return True
         self.due.discard(path)
-        if self.deadline is None:
+        if self.deadline is None or added == 0:
             self.deadline = time.monotonic() + 0.2
         # 只在文件边界暂停。至少接收一个版本，坏件和旧版重查不能耗尽首批名额。
         oldest = self.previous and path == self.previous[0]

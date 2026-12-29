@@ -469,7 +469,8 @@ def open_inbox_files(inbox, fd, *, observations=None, errors=None, delta=None, s
                             continue
                         path = prior.get(name)
                         if current is not None:
-                            current[name] = path if path is not None else directory / name
+                            saved = path if path is not None else directory / name
+                            current[saved.name] = saved
                         if path is None or not delta.retained(entry, path):
                             names.append(name)
         except OSError:
@@ -505,6 +506,8 @@ def open_inbox_files(inbox, fd, *, observations=None, errors=None, delta=None, s
     try:
         yield from walk(inbox, root)
     finally:
+        # 递归闭包会把整份新旧投放清单留到下次循环垃圾回收。扫描结束即释放引用。
+        del walk
         os.close(root)
 
 
@@ -699,9 +702,14 @@ def scan(vault, inbox, legacy=None, settle_seconds=0, *, rename_generic=False, e
             unsupported = []
             delta = (InboxDelta(previous_scan, observations, known, targets, recheck)
                      if previous_scan is not None else None)
+            fresh = window is not None and conn.execute("SELECT 1 FROM seen LIMIT 1").fetchone() is None
             for p, parent_fd in open_inbox_files(inbox, inbox_fd, observations=observations,
                                                  errors=errors, delta=delta):
                 if window is not None and window.postponed(p):
+                    continue
+                if fresh and len(added) >= window.maximum and p.suffix.lower() in SUPPORTED:
+                    # 首次空库中没有旧路径需要复核。未轮到的新稿到期时才查写稳状态与身份。
+                    window.deferred[p] = None
                     continue
                 name = p.name
                 try:
