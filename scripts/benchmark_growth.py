@@ -33,7 +33,8 @@ def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=Fa
     vault, inbox = fixture.vault, fixture.inbox
     sample = next(inbox.glob("*.md")).read_bytes()
     for i in range(copies):
-        (inbox / f"保留的同字节副本-{i:05d}.md").write_bytes(sample)
+        name = f"2000年01月01日-{i + 1:05d}.md" if rename_generic else f"保留的同字节副本-{i:05d}.md"
+        (inbox / name).write_bytes(sample)
     if legacy:
         imported = vault / "合成迁入"
         imported.mkdir()
@@ -47,6 +48,7 @@ def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=Fa
         workflow.seed_baseline(vault, inbox)
     samples = defaultdict(list)
     counts = Counter()
+    renames = 0
     policy = fixture.root / "synthetic-approval.json"
     policy.touch(mode=0o600)
     policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": []}))
@@ -61,20 +63,25 @@ def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=Fa
         return dashboard.refresh_canvas(vault, **cache)
 
     def timed(label, fn=cycle, expected=0):
+        nonlocal renames
         start = time.perf_counter_ns()
         result = fn()
         elapsed = (time.perf_counter_ns() - start) / 1e6
         if (result.get("errors") or result.get("warning") or result.get("protected_paths")
                 or result.get("settling") or result.get("collected", 0) != expected):
             raise RuntimeError(f"{label} 的工作流结果异常 {result!r}")
+        if rename_generic and label in ("append", "probe_append"):
+            if result.get("renamed") != 1:
+                raise RuntimeError("本轮未实际触发一次日期改名")
+            renames += 1
         samples[label].append(elapsed)
         return elapsed
 
     def append(i):
         text = f"# 合成投放样本 {i:05d}\n\n在同样的温度下，第 {i:05d} 批试验有 2 台设备达到标准。\n"
-        path = inbox / f"新增-{i:05d}.md"
+        path = inbox / (f"export-{i:05d}.md" if rename_generic else f"新增-{i:05d}.md")
         path.write_text(text)
-        return path
+        return text.encode()
 
     def counted(key, func):
         def wrapped(*args, **kwargs):
@@ -106,12 +113,12 @@ def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=Fa
         timed("first_dashboard", home)
         for i in range(rounds):
             timed("idle")
-            path = append(i)
+            payload = append(i)
             elapsed = timed("append", expected=1)
             elapsed += timed("dashboard_after_append", home)
             samples["append_and_dashboard"].append(elapsed)
             timed("after_append")
-            (inbox / f"复投-{i:05d}.md").write_bytes(path.read_bytes())
+            (inbox / f"复投-{i:05d}.md").write_bytes(payload)
             timed("duplicate")
         # 时间与工作量分开测。计数器不记录路径和正文。
         append(rounds)
@@ -153,6 +160,7 @@ def measure(fixture, *, rounds, copies, legacy=0, bound=False, rename_generic=Fa
     return {
         "latency_ms": {label: bench._stats(values) for label, values in samples.items()},
         "append_probe_calls": dict(counts),
+        "confirmed_renames_including_probe": renames,
         "workflow_before_dispatch": state,
         "peak_rss_mib_including_fixture": round(peak / (1024**2 if sys.platform == "darwin" else 1024), 2),
     }
@@ -167,7 +175,7 @@ def main():
                         help="额外保留的同字节文件，仅用于测量大目录，不能算作独立稿件")
     parser.add_argument("--legacy-originals", type=int, default=0, help="既有导入清单中的独立原件数")
     parser.add_argument("--bound", action="store_true", help="使用真实投放目录绑定与历史基线，仍不允许真实模型")
-    parser.add_argument("--rename-generic", action="store_true", help="启用未命名文件日期规则，保留其目录核验成本")
+    parser.add_argument("--rename-generic", action="store_true", help="每轮使用无标题导出名并验证已改名，额外副本用日期名占位")
     parser.add_argument("--check", action="store_true", help="检测全库扫描、重画历史母题和重复入队")
     args = parser.parse_args()
     if min(args.articles, args.rounds) < 1 or min(args.retained_copies, args.legacy_originals) < 0:
