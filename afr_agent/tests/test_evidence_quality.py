@@ -47,6 +47,17 @@ class Numbers(unittest.TestCase):
         self.assertTrue(quality.whole_quote("试验期5%-8%", "8%"))
         self.assertFalse(quality.whole_quote("错段", "8%"))
 
+    def test_excerpts_are_contiguous_and_do_not_leave_a_dangling_sign_or_unit(self):
+        for source, limit in (("本期变动为−12.50%，还需复核", 9), ("合计采用20,000万元计算", 11),
+                              ("采购规模为4．8万亿元，占比上升", 10)):
+            snippet = quality.excerpt(source, limit)
+            self.assertLessEqual(len(snippet), limit)
+            self.assertTrue(quality.whole_quote(source, snippet))
+            self.assertNotIn("−", snippet)
+        source = "仅供核对。" * 100 + "故障率同比−8%。" + "说明文字。" * 55
+        self.assertIn("−8%", quality.excerpt(source, 120, focus="抽检故障率同比−8%。"))
+        self.assertEqual(quality.excerpt(source, 120, focus="故障率同比−8%。"), "故障率同比−8%。")
+
     def test_calendar_validation_only_on_new_reviews(self):
         sample = card(TEXT, TEXT)
         for day, valid in (("2026-02-29", False), ("2024-02-29", True), ("2026-04-31", False),
@@ -251,6 +262,41 @@ class SignedSourceTests(unittest.TestCase):
         for field in ("headline", "context", "estimate"):
             self.assertEqual(quality.display_mismatch({field: "故障率同比上升8%"}, {**signed, "judgment": "故障率同比下降8%"}),
                              f"viewpoint_{field}_mismatch")
+
+    def test_numbered_second_long_quote_can_be_inherited_without_clipping_units(self):
+        first = "本次抽检采用统一的分母。"
+        focus = "合成试验组故障率同比为−8.5%。"
+        second = "已核对序号和批次。" * 37 + focus + "完整抽样表另附。"
+        inbox = self.vault.parent / "inbox"
+        (inbox / "合成长引文.md").write_text(first + "\n\n" + second)
+        sha = intake.scan(self.vault, inbox)["added"][0]["sha256"]
+        self.policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": [sha]}))
+        group = card(focus, first)
+        group["end"] = 2
+        group["viewpoints"][0]["evidence"].append({"number": 2, "quote": second})
+        with patch.object(semantic.codex, "run_structured",
+                          side_effect=[{"groups": [group]}, {"passed": True, "issues": []}]):
+            semantic.process(self.vault, sha, self.policy, preserve_original=True)
+        link = {**self.link, "evidence_number": 2, "kind": "事实"}
+
+        def reply(_instructions, payload, schema):
+            vp, = payload["new_articles"][0]["viewpoints"]
+            self.assertEqual(vp["evidence_previews"][1], {"number": 2, "quote": focus})
+            if schema == curator.CURATOR_TURN_SCHEMA:
+                link["viewpoint_id"] = vp["id"]
+                return {"action": "commit", "tool_calls": [], "updates": [{**self.topic, "links": [link]}]}
+            self.assertNotIn("draft_validation_issues", payload)
+            suggestion, = payload["draft"]["topics"][0]["events"]
+            self.assertEqual((suggestion["quote"], suggestion["evidence_number"]), (focus, 2))
+            return {"approved_topic_numbers": [1], "dropped_topic_numbers": [], "patched_topics": [],
+                    "added_topics": []}
+
+        result = curator.run(self.vault, [sha], self.policy, reply)
+        self.assertEqual((result["added_events"], result["deferred_topics"]), (1, 0))
+        topic, = knowledge._state(self.vault / knowledge.STATE / "ledger.json")["topics"].values()
+        item, = topic["events"]
+        self.assertEqual(item["quote"], focus)
+        self.assertTrue(item["source_path"].endswith("#^e2"))
 
     def test_wrong_paragraph_cannot_fall_back_to_first_or_enter_ledger(self):
         self.link["evidence_number"] = 94

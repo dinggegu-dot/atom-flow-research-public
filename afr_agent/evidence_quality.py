@@ -87,6 +87,53 @@ def whole_quote(source: str, quote: str) -> bool:
     return False
 
 
+_STOP = re.compile(r"[。；！？!?;]|\.(?=\s|$)")
+
+
+def _focus_span(source, focus, limit):
+    focus = " ".join(focus.split())
+    if not focus:
+        return None
+    start = source.find(focus)
+    if start >= 0 and len(focus) <= limit:
+        return start, start + len(focus)
+    tokens = {_token(m) for m in _numbers(focus) if m["unit"]}
+    if tokens:
+        for match in _numbers(source):
+            if match["unit"] and _token(match) in tokens:
+                return match.span()
+    return None
+
+
+def excerpt(text: str, limit: int, *, focus="", start=0) -> str:
+    """只返回连续原句或片段。不拼接首尾，不把截断标记写入引文，不切断数量。"""
+    source = " ".join(text.split())
+    if len(source) <= limit:
+        return source
+    focus_span = _focus_span(source, focus, limit)
+    if focus_span:
+        left, right = focus_span
+        first = max((m.end() for m in _STOP.finditer(source, max(0, left - limit), left)), default=0)
+        last = next((m.end() for m in _STOP.finditer(source, left) if m.end() >= right), len(source))
+        if 4 <= last - first <= limit:
+            return source[first:last].strip()
+        start = (left + right - limit) // 2
+    start = min(max(0, start), len(source) - limit)
+    end = start + limit
+    # 较短的开头预览优先在完整句末停下。
+    if not focus_span and start == 0:
+        end = max((m.end() for m in _STOP.finditer(source, limit // 2, limit + 1) if m.end() <= limit),
+                  default=end)
+    for match in _numbers(source):
+        if match.start() >= end:
+            break
+        if match.start() < start < match.end():
+            start = match.end()
+        if match.start() < end < match.end():
+            end = match.start()
+    return source[start:end].strip()
+
+
 def _direction(match: re.Match) -> int:
     if match["op"] or match["sign"] == "±":
         return 0

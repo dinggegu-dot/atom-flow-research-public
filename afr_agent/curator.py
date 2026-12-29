@@ -10,6 +10,7 @@ import time
 
 from . import anchor_views, antigravity, entities, knowledge, mcp, runtime, semantic
 from .codex import measured, run_structured
+from .evidence_quality import excerpt
 from .intake import exclusive_json, inside
 from .library import RequestError
 from .presentation import card_body, evidence_for
@@ -308,8 +309,14 @@ def _build_source_manifest(vault, new_sources):
                     "grounds": [knowledge._short(g, 140) for g in vp.get("grounds", ())[:4]],
                     "conditions": [knowledge._short(c, 120) for c in vp.get("conditions", ())[:4]],
                     "evidence_numbers": [item["number"] for item in ev_list],
-                    "quote_preview": knowledge._short(first_ev["quote"], 120),
+                    "quote_preview": excerpt(first_ev["quote"], 120, focus=vp["judgment"]),
                 }
+                if len(ev_list) > 1:
+                    # 编号与引文成对进入策展和差量校读。完整引文只留在本地索引内。
+                    entry["evidence_previews"] = [
+                        {"number": item["number"], "quote": excerpt(item["quote"], 120, focus=vp["judgment"])}
+                        for item in ev_list[:3]
+                    ]
                 if vp.get("entities"):
                     entry["entities"] = vp["entities"][:6]
                     for ent in vp["entities"]:
@@ -723,7 +730,8 @@ def _hydrate_updates(raw_updates, viewpoint_index, catalog, *, anchor_mode=False
                     ev_num = citations[0]["number"]
                 # 无效指针交给逐条校验和独立校读，绝不悄悄改成首条凭据。
                 quote = (link.get("quote") or "").strip() or next(
-                    (item["quote"] for item in citations if item["number"] == ev_num), "")
+                    (excerpt(item["quote"], 220, focus=vp["judgment"])
+                     for item in citations if item["number"] == ev_num), "")
                 claim = (link.get("claim") or "").strip() or " ".join(vp["judgment"].split())
                 origin = (link.get("origin") or "").strip() or " ".join(vp["speaker"].split()) or vp["article_title"]
                 date_val = (link.get("date") or "").strip() or vp.get("event_date", "")
@@ -743,7 +751,7 @@ def _hydrate_updates(raw_updates, viewpoint_index, catalog, *, anchor_mode=False
                     if vp.get("conditions"):
                         parts.append("条件：" + "；".join(vp["conditions"]))
                     context = " ".join(parts)
-                headline = (link.get("headline") or "").strip() or knowledge._short(claim, 95)
+                headline = (link.get("headline") or "").strip() or excerpt(claim, 95)
             else:
                 sha = (link.get("sha256") or "").strip()
                 card_id = link.get("card_id") or 0
@@ -754,7 +762,7 @@ def _hydrate_updates(raw_updates, viewpoint_index, catalog, *, anchor_mode=False
                 date_val = (link.get("date") or "").strip()
                 stage_val = link.get("stage") if link.get("stage") in knowledge.STAGES else "其他"
                 context = (link.get("context") or "").strip()
-                headline = (link.get("headline") or "").strip() or knowledge._short(claim, 95)
+                headline = (link.get("headline") or "").strip() or excerpt(claim, 95)
 
             ev_entry = {
                 "sha256": sha,
@@ -773,7 +781,7 @@ def _hydrate_updates(raw_updates, viewpoint_index, catalog, *, anchor_mode=False
                 "ref": (link.get("ref") or "").strip(),
                 "viewpoint_id": vid,
                 "headline": knowledge._short(headline, knowledge.EVENT_CARD_FIELDS["headline"]),
-                "context": knowledge._short(context, knowledge.EVENT_CARD_FIELDS["context"]),
+                "context": excerpt(context, knowledge.EVENT_CARD_FIELDS["context"]),
                 "estimate": knowledge._short((link.get("estimate") or "").strip(), knowledge.EVENT_CARD_FIELDS["estimate"]),
                 "to_verify": knowledge._short((link.get("to_verify") or "").strip(), knowledge.EVENT_CARD_FIELDS["to_verify"]),
             }

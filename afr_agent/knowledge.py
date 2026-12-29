@@ -15,7 +15,7 @@ import unicodedata
 from . import anchor_views, knowledge_hierarchy, locations, reading_canvas, runtime, semantic, storage
 from .board_style import ROOT_COLOR, branch_color
 from .codex import measured, run_structured
-from .evidence_quality import display_mismatch, fact_key, opposing_values, valid_date as _valid_date, whole_quote
+from .evidence_quality import display_mismatch, excerpt as source_excerpt, fact_key, opposing_values, valid_date as _valid_date, whole_quote
 from .intake import _file_stamp, digest, exclusive_json, inside, plain, source_bytes, source_day
 from .library import RequestError
 from .presentation import card_body, evidence_for
@@ -225,7 +225,7 @@ def _evidence_excerpt(text, terms, budget):
     stride = max(1, budget // 3)
     starts = [*range(0, len(text) - budget, stride), len(text) - budget]
     start = max(starts, key=lambda offset: _term_weight(text[offset:offset + budget], terms))
-    return text[start:start + budget]
+    return source_excerpt(text, budget, start=start)
 
 
 def _payload_size(value):

@@ -15,6 +15,7 @@ from . import locations, material_quality, reading_store, storage
 from .board_style import ROOT_COLOR, branch_color as pastel_branch_color
 from .intake import _file_stamp, digest, inside, plain, exclusive_json, source_bytes, source_digest
 from .library import RequestError
+from .evidence_quality import excerpt as source_excerpt
 
 ARCHIVE_BOARD_LAYOUT = "archive_columns_v1"
 PASTEL_ARCHIVE_BOARD_LAYOUT = "archive_columns_v2"
@@ -477,7 +478,7 @@ def write_fast_preview(vault, identifier):
         if p.get("kind") in {"heading", "title"} and str(p.get("text") or "").strip()
     ), 12))
     leads = list(islice((
-        (idx, " ".join(str(p.get("text") or "").split())[:220])
+        (idx, source_excerpt(str(p.get("text") or ""), 220))
         for idx, p in enumerate(parts, 1)
         if p.get("kind") != "heading" and len(str(p.get("text") or "").strip()) >= 18
     ), 5))
@@ -511,7 +512,7 @@ def write_fast_preview(vault, identifier):
     if headings:
         lines.extend(["", "## 文档结构速览", ""])
         for idx, h in headings:
-            lines.append(f"- [[{rel_folder}/固定原文.md#^e{idx}|{plain(h[:90])}]]")
+            lines.append(f"- [[{rel_folder}/固定原文.md#^e{idx}|{plain(source_excerpt(h, 90))}]]")
     if leads:
         lines.extend(["", "## 开头段落摘录", ""])
         for idx, snippet in leads:
