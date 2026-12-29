@@ -49,6 +49,27 @@ def _order_pdf_blocks(items, page_width):
     return ordered
 
 
+def _text_blocks(page, table_boxes):
+    if not table_boxes:
+        return page.get_text("blocks", sort=True)
+    import pymupdf
+
+    # 表格和表注常被合为同一文本块。逐行排除表内文字，保留跨界行，不解码图片。
+    flags = pymupdf.TEXTFLAGS_DICT & ~pymupdf.TEXT_PRESERVE_IMAGES
+    raw = page.get_text("dict", flags=flags, sort=True)
+    result = []
+    for block in raw["blocks"]:
+        if block["type"] != 0:
+            continue
+        lines = [line for line in block["lines"] if not _inside_any_bbox(line["bbox"], table_boxes)]
+        if not lines:
+            continue
+        text = "\n".join("".join(span["text"] for span in line["spans"]) for line in lines)
+        x0, y0, x1, y1 = zip(*(line["bbox"] for line in lines))
+        result.append((min(x0), min(y0), max(x1), max(y1), text, block.get("number"), 0))
+    return result
+
+
 def extract_pdf(data):
     import pymupdf
 
@@ -80,10 +101,18 @@ def extract_pdf(data):
                     table_boxes.append(bbox)
                     page_items.append((*bbox, "table", md, {"page": n, "bbox": bbox}))
             try:
-                blocks = page.get_text("blocks", sort=True)
+                blocks = _text_blocks(page, table_boxes)
             except Exception:
-                gaps.append(f"第 {n} 页文字层提取失败，请核对原件")
                 blocks = ()
+                if table_boxes:
+                    try:
+                        blocks = page.get_text("blocks", sort=True)
+                    except Exception:
+                        pass
+                if blocks:
+                    gaps.append(f"第 {n} 页未能区分表格与表注，请核对重复数字")
+                else:
+                    gaps.append(f"第 {n} 页文字层提取失败，请核对原件")
             for b in blocks:
                 if b[6] != 0 or not b[4].strip():
                     continue

@@ -80,7 +80,10 @@ class TableTests(unittest.TestCase):
             archive.writestr("ppt/slides/slide1.xml", """
                 <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
                     xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
-                <p:spTree><p:graphicFrame><a:tbl><a:tr>
+                <p:spTree><p:sp><p:nvSpPr><p:nvPr><p:ph type="title"/></p:nvPr></p:nvSpPr>
+                <p:txBody><a:p><a:r><a:t>合成标题</a:t></a:r><a:br/>
+                <a:r><a:t>仅覆盖北区</a:t></a:r></a:p></p:txBody></p:sp>
+                <p:graphicFrame><a:tbl><a:tr>
                 <a:tc><a:p><a:r><a:t>不含退货</a:t></a:r></a:p></a:tc>
                 </a:tr></a:tbl></p:graphicFrame></p:spTree></p:sld>""")
             archive.writestr("ppt/slides/_rels/slide1.xml.rels", """
@@ -88,7 +91,8 @@ class TableTests(unittest.TestCase):
                 <Relationship Type="notesSlide" Target="../notesSlides/notesSlide1.xml" /></Relationships>""")
             archive.writestr("ppt/notesSlides/notesSlide1.xml", "<broken>")
         parts, gaps = intake._extract_pptx_parts(output.getvalue())
-        self.assertEqual(parts[1]["text"], "不含退货")
+        self.assertEqual(parts[1]["text"], "仅覆盖北区")
+        self.assertEqual(parts[2]["text"], "不含退货")
         self.assertIn("第 1 页演讲备注解析失败", gaps)
 
 
@@ -100,6 +104,46 @@ class NewMaterials(unittest.TestCase):
         self.vault, self.inbox, self.policy = (root / name for name in ("vault", "inbox", "policy"))
         self.vault.mkdir()
         self.inbox.mkdir()
+
+    def test_pdf_shared_block_does_not_repeat_the_observation_or_drop_the_footnote(self):
+        import pymupdf
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=500, height=300)
+            for x in (35, 230, 435):
+                page.draw_line((x, 28), (x, 73))
+            for y in (28, 49, 73):
+                page.draw_line((35, y), (435, y))
+            for x, y, text in ((40, 42, "Plant A measures"), (235, 42, "Failure ratio"),
+                               (40, 68, "H1"), (235, 68, "9.7%"), (235, 78, "Denominator excludes cleared lots.")):
+                page.insert_text((x, y), text)
+            (self.inbox / "表注.pdf").write_bytes(doc.tobytes())
+        entry, = intake.scan(self.vault, self.inbox)["added"]
+        folder, evidence = presentation.evidence_for(self.vault, entry["sha256"])
+        self.assertEqual([part["kind"] for part in evidence["parts"]], ["table", "paragraph"])
+        text = (folder / "固定原文.md").read_text()
+        self.assertEqual(text.count("9.7%"), 1)
+        self.assertEqual(text.count("Denominator excludes cleared lots."), 1)
+
+    def test_pptx_numeric_sample_is_preserved_and_slide_number_ignored(self):
+        output = BytesIO()
+        with ZipFile(output, "w") as archive:
+            archive.writestr("ppt/slides/slide1.xml", "<root/>")
+            archive.writestr("ppt/slides/_rels/slide1.xml.rels", """
+                <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+                <Relationship Type="notesSlide" Target="../notesSlides/notesSlide1.xml" /></Relationships>""")
+            archive.writestr("ppt/notesSlides/notesSlide1.xml", """
+                <p:notes xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                         xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+                <p:spTree><p:sp><p:txBody><a:p><a:r><a:t>有效样本</a:t></a:r></a:p>
+                <a:p><a:r><a:t>759</a:t></a:r></a:p></p:txBody></p:sp>
+                <p:sp><p:nvSpPr><p:nvPr><p:ph type="sldNum"/></p:nvPr></p:nvSpPr>
+                <p:txBody><a:p><a:r><a:t>999</a:t></a:r></a:p></p:txBody></p:sp></p:spTree></p:notes>""")
+        (self.inbox / "带备注.pptx").write_bytes(output.getvalue())
+        entry, = intake.scan(self.vault, self.inbox)["added"]
+        folder, _ = presentation.evidence_for(self.vault, entry["sha256"])
+        text = (folder / "固定原文.md").read_text()
+        self.assertIn("有效样本\n759", text)
+        self.assertNotIn("\n999", text)
 
     def test_actual_pdf_blank_page_points_back_to_the_original(self):
         import pymupdf

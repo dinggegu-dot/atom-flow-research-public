@@ -153,16 +153,17 @@ def _extract_pptx_parts(data):
                     joined = "\n".join(paras)
                     block_seq += 1
                     if ph_type in {"title", "ctrtitle"}:
+                        first, _, rest = joined.partition("\n")
                         slide_parts.append(dict(
                             kind="heading",
-                            text=f"## 第 {slide_idx} 页：{joined.splitlines()[0]}",
+                            text=f"## 第 {slide_idx} 页：{first}",
                             locator={"slide": slide_idx, "block": block_seq},
                         ))
-                        if len(paras) > 1:
+                        if rest:
                             block_seq += 1
                             slide_parts.append(dict(
                                 kind="paragraph",
-                                text="\n".join(paras[1:]),
+                                text=rest,
                                 locator={"slide": slide_idx, "block": block_seq},
                             ))
                     else:
@@ -220,7 +221,7 @@ def _extract_pptx_parts(data):
                             continue
                         for p in sp.findall(".//p:txBody/a:p", _PPTX_NS):
                             txt = _pptx_paragraph_text(p)
-                            if txt and not re.fullmatch(r"\d+", txt):
+                            if txt:
                                 note_lines.append(txt)
                     if note_lines:
                         block_seq += 1
