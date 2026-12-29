@@ -269,6 +269,8 @@ class SignedSourceTests(unittest.TestCase):
             ({"headline": "两条线已经正式投产"}, "viewpoint_headline_mismatch"),
             ({"headline": "甲厂两条线均已开始试点"}, "viewpoint_headline_mismatch"),
             ({"headline": "预计两条线试点"}, "viewpoint_headline_mismatch"),
+            ({"headline": "预计2026年6月仅二号线开始试点"}, "viewpoint_headline_mismatch"),
+            ({"headline": "预计１号线与２号生产线同时试点"}, "viewpoint_headline_mismatch"),
             ({"headline": "计划三条生产线开始试点"}, "viewpoint_headline_mismatch"),
             ({"headline": "一号线已开始试点"}, "viewpoint_headline_mismatch"),
             ({"headline": "甲厂已于2026年6月交付"}, "viewpoint_headline_mismatch"),
@@ -296,7 +298,13 @@ class SignedSourceTests(unittest.TestCase):
                     self.assertEqual(knowledge._validated_event_with_reason(entry, self.pointers, {})[1], error)
 
     def test_curator_rejects_a_completed_headline_even_if_review_approves(self):
-        self.link["headline"] = "甲厂两条线已于2025年6月正式投产"
+        self._reject_headline("甲厂两条线已于2025年6月正式投产")
+
+    def test_curator_rejects_substituting_a_different_line_at_the_same_stage(self):
+        self._reject_headline("虚构实验室预计2026年6月仅二号线开始试点。")
+
+    def _reject_headline(self, headline):
+        self.link["headline"] = headline
 
         def reply(_instructions, payload, schema):
             if schema == curator.CURATOR_TURN_SCHEMA:
@@ -312,8 +320,13 @@ class SignedSourceTests(unittest.TestCase):
     def test_allowed_shorter_headlines_and_same_metric_opposite_direction(self):
         signed = next(iter(self.vps.values()))
         for headline in ("一号线预计2026年试点", "2026年6月试点，尚未正式投产", "一号线能否投产仍待核",
+                         "１号生产线预计试点，不含二号线", "1号线预计试点，与2号线无关",
                          "一号线预计试点，不意味着全线投产"):
             self.assertIsNone(quality.display_mismatch({"headline": headline}, signed))
+        later = {**signed, "judgment": "仅十一号生产线预计试点，不涉及二十号线。"}
+        self.assertIsNone(quality.display_mismatch({"headline": "11号线预计试点"}, later))
+        self.assertEqual(quality.display_mismatch({"headline": "20号线预计试点"}, later),
+                         "viewpoint_headline_mismatch")
         subset = {**signed, "kind": "reported_fact", "judgment": "仅甲厂一号线试验组的5台设备逐台完成首轮试点。"}
         self.assertIsNone(quality.display_mismatch({"headline": "甲厂一号线试验组5台设备全部完成首轮试点"}, subset))
         self.assertEqual(quality.display_mismatch({"headline": "甲厂全厂设备全部完成首轮试点"}, subset),

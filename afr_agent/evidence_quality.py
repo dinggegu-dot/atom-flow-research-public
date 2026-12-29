@@ -221,6 +221,25 @@ _ALL_ITEMS = re.compile(r"全部|所有|全面|均已|都已")
 _GROUP = re.compile(r"(?:[一二三四五六七八九十\d]+号(?:生产|产)?线|试验组|实验组|样本组|\d+\s*(?:台|套|家|组|个))")
 _EXCLUDED = re.compile(r"(?:不代表|并非|不意味着|不等于|未覆盖|不含|不涉及|尚未|能否|是否)\s*$")
 _PENDING = re.compile(r"预计|可能|或将|尚未|计划|拟于|有望|预期|若|假如|能否|待核|仍需|不等于|并非|未能")
+_LINE = re.compile(r"(?<![〇零一二三四五六七八九十百\d])([〇零一二三四五六七八九十\d]{1,3})\s*号\s*(?:生产|产)?线")
+_DIGITS = str.maketrans("〇零一二三四五六七八九", "00123456789")
+
+
+def _named_lines(text):
+    """只比较明确指明的生产线编号。排除对象不构成对该对象的正面陈述。"""
+    lines = set()
+    for match in _LINE.finditer(text.translate(_ASCII)):
+        before, after = text[:match.start()], text[match.end():].lstrip()
+        if (_EXCLUDED.search(before) or after.startswith(("无关", "除外", "不在范围", "未纳入"))
+                or re.search(r"(?:排除|不包括|除去)\s*$", before)):
+            continue
+        number = match[1].translate(_DIGITS)
+        if re.fullmatch(r"\d?十\d?", number):
+            tens, ones = number.split("十")
+            number = (tens or "1") + (ones or "0")
+        if number.isdecimal():
+            lines.add(int(number))
+    return lines
 
 
 def _dates(text):
@@ -266,6 +285,9 @@ def _wider_scope(judgment, headline):
     """预计与否不能改变样本范围。组内的「全部」也不必然指整个厂区。"""
     if not _LIMITED.search(judgment):
         return False
+    lines = _named_lines(judgment)
+    if lines and _named_lines(headline) - lines:
+        return True
     for pattern in (_WIDE_SCOPE, _ALL_ITEMS):
         for match in pattern.finditer(headline):
             if _EXCLUDED.search(headline[:match.start()]) or match[0] in judgment:
