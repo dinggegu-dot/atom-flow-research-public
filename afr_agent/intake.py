@@ -244,8 +244,11 @@ def initial_files(evidence, original):
     suffix = evidence["suffix"]
     parts = evidence["parts"]
     gaps = evidence["gaps"]
-    text = [f"# {plain(evidence['title'])}", f"[[{relative}/原件{suffix}|打开原件]]",
-            "读取范围　" + "、".join(map(plain, gaps)) if gaps else "已提取可读文字"]
+    notices = [plain(item) + material_quality.page_link(evidence, relative, item) for item in gaps]
+    coverage = "读取范围　" + "、".join(notices) if notices else "已提取可读文字"
+    if evidence.get("pdf_page_links") == 1 and notices:
+        coverage = "读取范围\n\n" + "\n".join(f"- {item}" for item in notices)
+    text = [f"# {plain(evidence['title'])}", f"[[{relative}/原件{suffix}|打开原件]]", coverage]
     for i, unit in enumerate(parts, 1):
         page = unit["locator"].get("page")
         line = f"[[{relative}/原件.pdf#page={page}|原件第 {page} 页]]" if page and suffix == ".pdf" else ""
@@ -269,6 +272,8 @@ def publish_first(conn, vault, path, data, sha, legacy, receipt, moved, *, previ
         relative = locations.archive_folder(domain, f"{safe_name(title)} · {sha[:16]}")
         evidence = dict(version=1, sha256=sha, title=title, source_id=source_id, snapshot_id=snapshot_id,
                         gaps=gaps, parts=parts, folder=relative, suffix=path.suffix.lower())
+        if evidence["suffix"] == ".pdf" and material_quality.warnings(evidence):
+            evidence["pdf_page_links"] = 1
     target = inside(vault, relative)
     target.parent.mkdir(parents=True, exist_ok=True)
     outputs = initial_files(evidence, data)

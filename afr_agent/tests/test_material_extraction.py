@@ -169,8 +169,15 @@ class NewMaterials(unittest.TestCase):
             doc.new_page()
             doc.new_page().insert_text((30, 45), "Third page 9%")
             (self.inbox / "三页.pdf").write_bytes(doc.tobytes())
-        added, = intake.scan(self.vault, self.inbox)["added"]
+        added, = intake.scan(self.vault, self.inbox, previews=True)["added"]
         folder, evidence = presentation.evidence_for(self.vault, added["sha256"])
+        for name in ("固定原文.md", "快速预览.md"):
+            self.assertIn("原件.pdf#page=2|核对第 2 页]]", (folder / name).read_text())
+        old = dict(evidence)
+        old.pop("pdf_page_links")
+        restored = intake.initial_files(old, b"")["固定原文.md"].decode()
+        self.assertNotIn("#page=2", restored)
+        self.assertIn("读取范围　第 2 页需要 OCR、仅提取 PDF 文字", restored)
         self.assertEqual([p["locator"]["page"] for p in evidence["parts"]], [1, 3])
         self.assertIn("原件.pdf#page=3", (folder / "固定原文.md").read_text())
         report = progress.summary(self.vault, attention=True)

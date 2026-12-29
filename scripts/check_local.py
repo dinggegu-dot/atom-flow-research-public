@@ -58,7 +58,7 @@ def _vault(root, env, script, topics, events):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live", action="store_true", help="增加实际监听与等待，使用模拟的模型回执")
+    parser.add_argument("--live", action="store_true", help="增加六种格式与持续监听的验收，模型回执由测试模拟，需 python-pptx 构建样例")
     parser.add_argument("--history", help="追加检查指定 Git 提交区间的内容和提交说明")
     args = parser.parse_args()
     if sys.version_info < (3, 11):
@@ -70,6 +70,9 @@ def main():
         _run(root, env, "-m", "unittest", "discover", "-s", "afr_agent/tests", "-p", "test_*.py")
         _vault(root, env, "make_synthetic_vault", 5, 6)
         if args.live:
+            quality = _run(root, env, "scripts/check_materials.py", report=True)["current"]
+            count = sum(len(values) for values in quality["results"].values())
+            print(f"check_materials 通过，{quality['collected']} 种格式，{count} 项已知样例。", flush=True)
             _vault(root, env, "verify_live_watch", 4, 5)
     # 公开仓检查单独运行，保留维护者显式配置的本机隐私规则。
     command = [sys.executable, "-B", "scripts/check_repository.py"]

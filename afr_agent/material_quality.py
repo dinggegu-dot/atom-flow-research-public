@@ -27,6 +27,17 @@ def warnings(evidence):
     return [str(message) for message in evidence.get("gaps", ()) if str(message) not in COVERAGE_NOTES]
 
 
+def page_link(evidence, folder, notice):
+    """页码仅取自解析器的定位信息。旧回执不带标记，恢复时保持原文的字节身份。"""
+    if evidence.get("suffix") != ".pdf" or evidence.get("pdf_page_links") != 1:
+        return ""
+    hit = _LOCATION.match(notice)
+    if not hit or int(hit[1]) <= 0:
+        return ""
+    page = int(hit[1])
+    return f" · [[{folder}/原件.pdf#page={page}|核对第 {page} 页]]"
+
+
 def reading_limits(evidence):
     """只携带有界页码和范围提示，不能把旧解析器日志或本机路径拼入模型输入。"""
     issues = warnings(evidence)

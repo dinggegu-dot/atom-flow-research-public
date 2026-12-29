@@ -574,7 +574,7 @@ def _preview_bytes(rel_folder, fallback_title, evidence):
     if notices:
         lines.extend(["", f"## 需要核对的内容（{len(notices)} 项）", ""])
         for notice in notices[:8]:
-            lines.append(f"- {plain(notice)}")
+            lines.append(f"- {plain(notice)}" + material_quality.page_link(evidence, rel_folder, notice))
         if len(notices) > 8:
             lines.append(f"- [[{rel_folder}/固定原文.md|查看全部读取缺口]]")
     if matched_sector or companies:

@@ -128,9 +128,11 @@ def run(source, inputs):
             fixed = (folder / "固定原文.md").read_text()
             results[suffix] = {
                 "原件逐字节一致": (folder / f"原件.{suffix}").read_bytes() == data,
-                "段号与锚点一一对应": bool(evidence["parts"]) and
+                "段号与锚点一一对应": (
+                    bool(evidence["parts"]) and
                     [int(n) for n in re.findall(r"^\^e(\d+)\s*$", fixed, re.MULTILINE)] ==
-                    list(range(1, len(evidence["parts"]) + 1)),
+                    list(range(1, len(evidence["parts"]) + 1))
+                ),
                 **checks(suffix, evidence, fixed),
             }
         return {"collected": status["collected"], "results": results,
