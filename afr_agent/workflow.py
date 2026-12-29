@@ -1438,7 +1438,9 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
         if observed.get("preview_due") is not None:
             wake = min(wake, observed["preview_due"])
         result.update(status(vault, connection=db, compact=compact))
-        if incremental:
+        # 无新扫描且入队身份不变时，本轮资料和上一轮完全相同。调度仍读取本轮绑定和许可。
+        retained = inventory is not None and observed is inventory.observed and revision == inventory.revision
+        if incremental and not retained:
             queued = ({sha for sha, in db.execute("SELECT sha256 FROM workflow")} if compact
                       else {row["sha256"] for row in result["articles"]})
         external_write = db.execute("PRAGMA data_version").fetchone()[0] != generation
@@ -1450,11 +1452,15 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
         return result
     if incremental:
         # 只有入队事务已提交后才复用本轮文件列表，中断重启会从原件重新核对。
-        if (scan_inputs == watch_inventory.context(vault, policy, legacy_db)
-                and watch_inventory.admission_intact(vault, revision, binding, observed["confirmed"], historical)):
-            jobs.inventory = watch_inventory.Inventory.capture(
-                options, binding, scan_inputs, databases, revision, observed, collected, inventory, queued,
-            )
+        if scan_inputs == watch_inventory.context(vault, policy, legacy_db):
+            if retained and watch_inventory.admission_intact(vault, revision):
+                inventory.databases = databases
+                jobs.inventory = inventory
+            elif not retained and watch_inventory.admission_intact(
+                    vault, revision, binding, observed["confirmed"], historical):
+                jobs.inventory = watch_inventory.Inventory.capture(
+                    options, binding, scan_inputs, databases, revision, observed, collected, inventory, queued,
+                )
         if not jobs.pending_paths:
             jobs._settle_at = observed.get("settle_at")
         if jobs.inventory is None:

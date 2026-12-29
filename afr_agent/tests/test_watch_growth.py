@@ -167,6 +167,28 @@ class LiveInventoryTests(unittest.TestCase):
             self.assertEqual(len(self.cycle()["articles"]), 13)
             self.assertLessEqual(initial.call_count, 2)
 
+    def test_unchanged_inventory_rechecks_admission_after_external_restore(self):
+        for i in range(12):
+            self.add(i)
+        self.cycle(compact=True)
+        prior = self.jobs.inventory
+        self.cycle(compact=True)
+        self.assertIs(self.jobs.inventory, prior)
+        self.jobs.idle = None
+        normal = workflow.status
+
+        def replace_one(vault, **options):
+            result = normal(vault, **options)
+            with closing(workflow.database(vault)) as peer, peer:
+                peer.execute("DELETE FROM workflow WHERE rowid=1")
+            return result
+
+        with patch.object(workflow, "status", side_effect=replace_one):
+            self.cycle(compact=True)
+        self.assertIsNone(self.jobs.inventory)
+        self.assertIsNone(self.jobs.idle)
+        self.assertEqual(self.cycle(compact=True)["article_totals"]["total"], 12)
+
     def test_admission_migration_releases_write_lock_and_rollbacks_do_not_invalidate(self):
         with closing(workflow.database(self.vault)) as db:
             self.assertFalse(db.in_transaction)
