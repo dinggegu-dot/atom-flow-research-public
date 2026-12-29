@@ -40,6 +40,26 @@ class ConsolidationSafetyTests(unittest.TestCase):
         self.assertEqual(self.ledger.read_bytes(), saved)
         self.assertEqual(before, {p: p.read_bytes() for p in (self.vault / knowledge.ROOT).rglob("*") if p.is_file()})
 
+    def test_historical_collision_stops_before_saving_a_plan_or_touching_notes(self):
+        topic, = self.state["topics"].values()
+        seed = topic["events"][0]
+        topic["events"] = [{**seed, "claim": f"产量同比{sign}8%"} for sign in ("+", "-")]
+        knowledge._save(self.ledger, self.state)
+        self.note.write_bytes(self.note.read_bytes() + "手写补充，待复核方向。".encode())
+        before = {p: p.read_bytes() for p in (self.ledger, self.note, self.board)}
+        with self.assertRaisesRegex(knowledge.RequestError, "conflicting_event_identity"):
+            self.migrate()
+        self.assertEqual(before, {p: p.read_bytes() for p in before})
+        self.assertFalse(self.target.exists())
+
+    def test_legacy_support_preserves_missing_fields_without_inventing_a_pointer(self):
+        topic, = self.state["topics"].values()
+        seed = topic["events"][0]
+        old = {"quote": "甲组"}
+        events = [{**seed, "evidence_links": [old]}, {**seed, "evidence_links": [old, {"quote": "乙组"}]}]
+        merged, = consolidate._dedupe_events(events)
+        self.assertEqual(merged["evidence_links"], [old, {"quote": "乙组"}])
+
     def test_valid_canvas_edits_block_the_whole_move_with_links_in_place(self):
         canvas = json.loads(self.board.read_bytes())
         card = next(node for node in canvas["nodes"] if node["type"] == "text")

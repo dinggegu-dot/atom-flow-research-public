@@ -101,10 +101,19 @@ def _referenced_old_paths(vault, candidates, *, previous=None, moves=None):
     return sorted(blocked)
 
 
+def _link_identity(link):
+    required = {"sha256", "topic_id", "evidence_number", "quote", "origin"}
+    if not isinstance(link, dict) or not required <= link.keys():
+        # 旧格式可能不含完整的签发指针。逐字相同才能去重，不能猜测缺失来源。
+        return ("legacy", semantic.fingerprint(link))
+    return knowledge._evidence_identity(link), link.get("relation")
+
+
 def _dedupe_events(raw_events):
     """按事件 ID 与核心语义指针去重合并事件，保留全部原 ID、出处与证据链。"""
     by_id = {}
     by_sig = {}
+    signatures = {}
     aliases = {}
     ordered = sorted(
         raw_events,
@@ -125,6 +134,9 @@ def _dedupe_events(raw_events):
             ev.get("stage", ""), ev.get("kind", ""), ev.get("date", ""),
             knowledge.fact_key(ev.get("claim", "")), knowledge.fact_key(ev.get("quote", "")),
         )
+        # 旧 ID 去掉过数字符号，不能据此吞掉相反的结论。预检失败时原账本和手写区尚未写入。
+        if not eid or signatures.setdefault(eid, sig) != sig:
+            raise RequestError("conflicting_event_identity")
         existing_id = None
         if eid in by_id:
             existing_id = eid
@@ -138,16 +150,10 @@ def _dedupe_events(raw_events):
             if ev.get("extension_label") and not prev.get("extension_label"):
                 prev["extension_label"] = ev["extension_label"]
             if ev.get("evidence_links"):
-                seen_links = {
-                    (knowledge._evidence_identity(l), l.get("relation"))
-                    for l in (prev.get("evidence_links") or ())
-                    if isinstance(l, dict)
-                }
+                seen_links = {_link_identity(link) for link in (prev.get("evidence_links") or ())}
                 merged_links = list(prev.get("evidence_links") or ())
                 for lnk in ev["evidence_links"]:
-                    if not isinstance(lnk, dict):
-                        continue
-                    key = (knowledge._evidence_identity(lnk), lnk.get("relation"))
+                    key = _link_identity(lnk)
                     if key not in seen_links:
                         seen_links.add(key)
                         merged_links.append(lnk)
