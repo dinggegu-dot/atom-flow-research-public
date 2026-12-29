@@ -627,7 +627,7 @@ def _validated_event(event, pointers, prior_events):
     return validated
 
 
-def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=None):
+def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=None, *, aliases=None):
     """逐条校验并精准隔离单条坏事件及其失效依赖，避免单条格式失误拖垮整条主题。"""
     issues = []
     seen_refs = set()
@@ -644,7 +644,7 @@ def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=N
     available = set(permitted).union(usable_refs)
 
     candidates = []
-    seen_ids = set()
+    seen_ids = {}
     used_refs = set()
     for index, raw in enumerate(raw_events, 1):
         if isinstance(raw, dict):
@@ -655,10 +655,17 @@ def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=N
         if validated is None:
             issues.append({"event_index": index, "reason": reason})
             continue
-        if validated["id"] in seen_ids:
-            issues.append({"event_index": index, "reason": "duplicate_event_id"})
-            continue
-        seen_ids.add(validated["id"])
+        previous = seen_ids.get(validated["id"])
+        if previous is not None:
+            # 同一签发主张可引用同一段的不同句子。关系和指向仍须一致，
+            # 两条都完成来源与依赖校验后再合并，保留第二条 ref 的解析能力。
+            fields = ("independence", "related_event", "supersedes")
+            if (event_signature(previous) != event_signature(validated)
+                    or previous.get("relation", "新增") != validated.get("relation", "新增")
+                    or any(previous.get(k, "") != validated.get(k, "") for k in fields)):
+                issues.append({"event_index": index, "reason": "duplicate_event_id"})
+                continue
+        seen_ids[validated["id"]] = validated
         if validated.get("ref"):
             used_refs.add(validated["ref"])
         candidates.append((index, validated))
@@ -734,13 +741,22 @@ def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=N
                     visited.add(current)
             if not cyclic:
                 resolved = []
+                positions = {}
                 for index, event in kept:
                     event = dict(event)
                     reference = event.get("related_event") or event["supersedes"]
                     if reference:
                         target = lookup[reference]
                         event["related_event" if event.get("related_event") else "supersedes"] = target["id"]
-                    resolved.append((index, event))
+                    if event["id"] in positions:
+                        pos = positions[event["id"]]
+                        previous_index, prior = resolved[pos]
+                        resolved[pos] = previous_index, preserve_quotes(prior, event)
+                        if aliases is not None:
+                            aliases[index] = previous_index
+                    else:
+                        positions[event["id"]] = len(resolved)
+                        resolved.append((index, event))
                 return resolved, issues
             candidates = []
             for index, event in kept:
@@ -829,8 +845,9 @@ def _inspect_topic_updates(result, pointers, known, catalog, new_sources, *, rev
             diagnostics.append({"topic_index": topic_index, "reason": "existing_topic_label_mismatch"})
             continue
         permitted = {event["id"]: event for event in catalog.get(identifier, {}).get("recent_events", ())}
+        aliases = {}
         resolved, event_issues = _related_events_isolated(
-            topic["events"], pointers, permitted, new_sources if prior else None,
+            topic["events"], pointers, permitted, new_sources if prior else None, aliases=aliases,
         )
         for issue in event_issues:
             diagnostics.append({"topic_index": topic_index, **issue})
@@ -844,6 +861,7 @@ def _inspect_topic_updates(result, pointers, known, catalog, new_sources, *, rev
             diagnostics.append({"topic_index": topic_index, "reason": "insufficient_knowledge_evidence"})
             continue
         index_map = {orig_index: new_index for new_index, (orig_index, _) in enumerate(resolved, 1)}
+        index_map.update((index, index_map[target]) for index, target in aliases.items())
         branches = _remap_reading_branches(topic.get("reading_branches"), index_map)
         if event_issues:
             # 被隔离事件可能是主题概述的唯一依据。有效记录可发布，不用混合文案覆盖旧概述。

@@ -279,6 +279,42 @@ class SignedSourceTests(unittest.TestCase):
             self.assertEqual(quality.display_mismatch({field: "故障率同比上升8%"}, {**signed, "judgment": "故障率同比下降8%"}),
                              f"viewpoint_{field}_mismatch")
 
+    def test_two_verified_quotes_from_one_passage_survive_curator_publication_and_replay(self):
+        first, second = "样本共900台", "共有900台在保设备"
+        inbox = self.vault.parent / "inbox"
+        (inbox / "合成引句.md").write_text(f"{first}，复核时{second}。")
+        sha = intake.scan(self.vault, inbox)["added"][0]["sha256"]
+        self.policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": [sha]}))
+        group = card(first, first)
+        group["viewpoints"][0]["evidence"].append({"number": 1, "quote": second})
+        with patch.object(semantic.codex, "run_structured",
+                          side_effect=[{"groups": [group]}, {"passed": True, "issues": []}]):
+            semantic.process(self.vault, sha, self.policy, preserve_original=True)
+        _, vps, _, _ = curator._build_source_manifest(self.vault, [sha])
+        vid, = vps
+        links = [{**self.link, "quote": quote, "viewpoint_id": vid, "kind": "事实"} for quote in (first, second)]
+
+        def reply(_instructions, payload, schema):
+            if schema == curator.CURATOR_TURN_SCHEMA:
+                return {"action": "commit", "tool_calls": [], "updates": [{**self.topic, "links": links}]}
+            self.assertFalse(payload.get("draft_validation_issues"))
+            return {"approved_topic_numbers": [1], "dropped_topic_numbers": [], "patched_topics": [],
+                    "added_topics": []}
+
+        result = curator.run(self.vault, [sha], self.policy, reply)
+        self.assertEqual((result["added_events"], result["deferred_topics"]), (1, 0))
+        ledger = self.vault / knowledge.STATE / "ledger.json"
+        topics = knowledge._state(ledger)["topics"]
+        tid, = topics
+        record, = topics[tid]["events"]
+        self.assertEqual(record["quote"], first)
+        self.assertEqual([q["quote"] for q in record["additional_quotes"]], [second])
+        self.assertNotIn("evidence_links", record)
+        path, _ = knowledge._topic_paths(tid, knowledge._topic_path_map(topics))
+        self.assertIn(second, (self.vault / path).read_text())
+        curator.run(self.vault, [sha], self.policy, lambda *_: self.fail("重放不应调用模型"))
+        self.assertEqual(knowledge._state(ledger)["topics"], topics)
+
     def test_numbered_second_long_quote_can_be_inherited_without_clipping_units(self):
         first = "本次抽检采用统一的分母。"
         focus = "合成试验组故障率同比为−8.5%。"
