@@ -120,6 +120,15 @@ def _extract(path, data, sha):
         # 新文档定位由固定原件和原序确定，崩溃后的重新提取应产生相同引用。
         for number, element in enumerate(rep["elements"], 1):
             element["id"] = f"{sha}:e{number}"
+            if element["type"] == "table":
+                spans = [
+                    dict(row=cell["row"] + 1, column=cell["column"] + 1,
+                         rowspan=cell["row_span"], colspan=cell["column_span"])
+                    for cell in element["structured_payload"]["cells"]
+                    if cell["row_span"] > 1 or cell["column_span"] > 1
+                ]
+                if spans:
+                    element["locator"]["spans"] = spans
         return _representation_parts(rep)
     parts, gaps = [], []
     if path.suffix.lower() == ".pdf":

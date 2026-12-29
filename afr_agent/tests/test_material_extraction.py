@@ -169,6 +169,36 @@ class NewMaterials(unittest.TestCase):
         self.assertEqual(report["intake"]["ocr_pages"], 1)
         self.assertEqual(report["attention"]["materials"]["items"][0]["ocr_pages"], [2])
 
+    def test_docx_ragged_and_merged_cells_preserve_real_grid_and_totals(self):
+        from docx import Document
+        from docx.oxml import OxmlElement
+        from docx.oxml.ns import qn
+        doc = Document()
+
+        def table(rows):
+            item = doc.add_table(rows=len(rows), cols=len(rows[0]))
+            for tr, values in zip(item.rows, rows):
+                for cell, value in zip(tr.cells, values):
+                    cell.text = value
+            return item
+
+        merged = table([["批次", "退款率", "备注"], ["甲批", "", "包括第一批"], ["乙批", "", "包括第二批"]])
+        merged.cell(1, 1).merge(merged.cell(2, 1)).text = "两批合计9.7%"
+        ragged = table([["一期口径", "二期口径", "三期口径"], ["", "23.5%", "38.7%"]])
+        tr = ragged.rows[1]._tr
+        tr.remove(tr.tc_lst[0])
+        before = OxmlElement("w:gridBefore")
+        before.set(qn("w:val"), "1")
+        tr.get_or_add_trPr().append(before)
+        doc.save(self.inbox / "合成.docx")
+        entry, = intake.scan(self.vault, self.inbox)["added"]
+        _, evidence = presentation.evidence_for(self.vault, entry["sha256"])
+        first, second = evidence["parts"]
+        self.assertEqual(first["text"].count("9.7%"), 1)
+        self.assertEqual(first["locator"]["spans"], [{"row": 2, "column": 2, "rowspan": 2, "colspan": 1}])
+        self.assertIn("|  | 23.5% | 38.7% |", second["text"])
+        self.assertEqual(evidence["gaps"], [])
+
     def test_chinese_encodings_and_bad_bytes_are_not_silent(self):
         for suffix, encoding in (("txt", "gb18030"), ("md", "utf-16"), ("html", "gb18030")):
             path = self.inbox / f"编码.{suffix}"
