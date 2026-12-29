@@ -139,7 +139,7 @@ def _create_schema(db):
     db.execute("CREATE INDEX IF NOT EXISTS workflow_events_timeline ON workflow_events(scope,kind,at)")
 
 
-def status(vault, *, connection=None):
+def status(vault, *, connection=None, compact=False):
     """完整状态沿用现有字段。查看空库或旧库时不创建数据库或迁移表。"""
     # 监听线程在自己的事务提交后直接读同一连接，避免与后台线程关闭 WAL 的时点竞争。
     context = (contextlib.nullcontext(connection) if connection is not None
@@ -148,21 +148,32 @@ def status(vault, *, connection=None):
         tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} if db else set()
         if "workflow" not in tables:
             return {"articles": [], "cross_article_review": None, "knowledge_summary": None}
-        articles = [
-            dict(row) for row in db.execute(
+        if compact:
+            # 常驻进程只需要数量。完整详情仍由 status 按需查询，不在每轮构造所有文章和待办。
+            errors = Counter()
+            total = ready = 0
+            for phase, error, count in db.execute("SELECT phase,error,count(*) FROM workflow GROUP BY phase,error"):
+                total += count
+                if phase == "ready":
+                    ready += count
+                if error:
+                    errors[error] += count
+            report = {"article_totals": dict(total=total, ready=ready, article_errors=dict(errors))}
+        else:
+            report = {"articles": [dict(row) for row in db.execute(
                 "SELECT sha256,folder,admitted,phase,error,attempts,next_at,question_count,deferred "
                 "FROM workflow ORDER BY admitted, rowid"
-            )
-        ]
+            )]}
         columns = "state,error,attempts,result"
         review = (db.execute(f"SELECT {columns} FROM cross_article_review ORDER BY rowid DESC LIMIT 1").fetchone()
                   if "cross_article_review" in tables else None)
         knowledge = (db.execute(f"SELECT {columns} FROM knowledge_batches ORDER BY rowid DESC LIMIT 1").fetchone()
                      if "knowledge_batches" in tables else None)
-    mapping = locations.load(vault)
-    for row in articles:
-        row["folder"] = locations.resolve(row["folder"], mapping)
-        row["deferred"] = json.loads(row["deferred"]) if row["deferred"] is not None else []
+    if not compact:
+        mapping = locations.load(vault)
+        for row in report["articles"]:
+            row["folder"] = locations.resolve(row["folder"], mapping)
+            row["deferred"] = json.loads(row["deferred"]) if row["deferred"] is not None else []
 
     def details(row):
         if row is None:
@@ -171,7 +182,7 @@ def status(vault, *, connection=None):
         value["result"] = json.loads(value["result"]) if value["result"] else None
         return value
 
-    return {"articles": articles, "cross_article_review": details(review), "knowledge_summary": details(knowledge)}
+    return {**report, "cross_article_review": details(review), "knowledge_summary": details(knowledge)}
 
 
 def process_article(vault, identifier, approvals, *, preserve_original, runtime_config=None):
@@ -953,6 +964,13 @@ class WatchJobs:
         allowed = semantic.approved_versions(approvals, destination=config.required_destinations(runtime.ARTICLE_ROLES))
         now = time.time()
         self._next_retry = self.breaker.next_wakeup(now=now)
+        if not allowed and not running and not attempted:
+            blocked = (*ARTICLE_NEEDS_RETRY, "local_only")
+            placeholders = ",".join("?" for _ in blocked)
+            with db:
+                db.execute(f"UPDATE workflow SET error='local_only' WHERE phase!='ready' "
+                           f"AND (error IS NULL OR error NOT IN ({placeholders}))", blocked)
+            return
         worker_cap = self._effective_article_limit(config)
         rows = db.execute("SELECT * FROM workflow WHERE phase!='ready' ORDER BY admitted,rowid").fetchall()
         local = []
@@ -1189,7 +1207,7 @@ def _next_work(db, jobs, approvals, runtime_config):
                   "(SELECT 1 FROM domain_navigation_verified d WHERE d.sha256=w.sha256) LIMIT 1").fetchone():
         return 0  # 缺失的领域索引可能由用户补回
     due = [jobs._next_retry] if jobs is not None and jobs._next_retry is not None else []
-    for row in db.execute("SELECT next_at,attempts,error FROM workflow WHERE phase!='ready' "
+    for row in db.execute("SELECT next_at,attempts,error FROM workflow WHERE phase!='ready' AND error IS NOT 'local_only' "
                           "UNION ALL SELECT next_at,attempts,error FROM knowledge_batches "
                           "WHERE state IN ('working','pending')"):
         if (row["error"] not in ARTICLE_NEEDS_RETRY and row["error"] != "local_only"
@@ -1208,10 +1226,10 @@ def _next_work(db, jobs, approvals, runtime_config):
 
 def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=False, new_articles=False,
           legacy_db=None, rename_generic=False, jobs=None, runtime_config=None, knowledge_mode="batch",
-          article_workers=None, auto_rebind_device=False, startup_clock=None):
+          article_workers=None, auto_rebind_device=False, startup_clock=None, compact=False):
     holder = jobs if jobs is not None else _last_cycle
     options = (vault, inbox, approvals, settle_seconds, preserve_original, new_articles, legacy_db,
-               rename_generic, runtime_config, knowledge_mode, article_workers, auto_rebind_device)
+               rename_generic, runtime_config, knowledge_mode, article_workers, auto_rebind_device, compact)
     policy = approvals
     inputs = _watch_inputs(vault, policy, legacy_db)
     snapshot = getattr(holder, "idle", None)
@@ -1264,14 +1282,14 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
         check_inbox_identity(inbox, binding)
     except InboxChanged:
         return {"collected": 0, "settling": 0, "renamed": 0, "errors": [], "unsupported": [],
-                **status(vault), "warning": {"code": "inbox_changed", "mode": "local_intake_only"}}
+                **status(vault, compact=compact), "warning": {"code": "inbox_changed", "mode": "local_intake_only"}}
     result = {
         "collected": len(collected["added"]), "settling": collected["settling"], "renamed": collected["renamed"],
         "errors": collected["errors"], "unsupported": collected["unsupported"],
     }
     if warning is not None:
         # 只冻结本地原文。待识别到获准投放目录后，再把仍在其中的版本纳入处理队列。
-        return {**result, **status(vault), "warning": warning}
+        return {**result, **status(vault, compact=compact), "warning": warning}
     if observed.get("previews_pending"):
         result["previews_pending"] = observed["previews_pending"]
     if window is not None:
@@ -1400,7 +1418,10 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
         wake = _next_work(db, jobs, approvals, runtime_config) if not _busy(jobs) else 0
         if observed.get("preview_due") is not None:
             wake = min(wake, observed["preview_due"])
-        result.update(status(vault, connection=db))
+        result.update(status(vault, connection=db, compact=compact))
+        if incremental:
+            queued = ({sha for sha, in db.execute("SELECT sha256 FROM workflow")} if compact
+                      else {row["sha256"] for row in result["articles"]})
         external_write = db.execute("PRAGMA data_version").fetchone()[0] != generation
     databases = watch_inventory.queue_files(vault)
     outputs = _watch_outputs(vault)
@@ -1413,7 +1434,7 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
         if (scan_inputs == watch_inventory.context(vault, policy, legacy_db)
                 and watch_inventory.admission_intact(vault, binding, observed["confirmed"], historical)):
             jobs.inventory = watch_inventory.Inventory.capture(
-                options, binding, scan_inputs, databases, observed, collected, inventory, result["articles"],
+                options, binding, scan_inputs, databases, observed, collected, inventory, queued,
             )
         if not jobs.pending_paths:
             jobs._settle_at = observed.get("settle_at")

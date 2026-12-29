@@ -175,6 +175,25 @@ class WatchBurstTests(unittest.TestCase):
         self.assertEqual((report["collected"], report["total"], report["pending_files"]), (25, 25, 0))
         self.assertEqual(report["article_errors"], {"local_only": 25})
 
+    def test_summary_matches_full_status_after_external_queue_repair(self):
+        from contextlib import closing
+
+        shas = [self.write(f"合成{i}", f"本机版本{i}") for i in range(4)]
+        with workflow.WatchJobs(intake_batch_size=4) as jobs:
+            data = self.tick(jobs, compact=True)
+            self.assertNotIn("articles", data)
+            self.assertEqual(progress.watch_summary(data)["total"], 4)
+            self.tick(jobs, compact=True)
+            with closing(workflow.database(self.vault)) as db, db:
+                db.execute("DELETE FROM workflow WHERE sha256=?", (shas[2],))
+                db.execute("UPDATE workflow SET error='review_requires_human' WHERE sha256=?", (shas[1],))
+                db.execute("UPDATE workflow SET error='requires_ocr' WHERE sha256=?", (shas[0],))
+            fixed = progress.watch_summary(self.tick(jobs, compact=True))
+            self.assertEqual(fixed["total"], 4)
+            self.assertEqual(fixed["article_errors"],
+                             {"local_only": 2, "review_requires_human": 1, "requires_ocr": 1})
+            self.assertEqual(fixed, progress.watch_summary(self.tick(jobs)))
+
     def test_preview_error_keeps_raw_data_and_can_be_retried_after_restart(self):
         self.write("一", "正文")
         with workflow.WatchJobs(intake_batch_size=10) as jobs, \

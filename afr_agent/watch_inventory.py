@@ -143,11 +143,10 @@ class Inventory:
                     unsupported=list(self.unsupported))
 
     @classmethod
-    def capture(cls, options, binding, inputs, databases, observed, collected, previous, articles):
+    def capture(cls, options, binding, inputs, databases, observed, collected, previous, queued):
         if not observed.get("dirs"):
             return None
         # 恢复数据库可能恰好落在本轮入队事务和快照记录之间。只复用仍在队列中的投放。
-        queued = {row["sha256"] for row in articles}
         if any(sha not in queued for _, sha in observed["confirmed"].values()):
             return None
         observed.setdefault("cursor", 0)

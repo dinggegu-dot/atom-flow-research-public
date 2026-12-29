@@ -236,6 +236,7 @@ def main():
                                           preserve_original=not args.interpret,
                                           new_articles=args.new_articles, legacy_db=legacy_db,
                                           rename_generic=args.rename_generic, jobs=jobs, startup_clock=startup_clock,
+                                          compact=args.summary,
                                           runtime_config=cycle_runtime,
                                           knowledge_mode=args.knowledge_mode,
                                           article_workers=article_workers,
@@ -244,8 +245,10 @@ def main():
                         data["knowledge_view_error"] = view_error
                     active = frozenset(row["sha256"] for row in jobs.articles.values()) if jobs else frozenset()
                     # 首页不展示本轮收录计数，归零不需要再刷新同一批文章。
+                    # 两篇互换进度时计数可以完全一致，仍要将变化反映到首页。
+                    revision = workflow.watch_inventory.database_files(vault, "workflow.sqlite") if args.summary else None
                     snapshot = ({k: v for k, v in data.items() if k not in ("collected", "settling", "renamed")},
-                                active)
+                                active, revision)
                     try:
                         if snapshot != dashboard_state or home_cache.changed(vault, active):
                             dashboard.refresh_canvas(

@@ -251,9 +251,12 @@ def watch_summary(data):
     """常驻监听日志只报数量与错误代码。文章明细从 status 按需读取。"""
     rows = data.get("articles", ())
     output = {k: data.get(k, 0) for k in ("collected", "settling", "renamed", "pending_files", "previews_pending")}
-    output.update(total=len(rows), ready=sum(row["phase"] == "ready" for row in rows),
-                  unsupported=len(data.get("unsupported", ())))
-    output["article_errors"] = dict(Counter(row["error"] for row in rows if row["error"]))
+    output["unsupported"] = len(data.get("unsupported", ()))
+    if "article_totals" in data:
+        output.update(data["article_totals"])
+    else:
+        output.update(total=len(rows), ready=sum(row["phase"] == "ready" for row in rows))
+        output["article_errors"] = dict(Counter(row["error"] for row in rows if row["error"]))
     output["errors"] = dict(Counter(row["error"] for row in data.get("errors", ())))
     if data.get("warning"):
         output["warning"] = data["warning"].get("code")
