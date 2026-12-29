@@ -541,16 +541,25 @@ class Afr5UpgradeTests(unittest.TestCase):
                         model="gemini-4-hydrogen", harness="antigravity_cli", effort="medium",
                     )
 
-            real_review = lambda instructions, payload, schema, **kw: codex.StructuredResult(
-                {"approved_topic_numbers": [1], "dropped_topic_numbers": [], "patched_topics": [], "added_topics": []},
-                None, model="gemini-4-neon", harness="antigravity_cli", effort="low",
-            )
-            real_review._afr_runtime_adapter = True
+            reviews = []
 
-            # 保持 propose_runner 为带 _afr_real_antigravity=True 的真实函数分支，仅拦截 AntigravitySession 与 delta review
-            with patch.object(antigravity, "AntigravitySession", _FakeWarmSession), \
-                    patch.object(curator.runtime, "runner_for", side_effect=[antigravity.run_structured, real_review, antigravity.run_structured]):
+            def fake_adapter(instructions, payload, schema, **kwargs):
+                self.assertIn(schema, (curator.DELTA_REVIEW_SCHEMA, curator.ANCHOR_DELTA_REVIEW_SCHEMA))
+                reviews.append(payload["draft"])
+                return codex.StructuredResult(
+                    {"approved_topic_numbers": [1], "dropped_topic_numbers": [], "patched_topics": [], "added_topics": []},
+                    None, model="gemini-4-neon", harness="antigravity_cli", effort="low",
+                )
+
+            # 只模拟适配器特征，不按路由查询次数分发函数，任何调用顺序都不允许落到真实 CLI。
+            fake_adapter._afr_real_antigravity = True
+            fake_adapter._afr_runtime_adapter = True
+            with (patch.object(antigravity, "AntigravitySession", _FakeWarmSession),
+                  patch.object(antigravity, "run_structured", fake_adapter),
+                  patch.dict(os.environ, {"AFR_DISABLE_WARM_SESSION": "0"})):
                 res = curator.run(vault, [sha], policy, runtime_config=cfg)
+            self.assertEqual(len(reviews), 1)
+            self.assertEqual(len(reviews[0]["topics"]), 1)
             self.assertEqual(res["topics"], 1)
             self.assertEqual(len(turns_sent), 2)
             self.assertIn("<TOOL_RESULTS_JSON>", turns_sent[1])
