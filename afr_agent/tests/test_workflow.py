@@ -183,13 +183,16 @@ class WorkflowTests(unittest.TestCase):
             receipt.parent.mkdir(parents=True)
             receipt.write_text("{incomplete json")
             groups = [dict(title="论述", branch="主题", start=1, end=1, summary="概要", argument="论述")]
+            # 好稿可以独立进入知识批次。知识模块保留自己的运行时引用，也要隔离。
             with patch.object(semantic.codex, "run_structured",
-                              side_effect=[{"groups": groups}, {"passed": True, "issues": []}]) as run:
+                              side_effect=[{"groups": groups}, {"passed": True, "issues": []}]) as run, \
+                    patch.object(knowledge, "run", return_value={"topics": 0}) as summarize:
                 state = workflow.cycle(vault, inbox, policy, settle_seconds=0)
             articles = {row["sha256"]: row for row in state["articles"]}
             self.assertEqual(articles[broken_sha]["error"], "invalid_review_receipt")
             self.assertEqual(articles[good_sha]["phase"], "ready")
             self.assertEqual(run.call_count, 2)
+            self.assertEqual(summarize.call_args.args[1], [good_sha])
 
     def test_two_articles_trigger_knowledge_and_restart_without_reprocessing(self):
         with TemporaryDirectory() as directory:
