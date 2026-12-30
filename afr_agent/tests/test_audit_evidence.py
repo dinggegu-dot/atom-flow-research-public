@@ -134,4 +134,3 @@ class MaterialLocatorTests(unittest.TestCase):
             self.assertIn("第 2 页缺少幻灯片", fixed)
             self.assertIn("第 3 页", fixed)
             self.assertEqual((archived / "原件.pptx").read_bytes(), data.getvalue())
-
