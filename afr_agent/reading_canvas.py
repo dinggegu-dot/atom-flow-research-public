@@ -27,18 +27,40 @@ def _unescape_fixed_block(text):
     return html.unescape(_UNESCAPE_MARKDOWN.sub(r"\1", text))
 
 
+_HEADING = re.compile(r"##[ \t]+(?:第[ \t]*([1-9]\d{0,8})[ \t]*段|e([1-9]\d{0,8}))[ \t]*")
+_ANCHOR = re.compile(r"[ \t]*\^e([1-9]\d{0,8})[ \t]*")
+
+
+def _verified_blocks(body):
+    # 单次顺扫。缺锚时不能吞入下一段，孤立的重复锚也会使原跳转失去唯一性。
+    blocks, seen = {}, set()
+    current, lines = None, []
+    for line in body.splitlines():
+        heading = _HEADING.fullmatch(line)
+        if heading:
+            current, lines = int(heading[1] or heading[2]), []
+            continue
+        anchor = _ANCHOR.fullmatch(line)
+        if anchor:
+            number = int(anchor[1])
+            if number in seen:
+                blocks.pop(number, None)
+            elif current == number:
+                blocks[number] = " ".join(_unescape_fixed_block("\n".join(lines)).split())
+            seen.add(number)
+            current, lines = None, []
+        elif current is not None:
+            lines.append(line)
+    return blocks
+
+
 def fixed_blocks(vault, path, cache):
     if vault is None:
         return {}
     if path not in cache:
         try:
             body = source_bytes(inside(vault, path)).decode("utf-8")
-            blocks = {}
-            for modern, legacy, text, anchor in PARAGRAPHS.findall(body):
-                number = modern or legacy
-                if number == anchor:
-                    blocks[int(number)] = " ".join(_unescape_fixed_block(text).split())
-            cache[path] = blocks
+            cache[path] = _verified_blocks(body)
         except (OSError, UnicodeError, RequestError):
             cache[path] = {}
     return cache[path]
