@@ -1,7 +1,7 @@
 """新收录文本的解码与分段。已冻结的原文和段落从旧回执原样读取。"""
 import re
 
-from .evidence_quality import excerpt
+from .evidence_quality import excerpt, quantity_cut
 
 
 PARTITION_BUDGET = 50_000
@@ -46,6 +46,7 @@ def _cuts(text):
         else:
             # 只查切口附近。异常的无分隔长串仍需保证每个分区都能研读。
             end = max((m.end() for m in _BOUNDARY.finditer(text, stop - 256, stop)), default=stop)
+        end = quantity_cut(text, end)
         if text[end - 1:end + 1] == "\r\n":
             end -= 1
         yield start, end

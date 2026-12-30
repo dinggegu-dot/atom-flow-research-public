@@ -51,7 +51,7 @@ def _pptx_read_xml_bounded(archive, name, budget):
 
 
 def _pptx_slide_order(archive, names, budget):
-    """依据 presentation.xml 及其关系文件恢复真实幻灯片顺序，缺失时按 slide 编号兜底。"""
+    """有展示清单时保留缺失页的序位，整份清单不可用时才按文件编号兜底。"""
     ordered = []
     if "ppt/presentation.xml" in names and "ppt/_rels/presentation.xml.rels" in names:
         try:
@@ -66,10 +66,14 @@ def _pptx_slide_order(archive, names, budget):
                         rel_map[rid] = norm
             pres_root = ET.fromstring(_pptx_read_xml_bounded(archive, "ppt/presentation.xml", budget))
             rid_attr = f"{{{_PPTX_NS['r']}}}id"
+            used = set()
             for sld in pres_root.findall(".//p:sldIdLst/p:sldId", _PPTX_NS):
                 target = rel_map.get(sld.attrib.get(rid_attr, ""))
-                if target in names and target not in ordered:
+                if target in names and target not in used:
                     ordered.append(target)
+                    used.add(target)
+                else:
+                    ordered.append(None)
         except (ET.ParseError, KeyError):
             ordered = []
     if not ordered:
@@ -129,6 +133,9 @@ def _extract_pptx_parts(data):
         if not slides:
             raise RequestError("unsupported_file")
         for slide_idx, slide_name in enumerate(slides, 1):
+            if slide_name is None:
+                gaps.append(f"第 {slide_idx} 页缺少幻灯片，请核对原件")
+                continue
             try:
                 root = ET.fromstring(_pptx_read_xml_bounded(archive, slide_name, budget))
             except (ET.ParseError, KeyError):

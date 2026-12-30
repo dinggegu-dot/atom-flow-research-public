@@ -16,12 +16,21 @@ _UNITS = (
     "亿", "万", "元", "%", "‰", "台", "套", "条", "家", "倍", "吨", "公里", "千瓦时",
     "GWh", "MWh", "kWh", "GW", "MW", "kW", "TB", "GB", "MB", "nm", "bps", "bp",
 )
-_UNIT_ENDINGS = frozenset("".join(_UNITS) + ".,，．")
-_UNIT = "|".join(map(re.escape, _UNITS))
-_NUMBER = re.compile(
+_MULTIPLIERS = {"万亿": 12, "千万": 7, "百万": 6, "十万": 5, "亿": 8, "万": 4, "千": 3, "百": 2}
+_MEASURES = "千瓦时|千克|平方米|立方米|公里|台|套|条|家|辆|吨|股|件|个|户|人"
+# “个百分点”先于“个”，带倍数的计量单位先于单独的“万、亿”。
+_COMPOUND = rf"(?:{'|'.join(_MULTIPLIERS)})\s*(?:{_MEASURES})"
+_UNIT = "|".join((_COMPOUND, *map(re.escape, _UNITS), _MEASURES))
+_NUMBER_PREFIX = (
     r"(?P<op><=|>=|[<>≤≥≈])?(?(op)\s*)(?P<sign>[+±-])?(?(sign)\s*)"
     r"(?P<number>\d{1,3}(?:,\d{3})+(?!\d)|\d+)(?P<decimal>\.\d+)?"
-    rf"(?P<unit>\s*(?:{_UNIT}))?"
+)
+_NUMBER = re.compile(_NUMBER_PREFIX + rf"(?P<unit>\s*(?:{_UNIT}))?")
+# 逐字引文的切点还要保留复合单位与上标。识别切点不等于支持该数量的换算。
+_SUPERSCRIPT = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾"
+_UNIT_ENDINGS = frozenset("".join(_UNITS) + _MEASURES + _SUPERSCRIPT + "千百.,，．")
+_QUANTITY = re.compile(
+    _NUMBER_PREFIX + rf"[{_SUPERSCRIPT}]*(?:\s*(?:{_UNIT}))?"
 )
 _UP = re.compile(r"(?:上升|增长|增加|增幅为|提高|上调|上涨|提升|涨幅为|升幅为|上行)(?:了|约|近)?\s*$")
 _DOWN = re.compile(r"(?:下降|降低|减少|降幅为|下调|下跌|下滑|跌幅为|下行)(?:了|约|近)?\s*$")
@@ -64,19 +73,35 @@ def _numbers(text: str):
     return _NUMBER.finditer(text.translate(_ASCII))
 
 
+def _quantities(text: str):
+    return _QUANTITY.finditer(text.translate(_ASCII))
+
+
+def quantity_cut(text: str, offset: int) -> int:
+    """切点落在数量中时退到数量前。只扫描切点附近，不再次处理整段。"""
+    start = max(0, offset - 256)
+    local = offset - start
+    for match in _quantities(text[start:offset + 256]):
+        if match.start() >= local:
+            break
+        if match.end() > local:
+            return start + match.start()
+    return offset
+
+
 def whole_quote(source: str, quote: str) -> bool:
     """输入已按签发合同折叠空白。任一连续命中有完整数字边界即可。"""
     first = source.find(quote)
     if not quote or first < 0:
         return False
-    if quote == source or not any(c.isdecimal() for c in quote):
+    if quote == source or not any(c.isdecimal() or c in _SUPERSCRIPT for c in quote):
         return True
     # 切点都在普通文字处时，不必解析整段。只标记可能被切开的数字，内存与段长成正比。
-    if (not quote[0].isdecimal() and quote[0] not in "+-±−－＋.．"
+    if (not quote[0].isdecimal() and quote[0] not in "+-±−－＋.．" + _SUPERSCRIPT
             and not quote[-1].isdecimal() and quote[-1] not in _UNIT_ENDINGS):
         return True
     boundaries = bytearray(len(source) + 1)
-    for m in _numbers(source):
+    for m in _quantities(source):
         left = m.start()
         # 日期、编号和区间中的连接号不作为末项的负号。
         if m["sign"] == "-" and left and (source[left-1].isascii() and source[left-1].isalnum()
@@ -127,7 +152,7 @@ def excerpt(text: str, limit: int, *, focus="", start=0) -> str:
     if not focus_span and start == 0:
         end = max((m.end() for m in _STOP.finditer(source, limit // 2, limit + 1) if m.end() <= limit),
                   default=end)
-    for match in _numbers(source):
+    for match in _quantities(source):
         if match.start() >= end:
             break
         if match.start() < start < match.end():
@@ -149,7 +174,7 @@ def hit_excerpt(text: str, folded: str, offset: int) -> str:
     start, end = max(0, offset - 40), min(len(text), offset + 160)
     if not start and end == len(text):
         return text
-    for match in _numbers(text):
+    for match in _quantities(text):
         if match.start() >= end:
             break
         left, right = match.span()
@@ -188,11 +213,14 @@ _SCALES = {
     "‰": ("%", -1), "个百分点": ("%", 0), "基点": ("%", -2),
     "bp": ("%", -2), "bps": ("%", -2),
 }
+for multiplier, exponent in _MULTIPLIERS.items():
+    for measure in _MEASURES.split("|"):
+        _SCALES[multiplier + measure] = measure, exponent
 _VERBAL = re.compile(rf"(?:百分之|千分之|万分之)|[零一二三四五六七八九十两百千万亿点]{{1,20}}\s*({_UNIT})")
 
 
 def _amount(match: re.Match):
-    unit = match["unit"].strip()
+    unit = "".join(match["unit"].split())
     unit, shift = _SCALES.get(unit, (unit, 0))
     integer = match["number"].replace(",", "")
     fraction = (match["decimal"] or "")[1:]
@@ -216,22 +244,30 @@ def _metric(match):
 
 
 def _signed_values(text):
-    values = defaultdict(set)
+    amounts, metrics = defaultdict(set), defaultdict(set)
     for match in _numbers(text):
         if match["unit"]:
-            values[_amount(match)].add((_direction(match), _metric(match)))
-    return values
+            amount, direction, metric = _amount(match), _direction(match), _metric(match)
+            amounts[amount].add((direction, metric))
+            if metric:
+                metrics[amount[0], metric].add(direction)
+    return amounts, metrics
 
 
 def opposing_values(first, second):
-    """只有相同口径、同一数量且方向各自唯一时，才判为冲突。不同指标留给校读。"""
-    left, right = _signed_values(first), _signed_values(second)
+    """同口径指标的方向相反时，即使报告的幅度不同，也不能当作佐证。"""
+    left, left_metrics = _signed_values(first)
+    right, right_metrics = _signed_values(second)
+    for key in left_metrics.keys() & right_metrics.keys():
+        if (left_metrics[key], right_metrics[key]) in (({1}, {-1}), ({-1}, {1})):
+            return True
+    # 短表述可能没有重复指标名。这时仍要求数量和量纲相同、方向各自唯一。
     for amount in left.keys() & right.keys():
         if len(left[amount]) != 1 or len(right[amount]) != 1:
             continue
         (a, first_metric), = left[amount]
         (b, second_metric), = right[amount]
-        if a and a == -b and first_metric == second_metric:
+        if a and a == -b and not (first_metric or second_metric):
             return True
     return False
 
