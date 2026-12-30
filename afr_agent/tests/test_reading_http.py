@@ -147,7 +147,12 @@ class Desk(unittest.TestCase):
         url = "suspense/" + note["note_id"] + "/deep-dive"
         with patch("afr_agent.codex.run_structured", side_effect=AssertionError):
             self.assertEqual(self.api(url, {})["articles"], 3)
-            self.assertEqual(self.api(url)["model"], "local_only")
+            first = self.api(url)
+            self.assertEqual(first["model"], "local_only")
+            page = "/api/" + url + "?" + urlencode({"offset": 30, "created_at": first["created_at"]})
+            self.assertEqual(self.request(page)[0], 200)
+            self.api(url, {})
+            self.assertEqual(self.request(page)[0], 409)
             self.assertEqual(self.request("/api/" + url, {"synthesize": True})[0], 403)
 
     def test_mixed_sessions_revocation_destination_and_fake_model(self):
@@ -162,7 +167,10 @@ class Desk(unittest.TestCase):
         n = self.api("notes", {"title": "云沚", "body": "这条个人批注不得外发"})
         path = "/api/suspense/" + n["note_id"] + "/deep-dive"
         with patch("afr_agent.codex.run_structured", return_value={"body_text": "合成微特刊。", "bullets": []}) as model:
-            self.assertEqual(self.request(path, {"synthesize": True})[0], 200)
+            for data in ({}, {"updated_at": "旧版本"}):
+                self.assertEqual(self.request(path, {"synthesize": True, **data})[0], 409)
+            model.assert_not_called()
+            self.assertEqual(self.request(path, {"synthesize": True, "updated_at": n["updated_at"]})[0], 200)
             model.assert_called_once()
             self.assertEqual(model.call_args.args[1]["question"], "云沚")
             self.assertNotIn("这条个人批注", json.dumps(model.call_args.args[1], ensure_ascii=False))

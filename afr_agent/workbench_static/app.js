@@ -36,7 +36,8 @@ const quiet = (text, fn) => btn("quiet-link", text, fn);
 const hint = text => node("p", "small-hint", text);
 function describe(error) {
   return ({forbidden: "当前许可未覆盖这些资料，请在本机核对目的地与版本。",
-    not_found: "未找到这条记录。", note_changed: "这条笔记已更新，请重新打开后再保存。",
+    not_found: "未找到这条记录。", note_changed: "这条笔记已更新，请关闭并重新打开悬念本，核对内容。",
+    dossier_changed: "特刊已更新，重试将从最新一期第一页开始。",
     incomplete_wal_snapshot: "数据库快照不完整。请等待写入程序完成，或换用完整副本再打开。",
     model_busy: "另一项合成尚未结束，稍后再试。", invalid_request: "请核对输入的内容与长度。",
     columns_not_ready: "请先导入书稿，或从已审账本同步专栏。"
@@ -944,13 +945,16 @@ function hitButton(hit) {
       if (hit.clause_id) return navigate(hit.clause_id.split(".")[0], {target: hit.clause_id});
     });
 }
-async function dive(trigger, n, refresh, synthesize = false, offset = 0, replace = false) {
+async function dive(trigger, n, refresh, synthesize = false, offset = 0, replace = false, edition = "") {
   const seq = openDrawer(trigger, "悬念本　/　证据特刊", n.title, replace);
   const url = "suspense/" + n.note_id + "/deep-dive";
-  const load = refresh ? api(url, {data: {synthesize}}) : api(url + "?offset=" + offset, {slot: "drawer"});
-  const move = page => dive($("closeDrawerBtn"), n, false, false, page, true);
-  const retry = () => dive($("closeDrawerBtn"), n, refresh, false, offset, true);
+  const params = new URLSearchParams({offset});
+  if (edition) params.set("created_at", edition);
+  const load = refresh ? api(url, {data: {synthesize, updated_at: n.updated_at}})
+    : api(url + "?" + params, {slot: "drawer"});
+  const retry = () => dive($("closeDrawerBtn"), n, refresh, false, 0, true);
   await fillDrawer(seq, load, data => {
+    const move = page => dive($("closeDrawerBtn"), n, false, false, page, true, data.created_at);
     n.has_dossier = true;
     const body = node("div", "sheet-list", node("div", "ev-top", join(data.created_at.slice(0,10),
       data.articles + " 篇", data.total + " 处匹配")));
