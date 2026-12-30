@@ -59,6 +59,48 @@ class ProgressTests(unittest.TestCase):
         self.assertEqual(before, {p: (p.stat().st_mtime_ns, p.stat().st_size)
                                   for p in self.vault.rglob("*") if p.is_file()})
 
+    def test_interrupted_intake_is_visible_and_original_replay_is_idempotent(self):
+        scan = workflow.scan
+
+        def interrupted(*args, **kwargs):
+            scan(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        for bound in (False, True):
+            with self.subTest(bound=bound), TemporaryDirectory() as folder:
+                root = Path(folder).resolve()
+                vault, inbox = root / "vault", root / "inbox"
+                vault.mkdir()
+                inbox.mkdir()
+                if bound:
+                    workflow.seed_baseline(vault, inbox)
+                options = dict(new_articles=bound, settle_seconds=0, approvals=root / "absent.json")
+                for n in range(3):
+                    (inbox / f"{n}.md").write_text(f"合成中断恢复样本{n}。")
+                with patch.object(workflow, "scan", side_effect=interrupted), self.assertRaises(KeyboardInterrupt):
+                    workflow.cycle(vault, inbox, **options)
+                for original in inbox.iterdir():
+                    original.rename(root / original.name)
+                self.assertEqual(workflow.cycle(vault, inbox, **options)["articles"], [])
+
+                def pending(offset=0):
+                    return progress.summary(vault, attention=True, limit=2, offset=offset)["attention"]["not_queued"]
+
+                first, last = pending(), pending(2)
+                self.assertTrue(first["has_more"])
+                self.assertFalse(last["has_more"])
+                rows = first["items"] + last["items"]
+                self.assertEqual(len({item["sha256"] for item in rows}), 3)
+                self.assertTrue(all((vault / item["source_path"]).is_file() for item in rows))
+                self.assertEqual(workflow.status(vault)["articles"], [])
+                for original in root.glob("*.md"):
+                    original.rename(inbox / original.name)
+                for _ in range(2):
+                    result = workflow.cycle(vault, inbox, **options)
+                    self.assertEqual(len(result["articles"]), 3)
+                    self.assertEqual({item["sha256"] for item in result["articles"]}, {item["sha256"] for item in rows})
+                    self.assertFalse(pending()["items"])
+
     def test_partial_legacy_db_is_reported_without_migrating(self):
         (self.vault / ".afr").mkdir()
         path = self.vault / ".afr/intake.sqlite"

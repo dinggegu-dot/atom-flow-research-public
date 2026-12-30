@@ -82,12 +82,39 @@ def _source(record, mapping):
     record["source_path"] = f"{folder}/固定原文.md"
 
 
+def _not_queued(vault, intake, mapping, limit, offset):
+    """按两个主键顺扫，仅取本页目录。状态查询不能替代投放目录核验或自动授权。"""
+    items = []
+    with reading_store.reader(vault, ".afr/workflow.sqlite") as db:
+        queued = (row[0] for row in db.execute("SELECT sha256 FROM workflow ORDER BY sha256")) if (
+            "workflow" in _tables(db)) else iter(())
+        current = next(queued, None)
+        for (sha,) in intake.execute("SELECT sha FROM articles ORDER BY sha"):
+            while current is not None and current < sha:
+                current = next(queued, None)
+            if current == sha:
+                continue
+            if offset:
+                offset -= 1
+                continue
+            if len(items) == limit:
+                return {"items": items, "has_more": True}
+            folder, = intake.execute("SELECT folder FROM articles WHERE sha=?", (sha,)).fetchone()
+            record = {"sha256": sha, "folder": folder,
+                      "action": "原文已收录，暂未入队。扫描结束后再查。若需续办，请核对原投放目录、原件和许可。"}
+            _source(record, mapping)
+            items.append(record)
+    return {"items": items, "has_more": False}
+
+
 def _materials(vault, report, attention, mapping, limit, offset):
     totals = dict(versions=0, readable=0, without_text=0, measured=0, with_warnings=0,
                   ocr_pages=0, tables=0, fragments=0, protected_previews=0, previews_pending=0)
     report["intake"] = totals
     with reading_store.reader(vault, ".afr/intake.sqlite") as db:
         tables = _tables(db)
+        if attention is not None and "articles" in tables:
+            attention["not_queued"] = _not_queued(vault, db, mapping, limit, offset)
         if "receipts" not in tables:
             return
         totals["versions"], totals["readable"] = db.execute(
@@ -234,7 +261,7 @@ def summary(vault: Path, *, attention=False, limit=10, offset=0):
     pages = None
     mapping = {}
     if attention:
-        pages = {key: {"items": [], "has_more": False} for key in ("materials", "articles", "knowledge")}
+        pages = {key: {"items": [], "has_more": False} for key in ("materials", "not_queued", "articles", "knowledge")}
         mapping = locations.load(vault)
     _materials(vault, report, pages, mapping, limit, offset)
     report["intake"]["unmeasured"] = report["intake"]["versions"] - report["intake"]["measured"]
