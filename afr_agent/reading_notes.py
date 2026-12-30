@@ -109,7 +109,7 @@ def save(vault, data, *, versions=None):
 PAGE_SIZE = 30
 
 
-def dossier(vault, nid, *, versions=None, offset=0):
+def dossier(vault, nid, *, versions=None, offset=0, created_at=None):
     _check_session(vault, versions)
     require(offset >= 0 and offset % PAGE_SIZE == 0)
     with reader(vault, NOTES) as db:
@@ -117,6 +117,7 @@ def dossier(vault, nid, *, versions=None, offset=0):
         row = db.execute("SELECT dossier_json,watch_terms_json FROM notes WHERE note_id=?", (nid,)).fetchone()
         require(row and row[0], "not_found")
         data = json.loads(row[0])
+        require(created_at is None or data["created_at"] == created_at, "dossier_changed")
         hashes = data.pop("source_sha256", [])
         scope_checked = data.pop("summary_scope_checked", False)
         has_summary = any(data.get(field) for field in ("topics", "counterpoints", "companies"))
@@ -145,12 +146,13 @@ def _scope(vault, ids, hashes):
     return required
 
 
-def deep_dive(vault, nid, *, versions=None, synthesize=False, permission=None):
+def deep_dive(vault, nid, *, versions=None, synthesize=False, permission=None, updated_at=None):
     _check_session(vault, versions)
     with reader(vault, NOTES) as db:
         require("notes" in tables(db), "not_found")
         note = db.execute("SELECT * FROM notes WHERE note_id=? AND kind='suspense'", (nid,)).fetchone()
         require(note, "not_found")
+        require(updated_at is None or updated_at == note["updated_at"], "note_changed")
         query = " ".join(json.loads(note["watch_terms_json"]))
     with reader(vault, INDEX) as index:
         signed = frozenset(signed_articles(vault, index, versions)) if "articles" in tables(index) else frozenset()
@@ -167,6 +169,9 @@ def deep_dive(vault, nid, *, versions=None, synthesize=False, permission=None):
         for event in topic.get("recent_events", []):
             event.pop("obsidian_uri", None)
     with writer(vault, NOTES, schema) as db, closing(reading_search.references(vault, query, versions)) as stream:
+        # 研究包生成期间可能已被另一窗口更新，先核对再清页。
+        require(db.execute("SELECT 1 FROM notes WHERE note_id=? AND updated_at=? AND dossier_json IS ?",
+                           (nid, note["updated_at"], note["dossier_json"])).fetchone(), "note_changed")
         db.execute("DELETE FROM dossier_pages WHERE note_id=?", (nid,))
         number = 0
         while page := list(islice(stream, PAGE_SIZE)):
@@ -193,7 +198,7 @@ def deep_dive(vault, nid, *, versions=None, synthesize=False, permission=None):
         # 在事务外等模型。旧请求不能覆盖用户的后续编辑或更新的特刊。
         required = _scope(vault, ids, hashes)
         if not required:
-            return dossier(vault, nid, versions=versions)
+            return dossier(vault, nid, versions=versions, created_at=summary["created_at"])
         events = [dict(id=i["id"], claim=i["text"][:500], relation=i.get("relation"), date=i.get("date"),
                        estimate=i.get("estimate"), to_verify=i.get("to_verify")) for i in selected]
         patch, status = permission.revise(vault, required, "", [], events, question=note["title"])
@@ -205,4 +210,4 @@ def deep_dive(vault, nid, *, versions=None, synthesize=False, permission=None):
             updated = db.execute("UPDATE notes SET dossier_json=? WHERE note_id=? AND updated_at=? AND dossier_json=?",
                                  (encode(summary), nid, note["updated_at"], original))
             require(updated.rowcount == 1, "note_changed")
-    return dossier(vault, nid, versions=versions)
+    return dossier(vault, nid, versions=versions, created_at=summary["created_at"])

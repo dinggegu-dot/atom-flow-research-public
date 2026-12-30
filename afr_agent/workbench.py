@@ -117,7 +117,8 @@ def _get(vault, path, query, versions, permission):
         return reading_notes.notes(vault, versions=versions, clause=query.get("clause"), **_page(query, 40))
     match = re.fullmatch(r"/api/suspense/(n-[a-f0-9]{32})/deep-dive", path)
     if match:
-        return reading_notes.dossier(vault, match[1], versions=versions, offset=_page(query)["offset"])
+        return reading_notes.dossier(vault, match[1], versions=versions, offset=_page(query)["offset"],
+                                     created_at=query.get("created_at"))
     raise RequestError("not_found")
 
 
@@ -133,14 +134,15 @@ def _post(server, path, obj, versions):
         return reading_notes.save(vault, obj, versions=versions)
     match = re.fullmatch(r"/api/suspense/(n-[a-f0-9]{32})/deep-dive", path)
     if match:
-        require(obj.keys() <= {"synthesize"} and type(obj.get("synthesize", False)) is bool)
+        require(obj.keys() <= {"synthesize", "updated_at"} and type(obj.get("synthesize", False)) is bool)
         synthesize = obj.get("synthesize", False)
         if synthesize:
             require(server.permission and versions, "forbidden")
+            require(isinstance(obj.get("updated_at"), str), "note_changed")
             require(server.models.acquire(blocking=False), "model_busy")
         try:
             return reading_notes.deep_dive(vault, match[1], versions=versions, synthesize=synthesize,
-                                           permission=server.permission)
+                                           permission=server.permission, updated_at=obj.get("updated_at"))
         finally:
             if synthesize:
                 server.models.release()
@@ -242,7 +244,7 @@ class Handler(BaseHTTPRequestHandler):
             body = encode(data).encode()
         except RequestError as exc:
             status = {"not_found": 404, "columns_not_ready": 409, "forbidden": 403, "invalid_path": 403,
-                      "note_changed": 409, "model_busy": 409, "incomplete_wal_snapshot": 409}.get(exc.code, 400)
+                      "note_changed": 409, "dossier_changed": 409, "model_busy": 409, "incomplete_wal_snapshot": 409}.get(exc.code, 400)
             return self._reply(status, encode({"error": exc.code}).encode())
         except (ValueError, KeyError, TypeError, OverflowError, RecursionError):
             return self._reply(400, b'{"error":"invalid_request"}')
