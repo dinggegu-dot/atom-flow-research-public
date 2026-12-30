@@ -8,7 +8,7 @@ const small = matchMedia("(max-width: 900px)"), overlay = matchMedia("(max-width
 const reduced = matchMedia("(prefers-reduced-motion: reduce)");
 const ui = {
   boot: null, route: "daily", book: null, lens: "all", seq: 0, anchor: "",
-  previews: new Set(), depths: new Map(), drafts: new Map(), notes: [], history: [],
+  previews: new Set(), depths: new Map(), drafts: new Map(), saving: new Set(), notes: [], history: [],
   pendingRoute: "", drawerSeq: 0, drawerParent: null, returnTo: null, lastFocus: null, latest: new Map()
 };
 const evidencePageSize = 8;
@@ -754,7 +754,9 @@ function calendar(trigger, highlight = "", offset = 0, replace = false) {
 function editNote(kind, clause, container, original = null) {
   const suspense = kind === "suspense";
   const key = original?.note_id || (clause || "radar") + kind;
+  if (ui.saving.has(key)) return tell("这条笔记正在保存，请稍候。");
   const draft = ui.drafts.get(key) || original || {};
+  const conflict = original && draft.updated_at !== original.updated_at;
   const editor = node("form", "note-editor"), title = node("input"), terms = node("input");
   const body = node("textarea");
   title.value = draft.title || "";
@@ -771,7 +773,8 @@ function editNote(kind, clause, container, original = null) {
   if (suspense) editor.append(node("label", "", "悬念", title), node("label", "", "关键词", terms));
   editor.append(node("label", "", suspense ? "补充" : "批注", body));
   function values() {
-    return {title: title.value.trim(), body: body.value, kind, target_clause_id: clause,
+    return {...(original ? {note_id: original.note_id, updated_at: draft.updated_at} : {}),
+      title: title.value, body: body.value, kind, target_clause_id: clause,
       watch_terms: terms.value.trim().split(/[\s，,、。]+/).filter(Boolean)};
   }
   function dismiss() {
@@ -785,26 +788,46 @@ function editNote(kind, clause, container, original = null) {
   submit.type = "submit";
   const feedback = node("span", "form-error");
   feedback.setAttribute("role", "status");
-  editor.append(feedback, node("div", "note-editor-bar", quiet("取消", dismiss), submit));
+  const cancel = quiet("取消", dismiss);
+  editor.append(feedback, node("div", "note-editor-bar", cancel, submit));
+  function lock(active) {
+    for (const field of [title, terms, body]) field.readOnly = active;
+    cancel.disabled = active;
+    submit.disabled = active;
+  }
+  if (conflict) {
+    feedback.textContent = "存档已更新。请对照上方内容，复制要保留的草稿后取消，再编辑最新版本。";
+    submit.disabled = true;
+  }
   editor.addEventListener("input", () => ui.drafts.set(key, values()));
   editor.addEventListener("submit", async e => {
     e.preventDefault();
-    if (submit.disabled) return;
+    if (submit.disabled || ui.saving.has(key)) return;
     const data = values();
-    if (original) Object.assign(data, {note_id: original.note_id, updated_at: original.updated_at});
-    submit.disabled = true;
+    ui.saving.add(key);
+    lock(true);
     submit.textContent = "保存中…";
     try {
       const saved = await api("notes", {data});
+      ui.latest.get("notes")?.abort();
       ui.notes = [saved, ...ui.notes.filter(n => n.note_id !== saved.note_id)];
       ui.drafts.delete(key);
+      const refresh = !radar.hidden && !radar.contains(editor) && !$("radarList").querySelector("form");
       if (container.contains(editor)) dismiss();
+      if (refresh) renderNotes();
       updateInline();
       tell(suspense ? "已记入悬念本" : "批注已保存在本机");
     } catch (error) {
+      lock(false);
       feedback.textContent = describe(error);
-      submit.disabled = false;
+      if (error.message === "note_changed") {
+        submit.disabled = true;
+        feedback.textContent = "存档已更新。关闭后重新打开悬念本，再点编辑即可对照草稿。";
+      }
       submit.textContent = "重试保存";
+      if (!editor.isConnected || radar.hidden && radar.contains(editor)) tell(feedback.textContent);
+    } finally {
+      ui.saving.delete(key);
     }
   });
   container.replaceChildren(editor);
@@ -890,6 +913,7 @@ function renderNotes() {
         try {
           const saved = await api("notes", {data: {note_id: n.note_id, updated_at: n.updated_at,
             status: watching ? "archived" : "watching"}});
+          ui.latest.get("notes")?.abort();
           ui.notes = ui.notes.map(item => item.note_id === n.note_id ? saved : item);
           renderNotes();
           updateInline();
@@ -903,7 +927,8 @@ function renderNotes() {
   if (ui.noteNext != null) list.append(quiet("查看更早的记录", async () => {
     const data = await api("notes?offset=" + ui.noteNext, {slot: "notes"});
     ui.noteNext = data.next;
-    ui.notes.push(...data.items);
+    const shown = new Set(ui.notes.map(n => n.note_id));
+    ui.notes.push(...data.items.filter(n => !shown.has(n.note_id)));
     renderNotes();
     updateInline();
   }));

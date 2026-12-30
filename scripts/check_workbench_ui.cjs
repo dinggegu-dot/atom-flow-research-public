@@ -231,6 +231,51 @@ async function checks(p, context) {
     assert.equal(await p.locator(":focus").innerText(), text);
     await p.keyboard.press("Escape");
   });
+  await audit("保存中不丢草稿，旧草稿不能覆盖另一窗口已保存的内容", async () => {
+    await go("contrast", "#col1");
+    await click("#openRadarBtn");
+    await byText("＋ 记一条悬念");
+    const form = p.locator("#radarList .note-editor");
+    const url = ports.contrast + "/api/notes";
+    await form.locator("input").first().fill("合成核对题");
+    let release, started;
+    const gate = new Promise(resolve => { release = resolve; });
+    const issued = new Promise(resolve => { started = resolve; });
+    await p.route(url, async route => {
+      if (route.request().method() !== "POST") return route.continue();
+      started();
+      await gate;
+      await route.continue();
+    });
+    try {
+      await form.locator("[type=submit]").click();
+      await issued;
+      assert.equal(await form.locator("textarea").isEditable(), false);
+      assert.equal(await form.getByText("取消").isDisabled(), true);
+    } finally { release(); }
+    const card = p.locator(".radar-card").filter({hasText: "合成核对题"});
+    await card.waitFor();
+    await p.unroute(url);
+    await card.getByText("编辑").click();
+    await form.locator("textarea").fill("本页未提交");
+    await click("#closeRadarBtn");
+    const stored = (await (await context.request.get(url)).json()).items.find(n => n.title === "合成核对题");
+    const reply = await context.request.post(url, {
+      headers: {"X-AFR-Local": "1", Origin: ports.contrast},
+      data: {note_id: stored.note_id, updated_at: stored.updated_at, body: "另一窗口已更新"}
+    });
+    assert.equal(reply.status(), 200);
+    await click("#openRadarBtn");
+    await card.getByText("编辑").click();
+    assert.equal(await form.locator("textarea").inputValue(), "本页未提交");
+    assert.equal(await form.locator("[type=submit]").isDisabled(), true);
+    assert.match(await form.innerText(), /已更新/);
+    await form.getByRole("button", {name: "取消"}).click();
+    assert.match(await card.innerText(), /另一窗口已更新/);
+    await card.getByText("归档").click();
+    await card.getByText("恢复").waitFor();
+    await click("#closeRadarBtn");
+  });
   await audit("从悬念特刊返回原操作", async () => {
     await go("contrast", "#col1");
     await click("#openRadarBtn");
