@@ -6,7 +6,8 @@ import re
 
 from . import column_layout, column_sources, columns, fast_index, locations, reality
 from .column_schema import get, schema
-from .intake import inside, source_bytes
+from .intake import inside
+from .reading_canvas import fixed_blocks
 from .reading_legacy import History
 from .reading_store import BOOKS, INDEX, encode, now, reader, require, signed_versions, tables, writer
 
@@ -246,7 +247,7 @@ def _safe_path(vault, value, number, sha, mapping):
     return file, path
 
 
-def _origin(vault, index, item, mapping, history=None):
+def _origin(vault, index, item, mapping, history, cache):
     number, sha = item["evidence_number"], item["sha256"]
     window = []
     src = item.get("source_path", "")
@@ -269,17 +270,27 @@ def _origin(vault, index, item, mapping, history=None):
             item.update(legacy=True, passage_window=window, source_path=path, also=also,
                         obsidian_uri=fast_index._obsidian_uri(vault, path))
             return
-    if safe and not any(w["is_anchor"] for w in window):
-        raw = source_bytes(safe[0]).decode("utf-8")
-        window = [{"number": int(n), "text": text.strip(), "is_anchor": int(n) == number}
-                  for n, text in re.findall(r"(?ms)^## 第 (\d+) 段\s*\n(.*?)^\^e\1\s*$", raw)
-                  if abs(int(n) - number) <= 2]
+    blocks = {}
+    if safe:
+        # 只留当前一篇，翻阅同文多条证据时复用，下一次请求重新读盘。
+        if safe[0] not in cache:
+            cache.clear()
+        blocks = fixed_blocks(vault, safe[0], cache)
+    indexed = next((w["text"] for w in window if w["is_anchor"]), None)
+    live = blocks.get(number)
+    quote = " ".join((item.get("quote") or "").split())
+    matches = live and (live == " ".join(indexed.split()) if indexed is not None else quote and quote in live)
+    if matches and indexed is None:
+        window = [{"number": n, "text": blocks[n], "is_anchor": n == number}
+                  for n in range(number - 2, number + 3) if n in blocks]
     if not any(w["is_anchor"] for w in window):
         window = [{"number": r["number"], "text": r["text"], "is_anchor": r["number"] == number}
                   for r in item.get("passage_window", []) if abs(r["number"] - number) <= 2][:5]
     item.update(passage_window=window, obsidian_uri="", source_path="")
-    if safe and any(w["is_anchor"] for w in window):
+    if matches:
         item.update(source_path=safe[1], obsidian_uri=fast_index._obsidian_uri(vault, safe[1]))
+    else:
+        item["source_status"] = "changed"
     if item.get("support_numbers") and index:
         numbers = set(item["support_numbers"])
         item["also"] = [{"number": n, "id": f"a-{sha}-{n}"} for (n,) in index.execute(
@@ -305,6 +316,7 @@ def evidence(vault, ids=(), *, clause=None, offset=0, limit=8, versions=None):
         history = History(vault, index) if index and versions is None else None
         metadata = fast_index.reading_metadata(index) if index else None
         signed = signed_versions(vault) if any(s.startswith("a-") for s in ids) else None
+        cache, allowed = {}, None
         for sid in dict.fromkeys(ids):
             anchor = re.fullmatch(r"a-([a-f0-9]{64})-([1-9]\d{0,8})", sid)
             if anchor and index:
@@ -333,13 +345,15 @@ def evidence(vault, ids=(), *, clause=None, offset=0, limit=8, versions=None):
                 require(row and (versions is None or (not get(db, "partial_import") and row[0] in versions)), "not_found")
                 item = json.loads(row[1])
                 if versions is not None:
-                    if row["column_id"] not in visible(db, versions):
+                    if allowed is None:
+                        allowed = visible(db, versions)
+                    if row["column_id"] not in allowed:
                         item = column_sources.quote_only(item)
                     item.pop("related_event", None)
                     item.pop("supersedes", None)
             else:
                 continue
-            _origin(Path(vault), index, item, mapping, history)
+            _origin(Path(vault), index, item, mapping, history, cache)
             if metadata and not item.get("legacy") and item.get("passage_window"):
                 item.update(metadata(item["sha256"], item.get("article_title", ""), item["evidence_number"]))
             items.append(item)

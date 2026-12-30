@@ -162,9 +162,17 @@ def materialize(vault, refs, query, versions=None):
                         WHERE v.sha256=? AND v.viewpoint_id=? AND a.is_legacy=0 AND a.state='reviewed'""", (sha, key)).fetchone()
                 if row:
                     evidence = json.loads(row["evidence_json"])
-                    number = next((e["number"] for e in evidence if isinstance(e, dict) and "number" in e), 1)
+                    number = None
+                    for entry in evidence if isinstance(evidence, list) else ():
+                        n = entry.get("number") if isinstance(entry, dict) else None
+                        if type(n) is int and 0 < n < 10**9 and index.execute(
+                                "SELECT 1 FROM passages WHERE sha256=? AND evidence_number=? AND is_legacy=0",
+                                (sha, n)).fetchone():
+                            number = n
+                            item["id"] = f"a-{sha}-{n}"
+                            break
                     profile = metadata(sha, row["title"], number)
-                    item.update(id=f"a-{sha}-{number}", viewpoint_id=key, title=row["title"], text=row["judgment"],
+                    item.update(viewpoint_id=key, title=row["title"], text=row["judgment"],
                                 origin=row["speaker"], date=row["event_date"], kind=row["kind"], stage=row["stage"],
                                 companies=json.loads(row["company_claims_json"])
                                 if profile["genre"] == "industrial_report" else [], **profile)

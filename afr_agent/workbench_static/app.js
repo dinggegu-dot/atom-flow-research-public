@@ -708,6 +708,9 @@ function showEvidence(trigger, query, offset = 0, replace = false) {
         open.rel = "noreferrer noopener";
         actions.append(open);
       }
+      if (ev.source_status === "changed") {
+        item.append(hint("固定原文或段号无法核实。下方保留索引快照，请核对原件。"));
+      }
       item.append(actions, raw);
       if (ev.also?.length) item.append(node("div", "ev-actions", hint("同篇佐证"),
         ...ev.also.map(r => quiet("第 " + r.number + " 段", b => showEvidence(b, {ids: r.id})))));
@@ -939,6 +942,10 @@ function hitButton(hit) {
   const text = node("span", "search-hit-top", node("span", "search-hit-title", hit.title),
     node("span", "search-hit-col", label));
   const company = (hit.companies || []).map(c => join(c.company, c.stage)).join("　");
+  if (!hit.id && !hit.clause_id) {
+    return node("div", "search-hit", text, node("span", "search-hit-snippet", hit.text),
+      hit.viewpoint_id && hint("索引未记录有效原段。"));
+  }
   return btn("search-hit", [text, node("span", "search-hit-snippet", hit.text),
     company && node("span", "search-hit-col", company)], b => {
       if (hit.id) return showEvidence(b, {ids: hit.id});
