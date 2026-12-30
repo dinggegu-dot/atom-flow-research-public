@@ -9,8 +9,8 @@ import sys
 import unittest
 from unittest.mock import patch
 
-from afr_agent import (__main__, catalog_publication, dashboard, domain_index, knowledge,
-                       reading_canvas, semantic, vault_links, workflow)
+from afr_agent import (__main__, catalog_publication, dashboard, domain_index, intake, knowledge, locations,
+                       reading_canvas, semantic, storage, vault_links, workflow)
 from afr_agent.tests import test_questions
 
 
@@ -583,6 +583,72 @@ class ReadingHomeTests(unittest.TestCase):
             self.refresh()
         self.assertIn(paths["canvas"], page.read_text())
 
+    def register_titles(self, area, titles):
+        # 模拟已收录目录。显示时有真实登记可核对，不从手写的 16 位编号猜身份。
+        intake.scan(self.vault, self.fixture.inbox)
+        with closing(storage.connect(self.vault / ".afr/intake.sqlite")) as db, db:
+            for i, title in enumerate(titles):
+                folder = self.vault / "资料档案" / area / f"{title} · {i:016x}"
+                folder.mkdir(parents=True)
+                (folder / "固定原文.md").write_text("合成样例")
+                db.execute("INSERT INTO articles(sha,folder) VALUES(?,?)",
+                           (f"{i:016x}" + "0"*48, folder.relative_to(self.vault).as_posix()))
+
+    def test_legacy_date_codes_do_not_merge_and_only_explicit_aliases_collapse(self):
+        area = "科技与产业"
+        suffix = " · 2026122920261229"
+        old = f"资料库/{area}/旧单位甲{suffix}"
+        second = f"资料库/{area}/旧单位乙{suffix}"
+        target = f"资料档案/{area}/迁入甲{suffix}"
+        for name in (old, second, target):
+            (self.vault / name).mkdir(parents=True)
+            (self.vault / name / "固定原文.md").write_text(name)
+        self.refresh()
+        page = self.vault / reading_canvas.catalog_path(area)
+        raw = page.read_text()
+        self.assertEqual(raw.count("/固定原文.md|"), 3)
+        for title in ("旧单位甲", "旧单位乙", "迁入甲"):
+            self.assertIn(f"## {title}{suffix}", raw)
+        (self.vault / locations.MANIFEST).write_text(json.dumps({"version": 1, "folders": {old: target}}))
+        self.refresh()
+        self.assertEqual(page.read_text().count("/固定原文.md|"), 2)
+        self.assertIn(target + "/固定原文.md", page.read_text())
+        self.assertIn(second + "/固定原文.md", page.read_text())
+        self.assertNotIn(old + "/固定原文.md", page.read_text())
+        (self.vault / target / "固定原文.md").rename(self.vault / "待核实.md")
+        dashboard.refresh_canvas(self.vault)
+        self.assertIn(old + "/固定原文.md", page.read_text())
+        self.assertIn(second + "/固定原文.md", page.read_text())
+
+    def test_title_only_hides_the_registered_digest_and_refreshes_after_record_changes(self):
+        area = "科技与产业"
+        title = "手工 · 项目编号"
+        self.register_titles(area, [title])
+        page = self.vault / reading_canvas.catalog_path(area)
+        self.refresh()
+        self.assertIn(f"## {title}\\n", page.read_text())
+        with closing(storage.connect(self.vault / ".afr/intake.sqlite")) as db, db:
+            db.execute("UPDATE articles SET sha=?", ("a"*64,))
+        self.refresh()
+        self.assertIn(f"## {title} · 0000000000000000", page.read_text())
+
+    def test_page_ranges_disambiguate_nested_groups_of_long_titles(self):
+        self.enterContext(patch.object(reading_canvas, "CATALOG_PAGE_SIZE", 4))
+        self.enterContext(patch.object(reading_canvas, "COMPACT_AFTER", 4))
+        area = "科技与产业"
+        prefix = "很长的同一系列周报补充说明"
+        mid = "本次统计明确列出相关部门过去六周的排查结果和复核方式以及具体适用边界"
+        suffix = "指标分母统一复核归档"
+        titles = [f"{prefix}{dept}{mid}第{n:03d}期{suffix}"
+                  for dept, n in [("A", 41), ("A", 42), ("Z", 43)] for _ in range(4)]
+        self.register_titles(area, titles)
+        self.refresh()
+        page = self.vault / reading_canvas.catalog_path(area)
+        lookup = next(card["text"] for card in json.loads(page.read_bytes())["nodes"] if card["id"] == "pages-0")
+        for issue in ("第041期", "第042期"):
+            self.assertIn(issue, lookup)
+        self.assertEqual(len({line.rsplit("　", 1)[-1] for line in lookup.splitlines() if line.startswith("- ")}), 3)
+
     def test_paged_lookup_distinguishes_issues_and_retains_long_legacy_titles(self):
         self.enterContext(patch.object(reading_canvas, "CATALOG_PAGE_SIZE", 40))
         area = "科技与产业"
@@ -591,10 +657,7 @@ class ReadingHomeTests(unittest.TestCase):
         path = self.vault / reading_canvas.catalog_path(area)
         titles = [prefix + "本地稿"] * 80 + [f"{prefix}第{i:03d}期{suffix}" for i in range(40)]
         titles.extend(f"{prefix}附录第{i:03d}期" for i in range(40))
-        for i, title in enumerate(titles):
-            folder = path.parent / f"{title} · {i:016x}"
-            folder.mkdir(parents=True)
-            (folder / "固定原文.md").write_text("合成样例")
+        self.register_titles(area, titles)
         legacy = path.parent / "旧题名 · 针对甲组"
         legacy.mkdir()
         (legacy / "固定原文.md").write_text("旧件")

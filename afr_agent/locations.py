@@ -46,6 +46,16 @@ def _folder(relative):
     return root, domain, match[1]
 
 
+def article_title(relative, sha):
+    """仅隐藏本机登记版本的后缀，未登记的期次、日期和间隔号保留原样。"""
+    name = relative.rsplit("/", 1)[-1]
+    title, _, code = name.rpartition(" · ")
+    if (title and len(code) in (8, 16, 64) and isinstance(sha, str)
+            and sha.startswith(code) and re.fullmatch(r"[0-9a-f]{64}", sha)):
+        return title
+    return name
+
+
 def archive_folder(domain, name):
     if domain not in ARCHIVE_DOMAINS:
         domain = GENERAL_DOMAIN

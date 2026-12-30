@@ -2,12 +2,13 @@
 import html
 import os
 import stat
+from collections import Counter
 from itertools import accumulate
 from math import ceil
 from pathlib import PurePosixPath
 import re
 
-from . import locations, semantic
+from . import locations, reading_store, semantic
 from .board_style import ROOT_COLOR, branch_color
 from .intake import _file_stamp, inside, plain, source_bytes
 from .library import RequestError
@@ -95,9 +96,20 @@ def _directories(root):
         return sorted((e for e in entries if e.is_dir(follow_symlinks=False)), key=lambda e: e.name)
 
 
-def archive_entries(vault, categories, signed_boards, *, cache=None, dirty=None, containers=None):
+def _registered_versions(vault, mapping):
+    """只取登记表的两列。无登记的历史资料也可以按实际路径阅读。"""
+    with reading_store.reader(vault, ".afr/intake.sqlite") as db:
+        if db is None or not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='articles'").fetchone():
+            return {}
+        return {locations.resolve(folder, mapping): sha for folder, sha in db.execute("SELECT folder,sha FROM articles")
+                if isinstance(folder, str)}
+
+
+def archive_entries(vault, categories, signed_boards, *, cache=None, dirty=None, containers=None, mapping=None):
     """新目录、签发、路径或分类变化立即重查。热监听另行轮询外部改动，手动刷新全查。"""
     catalog, current = {}, {}
+    mapping = locations.load(vault) if mapping is None else mapping
+    versions = _registered_versions(vault, mapping)
     for top in ("资料档案", "资料库"):
         root = inside(vault, top)
         if containers is not None:
@@ -112,11 +124,12 @@ def archive_entries(vault, categories, signed_boards, *, cache=None, dirty=None,
             for folder in folders:
                 relative = f"{top}/{item.name}" if direct else f"{top}/{item.name}/{folder.name}"
                 area = item.name if item.name in AREAS else categories.get(relative, "综合研究")
-                title, separator, version = folder.name.rpartition(" · ")
-                versioned = separator and re.fullmatch("[0-9a-f]{16,64}", version)
+                # 同名、同编号甚至同一短摘要都不能证明是同一份原文。只折叠明确迁移的两个位置。
+                identity = locations.resolve(relative, mapping) if relative in mapping else relative
+                version = versions.get(identity)
                 signed = signed_boards.get(relative)
                 previous = cache.get(folder.path) if cache is not None else None
-                metadata = (signed, area)
+                metadata = (signed, area, version)
                 if (previous and dirty is not None and folder.path not in dirty
                         and folder.inode() == previous[0][0][1] and previous[0][1:] == metadata):
                     key, entry = previous
@@ -128,13 +141,12 @@ def archive_entries(vault, categories, signed_boards, *, cache=None, dirty=None,
                     entry = None
                     if direct or _regular(f"{folder.path}/固定原文.md"):
                         board = signed or f"{relative}/文章白板.canvas"
-                        entry = (area, relative, title if versioned else folder.name,
+                        entry = (area, relative, locations.article_title(relative, version),
                                  board if _regular(inside(vault, board)) else None)
                 current[folder.path] = key, entry
                 if entry is None:
                     continue
-                identity = version if versioned else relative
-                if identity not in catalog or top == "资料档案":
+                if identity not in catalog or identity == relative:
                     catalog[identity] = entry
     if cache is not None:
         cache.clear()
@@ -213,10 +225,16 @@ def _range_titles(group, bounds):
     for series in similar.values():
         if len(series) < 2:
             continue
-        start = max(7, len(os.path.commonprefix(series)) - 3)
-        for title in series:
+        # 另一小组可能在很早的位置就不同。用排序后最相近的邻居找出本组期次。
+        series.sort()
+        for i, title in enumerate(series):
+            neighbors = series[max(0, i - 1):i] + series[i + 1:i + 2]
+            common = max(len(os.path.commonprefix((title, other))) for other in neighbors)
+            start = max(7, common - 3)
             short[title] = title[:7] + "…" + title[start:start + 9] + ("…" if len(title) > start + 9 else "")
-    return short
+    # 多个不同系列仍可能恰好截出同一段。宁可显示完整标题，也不让不同期次难以辨别。
+    duplicates = {label for label, count in Counter(short.values()).items() if count > 1}
+    return {title: title if label in duplicates else label for title, label in short.items()}
 
 
 def full_catalog(area, group, node, dump, heights, sizes):
@@ -325,9 +343,9 @@ def _catalog_pages(group, area, color, node, dump, heights, sizes, publication):
 
 
 def archive_pages(vault, categories, node, dump, height, *, signed_boards=None, entry_cache=None,
-                  heights=None, dirty=None, containers=None, groups=None, publication=None):
+                  heights=None, dirty=None, containers=None, groups=None, publication=None, mapping=None):
     entries = archive_entries(vault, categories, signed_boards or {}, cache=entry_cache, dirty=dirty,
-                              containers=containers)
+                              containers=containers, mapping=mapping)
     cards = [node("root", f"# 资料档案\n\n[[{HOME}|返回阅读首页]]", ROOT_COLOR, 0, 0, 1080, 134)]
     pages, sizes = {}, {}
     for index, area in enumerate(AREAS):

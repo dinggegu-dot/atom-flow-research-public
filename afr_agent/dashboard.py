@@ -622,7 +622,7 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
             if as_canvas and position < len(articles) - 20:
                 continue
         folder = locations.resolve(row["folder"], mapping)
-        name = folder.rsplit("/", 1)[-1].rsplit(" · ", 1)[0]
+        name = locations.article_title(folder, sha)
         board = f"{folder}/文章白板.canvas"
         if as_canvas and row["phase"] == "ready":
             board = _signed_board(vault, sha, row["folder"], board, mapping)
@@ -710,7 +710,7 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         for hrow in human_rows:
             hsha = hrow["sha256"]
             hfolder = locations.resolve(hrow["folder"], mapping)
-            hname = hfolder.rsplit("/", 1)[-1].rsplit(" · ", 1)[0]
+            hname = locations.article_title(hfolder, hsha)
             top_issue = ""
             try:
                 hinfo = semantic.inspect_human_review(vault, hsha)
@@ -861,7 +861,8 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
                           cache=cache, pending_files=pending_files, previews_pending=previews_pending)
             ready = db.execute("SELECT sha256,folder FROM workflow WHERE phase='ready'").fetchall()
         cache._sample()
-        categories, signed_boards = cache.navigation(vault, ready, locations.load(vault))
+        mapping = locations.load(vault)
+        categories, signed_boards = cache.navigation(vault, ready, mapping)
         containers = {}
         try:
             old = source_bytes(manifest)
@@ -873,7 +874,7 @@ def refresh_canvas(vault, *, active=(), warning=None, circuit=None, unsupported=
         pages = reading_canvas.archive_pages(
             vault, categories, knowledge._text_node, _compact_canvas, knowledge._card_height,
             signed_boards=signed_boards, entry_cache=cache.entries, heights=cache.heights, dirty=cache.dirty,
-            containers=containers, groups=groups, publication=publication,
+            containers=containers, groups=groups, publication=publication, mapping=mapping,
         )
         cache.containers = containers
         cache.track(vault)
