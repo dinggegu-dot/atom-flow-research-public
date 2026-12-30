@@ -10,13 +10,15 @@ import re
 import sqlite3
 import stat
 import tempfile
-from threading import Event
+from threading import Event, local
 import time
 
-from . import entities, locations, runtime, semantic, storage
-from .intake import (SUPPORTED, InboxChanged, check_inbox_identity, check_intake_roots, digest,
+from . import article_queue, baseline, entities, intake, locations, reading_store, runtime, semantic, storage, watch_inventory
+from .watch_inventory import stamp as _stamp
+from .inbox_delta import IntakeWindow
+from .intake import (SUPPORTED, InboxChanged, InboxUnavailable, check_inbox_identity, check_intake_roots,
                      exclusive_json, inbox_files, inbox_identity, inside, library_originals,
-                     private_json, scan, source_bytes)
+                     private_json, scan)
 from .library import RequestError
 
 RETRY_LIMIT = 3
@@ -48,7 +50,7 @@ KNOWLEDGE_MAX_WAIT_SECONDS = 120
 KNOWLEDGE_CURATOR_WAIT_SECONDS = 30
 KNOWLEDGE_FINAL_REVIEW_GRACE_SECONDS = 5
 KNOWLEDGE_MODES = ("curator", "batch")
-ARTICLE_NEEDS_RETRY = frozenset({"review_requires_human"})
+ARTICLE_NEEDS_RETRY = frozenset({"review_requires_human", "requires_ocr", "oversized_unit"})
 
 
 def resolve_article_workers(value=None):
@@ -86,8 +88,18 @@ def resolve_knowledge_workers(value=None):
 def database(vault):
     state = inside(vault, ".afr")
     state.mkdir(exist_ok=True)
-    db = storage.connect(inside(vault, ".afr/workflow.sqlite"))
-    db.row_factory = sqlite3.Row
+    path = inside(vault, ".afr/workflow.sqlite")
+    db = storage.connect(path)
+    try:
+        db.row_factory = sqlite3.Row
+        storage.initialize(db, path, _create_schema)
+        return db
+    except BaseException:
+        db.close()
+        raise
+
+
+def _create_schema(db):
     db.execute("""CREATE TABLE IF NOT EXISTS workflow (
         sha256 TEXT PRIMARY KEY, folder TEXT NOT NULL, admitted INTEGER NOT NULL,
         phase TEXT NOT NULL DEFAULT 'admitted', error TEXT,
@@ -123,25 +135,51 @@ def database(vault):
     columns = {row[1] for row in db.execute("PRAGMA table_info(workflow_events)")}
     if "detail" not in columns:
         db.execute("ALTER TABLE workflow_events ADD COLUMN detail TEXT")
+    db.execute("CREATE INDEX IF NOT EXISTS workflow_admitted ON workflow(admitted)")
+    db.execute("CREATE INDEX IF NOT EXISTS workflow_ready ON workflow(admitted) WHERE phase='ready'")
     db.execute("CREATE INDEX IF NOT EXISTS workflow_events_scope ON workflow_events(kind,scope,id)")
-    return db
+    db.execute("CREATE INDEX IF NOT EXISTS workflow_events_timeline ON workflow_events(scope,kind,at)")
+    # 首次迁移会写入一行版本标识，不把写锁带给调用者。
+    with db:
+        article_queue.initialize(db)
+        watch_inventory.track_admissions(db)
 
 
-def status(vault):
-    with contextlib.closing(database(vault)) as db:
-        articles = [
-            dict(row) for row in db.execute(
+def status(vault, *, connection=None, compact=False):
+    """完整状态沿用现有字段。查看空库或旧库时不创建数据库或迁移表。"""
+    # 监听线程在自己的事务提交后直接读同一连接，避免与后台线程关闭 WAL 的时点竞争。
+    context = (contextlib.nullcontext(connection) if connection is not None
+               else reading_store.reader(vault, ".afr/workflow.sqlite"))
+    with context as db:
+        tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")} if db else set()
+        if "workflow" not in tables:
+            return {"articles": [], "cross_article_review": None, "knowledge_summary": None}
+        if compact:
+            # 常驻进程只需要数量。完整详情仍由 status 按需查询，不在每轮构造所有文章和待办。
+            errors = Counter()
+            total = ready = 0
+            for phase, error, count in db.execute("SELECT phase,error,count(*) FROM workflow GROUP BY phase,error"):
+                total += count
+                if phase == "ready":
+                    ready += count
+                if error:
+                    errors[error] += count
+            report = {"article_totals": dict(total=total, ready=ready, article_errors=dict(errors))}
+        else:
+            report = {"articles": [dict(row) for row in db.execute(
                 "SELECT sha256,folder,admitted,phase,error,attempts,next_at,question_count,deferred "
                 "FROM workflow ORDER BY admitted, rowid"
-            )
-        ]
+            )]}
         columns = "state,error,attempts,result"
-        review = db.execute(f"SELECT {columns} FROM cross_article_review ORDER BY rowid DESC LIMIT 1").fetchone()
-        knowledge = db.execute(f"SELECT {columns} FROM knowledge_batches ORDER BY rowid DESC LIMIT 1").fetchone()
-    mapping = locations.load(vault)
-    for row in articles:
-        row["folder"] = locations.resolve(row["folder"], mapping)
-        row["deferred"] = json.loads(row["deferred"]) if row["deferred"] is not None else []
+        review = (db.execute(f"SELECT {columns} FROM cross_article_review ORDER BY rowid DESC LIMIT 1").fetchone()
+                  if "cross_article_review" in tables else None)
+        knowledge = (db.execute(f"SELECT {columns} FROM knowledge_batches ORDER BY rowid DESC LIMIT 1").fetchone()
+                     if "knowledge_batches" in tables else None)
+    if not compact:
+        mapping = locations.load(vault)
+        for row in report["articles"]:
+            row["folder"] = locations.resolve(row["folder"], mapping)
+            row["deferred"] = json.loads(row["deferred"]) if row["deferred"] is not None else []
 
     def details(row):
         if row is None:
@@ -150,7 +188,7 @@ def status(vault):
         value["result"] = json.loads(value["result"]) if value["result"] else None
         return value
 
-    return {"articles": articles, "cross_article_review": details(review), "knowledge_summary": details(knowledge)}
+    return {**report, "cross_article_review": details(review), "knowledge_summary": details(knowledge)}
 
 
 def process_article(vault, identifier, approvals, *, preserve_original, runtime_config=None):
@@ -208,7 +246,12 @@ def _exception_detail(exc):
 def record_failure(db, row, exc):
     error = str(exc) if isinstance(exc, RequestError) else "local_io_failed"
     detail = _exception_detail(exc)
-    attempts = 0 if error == "local_only" else row["attempts"] + 1
+    if error == "local_only":
+        with db:
+            article_queue.pause(db, [row["sha256"]])
+            _event(db, row["sha256"], "article_failed", error, detail=detail)
+        return error, detail
+    attempts = row["attempts"] + 1
     next_at = 0 if error in ARTICLE_NEEDS_RETRY else int(time.time()) + _retry_delay(error, attempts)
     with db:
         if error in {"revision_changed", "existing_question_required"}:
@@ -270,7 +313,7 @@ def _signed_knowledge_terms(vault, db, versions, folders):
 
 
 def _related_knowledge_sources(vault, db, new, candidates, folders, limit):
-    from .knowledge import STATE, _words
+    from .knowledge import STATE, _state, _words
 
     if not candidates or not limit:
         return []
@@ -280,7 +323,7 @@ def _related_knowledge_sources(vault, db, new, candidates, folders, limit):
     terms = _signed_knowledge_terms(vault, db, candidates, folders)
     labels = defaultdict(list)
     try:
-        ledger = semantic.read_json(inside(vault, f"{STATE}/ledger.json"))
+        ledger = _state(inside(vault, f"{STATE}/ledger.json"), select=lambda *_: ("sha256",))
     except (OSError, RequestError):
         ledger = {}
     eligible = set(candidates) & terms.keys()
@@ -505,41 +548,62 @@ def _in_final_review(vault, sha):
     return any(folder.glob("*-reader.json")) or any(folder.glob("*-source_topics.json"))
 
 
+def _knowledge_rows(db, allowed, *, unassigned_only=False):
+    """只读可供知识总结使用的签发稿。等待中的原文不查签发时间，不读目录。"""
+    if not allowed:
+        return []
+    where = "AND s.sha256 IS NULL" if unassigned_only else ""
+    params = ()
+    if len(allowed) <= 256:
+        # 刚授权一篇时按主键找它，避免为大量未获准的签发稿逐篇查时间和排序。
+        params = tuple(allowed)
+        where += " AND w.sha256 IN (" + ",".join("?" for _ in params) + ")"
+    rows = db.execute(f"""SELECT w.sha256,w.folder,s.scope,
+        COALESCE((SELECT e.at FROM workflow_events e WHERE e.kind='article_signed' AND e.scope=w.sha256
+                  ORDER BY e.id DESC LIMIT 1), w.admitted) AS signed_at
+        FROM workflow w LEFT JOIN knowledge_sources s USING(sha256)
+        WHERE w.phase='ready' {where} ORDER BY w.admitted,w.rowid""", params)
+    return [row for row in rows if row["sha256"] in allowed]
+
+
+def _new_knowledge_at(vault, db, allowed, approved, knowledge_mode, now):
+    """派发和领取共享同一等待条件。只须区分还有零篇、一篇或多篇可签发。"""
+    earliest = min((row["signed_at"] for row in approved if row["scope"] is None), default=None)
+    if earliest is None:
+        return None
+    ready_at = earliest + (KNOWLEDGE_CURATOR_WAIT_SECONDS if knowledge_mode == "curator"
+                           else KNOWLEDGE_MAX_WAIT_SECONDS)
+    if now >= ready_at + KNOWLEDGE_FINAL_REVIEW_GRACE_SECONDS:
+        return ready_at
+    # 退避、耗尽重试、需要人工处理或未获准的文章均不能拖住已签发批次。
+    last = None
+    for row in db.execute("SELECT sha256,error,attempts,next_at FROM workflow WHERE phase!='ready'"):
+        error = row["error"]
+        if (row["sha256"] not in allowed or error in ARTICLE_NEEDS_RETRY
+                or row["attempts"] >= retry_limit_for(error)
+                or (error not in (None, "local_only") and row["next_at"] > now)):
+            continue
+        if now < ready_at or last is not None:
+            return ready_at
+        last = row["sha256"]
+    if last is None:
+        return now
+    return ready_at + KNOWLEDGE_FINAL_REVIEW_GRACE_SECONDS if _in_final_review(vault, last) else ready_at
+
+
 def _claim_knowledge_batch(vault, db, approvals, *, runtime_config=None, knowledge_mode="batch",
                            active_scopes=frozenset(), excluded_terms=frozenset(),
                            preferred_avoid_domains=frozenset(), split_unrelated=False):
     config = runtime.ensure(runtime_config)
-    rows = db.execute("""SELECT w.sha256,w.folder,w.phase,w.error,w.attempts,w.next_at, s.scope,
-        COALESCE((SELECT e.at FROM workflow_events e WHERE e.kind='article_signed' AND e.scope=w.sha256
-                  ORDER BY e.id DESC LIMIT 1), w.admitted) AS signed_at
-        FROM workflow w LEFT JOIN knowledge_sources s USING(sha256) ORDER BY w.admitted,w.rowid""").fetchall()
     allowed = semantic.approved_versions(approvals, destination=config.required_destinations(runtime.KNOWLEDGE_ROLES))
-    approved = [row for row in rows if row["sha256"] in allowed]
+    approved = _knowledge_rows(db, allowed)
     now = time.time()
-    # 失败退避、耗尽重试或需要人工处理的文章不拖住已签发批次，迟签材料在后续批次补入。
-    active_pending = [
-        row for row in approved
-        if row["phase"] != "ready"
-        and row["error"] not in ARTICLE_NEEDS_RETRY
-        and row["attempts"] < retry_limit_for(row["error"])
-        and not (row["error"] not in (None, "local_only") and row["next_at"] > now)
-    ]
-    pending_articles = bool(active_pending)
-    wait_limit = KNOWLEDGE_CURATOR_WAIT_SECONDS if knowledge_mode == "curator" else KNOWLEDGE_MAX_WAIT_SECONDS
-    cutoff = now - wait_limit
-    unassigned_ready = [row["signed_at"] for row in approved if row["phase"] == "ready" and row["scope"] is None]
-    earliest_ready = min(unassigned_ready, default=None)
-    overdue = earliest_ready is not None and earliest_ready <= cutoff
-    if (overdue and len(active_pending) == 1
-            and _in_final_review(vault, active_pending[0]["sha256"])
-            and earliest_ready > cutoff - KNOWLEDGE_FINAL_REVIEW_GRACE_SECONDS):
-        # 常规等待到期时，若只剩一篇且已进入签发前校读，最多再宽限一次 5 秒。
-        overdue = False
-    versions = [row["sha256"] for row in approved if row["phase"] == "ready"]
+    ready_at = _new_knowledge_at(vault, db, allowed, approved, knowledge_mode, now)
+    versions = [row["sha256"] for row in approved]
     folders = {row["sha256"]: row["folder"] for row in approved}
     state, manifest = _knowledge_batch(
         vault, db, versions, folders,
-        allow_new=not pending_articles or overdue, mode=knowledge_mode,
+        allow_new=ready_at is not None and ready_at <= now, mode=knowledge_mode,
         active_scopes=active_scopes, excluded_terms=excluded_terms,
         preferred_avoid_domains=preferred_avoid_domains,
         split_unrelated=split_unrelated,
@@ -607,11 +671,11 @@ def seed_baseline(vault, inbox, *, legacy_roots=(), legacy_db=None):
         if path.exists():
             raise RequestError("baseline_exists")
         identity = inbox_identity(inbox)
-        historical = {digest(source_bytes(file)) for file in library_originals(vault)}
+        historical = {intake.source_digest(file) for file in library_originals(vault)}
         for root in (inbox, *legacy_roots):
             if not root.is_dir():
                 raise RequestError("invalid_path")
-            historical.update(digest(source_bytes(file)) for file in inbox_files(root, strict=True)
+            historical.update(intake.source_digest(file) for file in inbox_files(root, strict=True)
                               if file.suffix.lower() in SUPPORTED)
         for filename, queries in (
             ("intake.sqlite", {"articles": "SELECT sha FROM articles",
@@ -635,10 +699,8 @@ def seed_baseline(vault, inbox, *, legacy_roots=(), legacy_db=None):
             raise RequestError("invalid_baseline")
         if inbox_identity(inbox) != identity:
             raise RequestError("inbox_changed")
-        if (all(entry.name in {".afr", ".obsidian", ".DS_Store"} for entry in vault.iterdir())
-                and all(entry.name == "workflow.lock" for entry in path.parent.iterdir())
-                and not legacy_roots and legacy_db is None):
-            domain_index.initialize(vault)
+        if not legacy_roots and legacy_db is None:
+            domain_index.initialize_if_empty(vault)
         exclusive_json(path, {"version": 1, "inbox": identity, "sha256": sorted(historical)})
     return {"historical_versions": len(historical)}
 
@@ -647,21 +709,18 @@ class BaselineError(RequestError):
     """自动授权基线不可用，本次只收录本地原文。"""
 
 
-def read_baseline(path):
+def _historical(path, previous=None):
     try:
-        state = private_json(path, 100 * 1024 * 1024)
+        return baseline.read(path, previous)
     except FileNotFoundError as exc:
         raise BaselineError("baseline_required") from exc
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, RecursionError) as exc:
         raise BaselineError("invalid_baseline") from exc
-    versions = semantic.approved_hashes(state, "sha256") if isinstance(state, dict) else frozenset()
-    binding = state.get("inbox") if isinstance(state, dict) else None
-    if (not isinstance(binding, list) or len(binding) != 3 or not isinstance(binding[0], str)
-            or any(type(value) is not int or value < 0 for value in binding[1:])
-            or state.get("version") != 1 or not isinstance(state.get("sha256"), list)
-            or len(versions) != len(state["sha256"])):
-        raise BaselineError("invalid_baseline")
-    return state, versions
+
+
+def read_baseline(path):
+    snapshot = _historical(path)
+    return json.loads(snapshot.raw), snapshot.versions
 
 
 def _rebind_baseline_unlocked(vault, inbox, *, old_device, new_device):
@@ -703,26 +762,34 @@ def _rebind_baseline_unlocked(vault, inbox, *, old_device, new_device):
     return {**result, "rebound": True}
 
 
-def load_baseline(vault, inbox, approvals, *, auto_rebind_device=False):
+def _bound_baseline(vault, inbox, approvals, *, auto_rebind_device=False, previous=None):
     check_intake_roots(vault, inbox)
     if approvals is None:
         raise RequestError("approval_path_required")
     for root in (vault, inbox):
         if approvals.resolve().is_relative_to(root.resolve()) or approvals.absolute().is_relative_to(root.absolute()):
             raise RequestError("invalid_approval_path")
-    state, versions = read_baseline(inside(vault, ".afr/automatic-baseline.json"))
-    current = inbox_identity(inbox)
-    if state["inbox"] != current:
-        # macOS 重启后 APFS 设备号 st_dev 可能顺延；仅当规范路径与目录 inode 完全一致且显式启用自愈时安全更新设备号。
-        if (auto_rebind_device
-                and state["inbox"][0] == current[0]
-                and state["inbox"][2] == current[2]
-                and state["inbox"][1] != current[1]):
-            _rebind_baseline_unlocked(vault, inbox, old_device=state["inbox"][1], new_device=current[1])
-            state, versions = read_baseline(inside(vault, ".afr/automatic-baseline.json"))
-        if state["inbox"] != current:
+    path = inside(vault, ".afr/automatic-baseline.json")
+    snapshot = _historical(path, previous)
+    try:
+        current = tuple(inbox_identity(inbox))
+    except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
+        raise InboxUnavailable("invalid_path") from exc
+    if snapshot.binding != current:
+        # macOS 重启后设备号可能顺延；仅当路径和 inode 未变且显式启用自愈时更新。
+        prior = snapshot.binding
+        if (auto_rebind_device and prior[0] == current[0] and prior[2] == current[2]
+                and prior[1] != current[1]):
+            _rebind_baseline_unlocked(vault, inbox, old_device=prior[1], new_device=current[1])
+            snapshot = _historical(path)
+        if snapshot.binding != current:
             raise BaselineError("invalid_baseline")
-    return state["inbox"], versions
+    return snapshot
+
+
+def load_baseline(vault, inbox, approvals, *, auto_rebind_device=False):
+    snapshot = _bound_baseline(vault, inbox, approvals, auto_rebind_device=auto_rebind_device)
+    return list(snapshot.binding), snapshot.versions
 
 
 def rebind_baseline(vault, inbox, *, old_device, new_device):
@@ -849,9 +916,13 @@ class RuntimeCircuitBreaker:
 
 
 class WatchJobs:
-    """监听器跨扫描保留正在运行的任务，所有状态库写入均由监听主线程串行完成。"""
+    """跨轮保留任务。单路知识处理可用独立连接提交回执，主线程负责文章和多路调度。"""
 
-    def __init__(self, *, article_workers=None, knowledge_workers=None):
+    def __init__(self, *, article_workers=None, knowledge_workers=None, intake_batch_size=None):
+        if intake_batch_size is not None and (type(intake_batch_size) is not int or not 1 <= intake_batch_size <= 256):
+            raise RequestError("invalid_request")
+        self.intake_batch_size = intake_batch_size
+        self.pending_paths = ()
         self.article_workers = resolve_article_workers(article_workers)
         self.knowledge_workers = resolve_knowledge_workers(knowledge_workers)
         self._article_pool = ThreadPoolExecutor(max_workers=self.article_workers)
@@ -863,14 +934,25 @@ class WatchJobs:
         self._next_retry = None
         self.breaker = RuntimeCircuitBreaker()
         self.stopping = Event()
+        self.idle = None
+        self.inventory = None
+        self.baseline = None
+        self.validated_intake_roots = None
+        self._settle_at = None
+        from .knowledge import SourceDateIndex
+        self.dates = SourceDateIndex()
+        self.date_inputs = None
+        self.date_revision = None
 
     def __enter__(self):
         return self
 
     def __exit__(self, *exc):
         self.stopping.set()
-        self._article_pool.shutdown(cancel_futures=True)
-        self._knowledge_pool.shutdown(cancel_futures=True)
+        try:
+            self._article_pool.shutdown(cancel_futures=True)
+        finally:
+            self._knowledge_pool.shutdown(cancel_futures=True)
 
     def _active_total(self):
         running_kb = len(self._knowledge_lanes) + (1 if self._knowledge is not None and not self._knowledge.done() else 0)
@@ -905,33 +987,37 @@ class WatchJobs:
     def schedule_articles(self, vault, db, approvals, preserve_original, attempted=None, *, runtime_config=None):
         config = runtime.ensure(runtime_config)
         running = {row["sha256"] for row in self.articles.values()}
-        allowed = semantic.approved_versions(approvals, destination=config.required_destinations(runtime.ARTICLE_ROLES))
+        required = config.required_destinations(runtime.ARTICLE_ROLES)
+        allowed = semantic.approved_versions(approvals, destination=required)
         now = time.time()
         self._next_retry = self.breaker.next_wakeup(now=now)
+        candidates, wake = article_queue.candidates(
+            db, allowed=allowed, running=running, attempted=attempted, blocked=ARTICLE_NEEDS_RETRY,
+            retry_limit=retry_limit_for, capacity=self.article_workers - len(self.articles), now=now,
+        )
+        if wake is not None and (self._next_retry is None or wake < self._next_retry):
+            self._next_retry = wake
+
+        def recheck(rows):
+            current = semantic.approved_versions(approvals, destination=required)
+            revoked = [row["sha256"] for row in rows if row["sha256"] not in current]
+            if revoked:
+                with db:
+                    article_queue.pause(db, revoked)
+            return [row for row in rows if row["sha256"] in current]
+
+        # 查询额度可能启动供应商 CLI。仅在确有获准任务、到期且有执行名额时查询。
+        if not candidates or not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
+            return
+        candidates = recheck(candidates)
+        if not candidates:
+            return
         worker_cap = self._effective_article_limit(config)
-        rows = db.execute("SELECT * FROM workflow WHERE phase!='ready' ORDER BY admitted,rowid").fetchall()
-        for row in rows:
-            sha, error = row["sha256"], row["error"]
-            if sha in running or (attempted is not None and sha in attempted) or error in ARTICLE_NEEDS_RETRY:
-                continue
-            if sha not in allowed:
-                if error != "local_only":
-                    with db:
-                        db.execute("UPDATE workflow SET error='local_only' WHERE sha256=?", (sha,))
-                continue
-            if error != "local_only" and row["attempts"] >= retry_limit_for(error):
-                continue
-            if len(self.articles) >= worker_cap:
-                continue
-            if not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
-                wakeup = self.breaker.next_wakeup(now=now)
-                if wakeup is not None and (self._next_retry is None or wakeup < self._next_retry):
-                    self._next_retry = wakeup
+        # 查询额度时可能已经撤权。任务真正调用模型前还会按目的地再检查一次。
+        for row in recheck(candidates):
+            if len(self.articles) >= worker_cap or not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
                 break
-            if error != "local_only" and row["next_at"] > now:
-                if self._next_retry is None or row["next_at"] < self._next_retry:
-                    self._next_retry = row["next_at"]
-                continue
+            sha = row["sha256"]
             with db:
                 _event(db, sha, "article_started")
             if attempted is not None:
@@ -984,6 +1070,25 @@ class WatchJobs:
                     self._knowledge = None
                 if not self.breaker.allow_dispatch(active_count=self._active_total(), now=now):
                     return
+                # 没有获准的新来源和到期批次时，不再不断启动空任务占住监听器。
+                if db is not None:
+                    config = runtime.ensure(runtime_config)
+                    allowed = semantic.approved_versions(
+                        approvals, destination=config.required_destinations(runtime.KNOWLEDGE_ROLES))
+                    pending = db.execute(
+                        "SELECT next_at,error,attempts FROM knowledge_batches WHERE state IN ('working','pending')"
+                    ).fetchall()
+                    due = any(row["attempts"] < retry_limit_for(row["error"]) and row["next_at"] <= now
+                              for row in pending)
+                    if not due:
+                        rows = _knowledge_rows(db, allowed, unassigned_only=True)
+                        ready_at = _new_knowledge_at(vault, db, allowed, rows, knowledge_mode, now)
+                        if ready_at is None:
+                            return
+                        if ready_at > now:
+                            if self._next_retry is None or ready_at < self._next_retry:
+                                self._next_retry = ready_at
+                            return
                 if knowledge_mode != "batch":
                     self._knowledge = self._knowledge_pool.submit(
                         _knowledge_worker, vault, approvals, runtime_config, knowledge_mode,
@@ -1031,13 +1136,17 @@ class WatchJobs:
 
     def wait(self, seconds):
         futures = list(self.articles)
-        if self._knowledge is not None and not self._knowledge.done():
+        if self._knowledge is not None:
             futures.append(self._knowledge)
-        futures.extend(f for f in self._knowledge_lanes if not f.done())
-        if self.articles or self._knowledge_lanes or self._next_retry is not None:
+        futures.extend(self._knowledge_lanes)
+        if futures or self._next_retry is not None:
             seconds = min(seconds, 3)
         if len(self.articles) < self.article_workers and self._next_retry is not None:
             seconds = min(seconds, max(0, self._next_retry - time.time()))
+        if self.idle is not None:
+            seconds = min(seconds, max(0, self.idle["wake"] - time.time()))
+        if self._settle_at is not None:
+            seconds = min(seconds, max(0, self._settle_at - time.time()))
         if futures:
             wait(futures, timeout=seconds, return_when=FIRST_COMPLETED)
         else:
@@ -1057,17 +1166,19 @@ def _maybe_refresh_fast_outputs(vault, db, errors):
             return None
         ledger_sig = fast_index._stat_sig(inside(vault, f"{knowledge.STATE}/ledger.json"))
         stamp_path = inside(vault, fast_index.OUTPUTS_STAMP_PATH)
-        if (stamp_path.is_file()
-                and inside(vault, fast_index.INDEX_PATH).is_file()
-                and inside(vault, fast_index.ROTATION_OUTBOX_PATH).is_file()
-                and inside(vault, fast_index.CLAIMS_OUTBOX_PATH).is_file()
-                and inside(vault, fast_index.TECH_OUTBOX_PATH).is_file()
-                and inside(vault, fast_index.EVENTS_OUTBOX_PATH).is_file()):
+        if stamp_path.is_file():
             try:
                 prev = json.loads(stamp_path.read_text(encoding="utf-8"))
-                if (prev.get("schema") == "afr50-outputs-v4"
+                database_sigs = fast_index.output_database_signatures(vault)
+                if (fast_index.OUTPUTS_STAMP_VERSION == prev.get("schema")
+                        and prev.get("index_schema") == fast_index.INDEX_SCHEMA_VERSION
                         and prev.get("signed_articles") == len(ready_shas)
-                        and prev.get("ledger_sig") == ledger_sig):
+                        and prev.get("signed_hash") == fast_index._version_hash(ready_shas)
+                        and prev.get("locations_sig") == fast_index._stat_sig(vault / locations.MANIFEST)
+                        and prev.get("taxonomy_sig") == fast_index._stat_sig(entities.shared_taxonomy_path())
+                        and prev.get("ledger_sig") == ledger_sig
+                        and "missing" not in database_sigs.values()
+                        and prev.get("database_sigs") == database_sigs):
                     return None
             except (OSError, ValueError):
                 pass
@@ -1077,22 +1188,124 @@ def _maybe_refresh_fast_outputs(vault, db, errors):
         return None
 
 
+_last_cycle = local()
+
+
+def _watch_inputs(vault, approvals, legacy_db):
+    paths = [vault / name for name in (
+        CONTROL_QUEUE_DIR, ".afr/automatic-baseline.json", locations.MANIFEST, ".afr/legacy-import-manifest.json",
+        "资料导入清单.json", ".afr/knowledge-summary/ledger.json", ".afr/knowledge-summary/views.dirty",
+    )]
+    paths.extend(p for p in (approvals, legacy_db, entities.shared_taxonomy_path()) if p is not None)
+    return tuple(_stamp(p) for p in paths)
+
+
+def _watch_outputs(vault):
+    # WAL 存在时数据库主文件时间可以保持不变。外部 retry/补录也必须唤醒。
+    from . import fast_index
+
+    databases = (".afr/columns.sqlite", *fast_index.OUTPUT_DATABASES)
+    return (watch_inventory.queue_files(vault), _stamp(vault / fast_index.OUTPUTS_STAMP_PATH),
+            *(_stamp(vault / (name + suffix)) for name in databases for suffix in ("", "-wal")))
+
+
+def _busy(jobs):
+    return jobs is not None and (jobs.articles or jobs._knowledge is not None or jobs._knowledge_lanes
+                                 or jobs.stopping.is_set() or jobs.breaker.snapshot() is not None)
+
+
+def _idle_hit(snapshot, options, inputs, vault):
+    if (not snapshot or snapshot["options"] != options or snapshot["inputs"] != inputs
+            or snapshot["wake"] <= time.time() or snapshot["outputs"] != _watch_outputs(vault)):
+        return False
+    return watch_inventory.same_inbox(snapshot)
+
+
+def _next_work(db, jobs, approvals, runtime_config):
+    if db.execute("SELECT 1 FROM workflow w WHERE phase='ready' AND NOT EXISTS "
+                  "(SELECT 1 FROM domain_navigation_verified d WHERE d.sha256=w.sha256) LIMIT 1").fetchone():
+        return 0  # 缺失的领域索引可能由用户补回
+    due = [jobs._next_retry] if jobs is not None and jobs._next_retry is not None else []
+    for row in db.execute("SELECT next_at,attempts,error FROM workflow WHERE phase!='ready' AND error IS NOT 'local_only' "
+                          "UNION ALL SELECT next_at,attempts,error FROM knowledge_batches "
+                          "WHERE state IN ('working','pending')"):
+        if (row["error"] not in ARTICLE_NEEDS_RETRY and row["error"] != "local_only"
+                and row["attempts"] < retry_limit_for(row["error"])):
+            due.append(row["next_at"])
+    if jobs is None:
+        config = runtime.ensure(runtime_config)
+        allowed = semantic.approved_versions(
+            approvals, destination=config.required_destinations(runtime.KNOWLEDGE_ROLES))
+        if allowed and any(sha in allowed for sha, in db.execute(
+                "SELECT w.sha256 FROM workflow w LEFT JOIN knowledge_sources s USING (sha256) "
+                "WHERE phase='ready' AND s.sha256 IS NULL")):
+            return 0
+    return min(due, default=float("inf"))
+
+
+def _unavailable_inbox(vault, inbox, jobs, compact, exc):
+    if jobs is None or jobs.validated_intake_roots != (vault, inbox):
+        raise exc
+    # 投放目录可能在同步、挂载或移动时短暂不可用。恢复后从磁盘重核清单和授权。
+    jobs.inventory = jobs.baseline = jobs.idle = jobs._settle_at = None
+    return {"collected": 0, "settling": 0, "renamed": 0, "errors": [], "unsupported": [],
+            **status(vault, compact=compact), "warning": {"code": "inbox_unavailable", "mode": "local_intake_only"}}
+
+
 def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=False, new_articles=False,
           legacy_db=None, rename_generic=False, jobs=None, runtime_config=None, knowledge_mode="batch",
-          article_workers=None, auto_rebind_device=False):
+          article_workers=None, auto_rebind_device=False, startup_clock=None, compact=False):
+    holder = jobs if jobs is not None else _last_cycle
+    options = (vault, inbox, approvals, settle_seconds, preserve_original, new_articles, legacy_db,
+               rename_generic, runtime_config, knowledge_mode, article_workers, auto_rebind_device, compact)
+    policy = approvals
+    inputs = _watch_inputs(vault, policy, legacy_db)
+    snapshot = getattr(holder, "idle", None)
+    if not _busy(jobs) and _idle_hit(snapshot, options, inputs, vault):
+        return dict(snapshot["result"])
+    holder.idle = None
+    observed = {}
+    started = time.time_ns()
     binding = None
     historical = frozenset()
     warning = None
+    history = None
     if new_articles:
         try:
-            binding, historical = load_baseline(vault, inbox, approvals, auto_rebind_device=auto_rebind_device)
+            history = _bound_baseline(vault, inbox, approvals, auto_rebind_device=auto_rebind_device,
+                                      previous=jobs.baseline if jobs is not None else None)
+            binding, historical = list(history.binding), history.versions
         except BaselineError as exc:
             warning = {"code": str(exc), "mode": "local_intake_only"}
+        except InboxUnavailable as exc:
+            return _unavailable_inbox(vault, inbox, jobs, compact, exc)
+    if jobs is not None:
+        jobs.baseline = history
+    inventory = window = None
+    incremental = jobs is not None and warning is None
+    if jobs is not None:
+        previous, jobs.inventory = jobs.inventory, None
+        jobs._settle_at = None
+        scan_inputs = watch_inventory.context(vault, legacy_db)
+        if incremental and previous and previous.matches(vault, inbox, options, binding, scan_inputs):
+            inventory = previous
     try:
-        scan_options = dict(legacy=legacy_db, settle_seconds=settle_seconds,
+        scan_options = dict(legacy=legacy_db, settle_seconds=settle_seconds, observations=observed,
                             rename_generic=rename_generic and warning is None, expected_inbox=binding)
-        collected = scan(vault, inbox, **scan_options)
-        if binding is not None and collected["added"] and collected["settling"]:
+        scan_options["previews"] = warning is None
+        # 空闲探测一旦发现变化就必须扫描，不能被下一次轮转探测跳过。
+        if inventory and snapshot is None and inventory.no_change():
+            observed = inventory.observed
+            collected = inventory.unchanged_result()
+        else:
+            if incremental:
+                if jobs.intake_batch_size is not None:
+                    window = IntakeWindow(jobs.intake_batch_size, jobs.pending_paths)
+                    scan_options["window"] = window
+                scan_options.update(previous_scan=inventory.observed if inventory else {},
+                                    recheck=inventory.recheck() if inventory else ())
+            collected = scan(vault, inbox, **scan_options)
+        if jobs is None and binding is not None and collected["added"] and collected["settling"]:
             # 同一批在写稳窗口两侧到达时，先补扫一次，避免等长文校读完才收下剩余材料。
             time.sleep(min(settle_seconds, 2))
             next_scan = scan(vault, inbox, **scan_options)
@@ -1102,48 +1315,87 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             next_scan["dates_recorded"] = next_scan.get("dates_recorded", 0) + collected.get("dates_recorded", 0)
             collected = next_scan
         check_inbox_identity(inbox, binding)
+    except InboxUnavailable as exc:
+        return _unavailable_inbox(vault, inbox, jobs, compact, exc)
     except InboxChanged:
         return {"collected": 0, "settling": 0, "renamed": 0, "errors": [], "unsupported": [],
-                **status(vault), "warning": {"code": "inbox_changed", "mode": "local_intake_only"}}
+                **status(vault, compact=compact), "warning": {"code": "inbox_changed", "mode": "local_intake_only"}}
+    if jobs is not None:
+        jobs.validated_intake_roots = (vault, inbox)
     result = {
         "collected": len(collected["added"]), "settling": collected["settling"], "renamed": collected["renamed"],
         "errors": collected["errors"], "unsupported": collected["unsupported"],
     }
     if warning is not None:
         # 只冻结本地原文。待识别到获准投放目录后，再把仍在其中的版本纳入处理队列。
-        return {**result, **status(vault), "warning": warning}
-    if collected.get("dates_recorded"):
-        from . import knowledge
-        try:
-            knowledge.refresh_views(vault, source_dates_changed=True)
-        except (RequestError, OSError, sqlite3.Error) as exc:
-            result["errors"].append({"file": knowledge.OVERVIEW,
-                                     "error": str(exc) if isinstance(exc, RequestError) else "local_io_failed"})
+        return {**result, **status(vault, compact=compact), "warning": warning}
+    if observed.get("previews_pending"):
+        result["previews_pending"] = observed["previews_pending"]
+    if window is not None:
+        jobs.pending_paths = window.pending()
+        if jobs.pending_paths:
+            result["pending_files"] = len(jobs.pending_paths)
+            observed["has_backlog"] = True
+            # 扫描后输出库也可能有新写入，提前返回时也要继续消化积压。
+            jobs._settle_at = time.time()
     admitted = {row["sha256"]: row["folder"] for row in collected["versions"]}
-    if collected["added"]:
-        from . import presentation
-        for item in collected["added"]:
-            try:
-                presentation.write_fast_preview(vault, item["sha256"])
-            except Exception:
-                pass
+    # 预览会写入归属记录。日期检查只认此时的数据库，不能给稍后的外部写入背书。
+    checked_intake = watch_inventory.database_files(vault, "intake.sqlite") if incremental else None
+    added_dates = collected.get("dates_recorded", 0)
+    invalid_view = None
+    try:
+        external_dates = False
+        if incremental and (added_dates or checked_intake != jobs.date_inputs):
+            revision = watch_inventory.date_revision(vault)
+            # 冷启动与首轮扫描之间也可能有人修订旧日期。未经过启动检查的调用者只在首轮完整比对。
+            previous = jobs.date_revision if jobs.date_revision is not None else startup_clock
+            external_dates = watch_inventory.external_dates(
+                previous, revision, added_dates, observed.get("prior_date_revision"))
+            jobs.date_revision, jobs.date_inputs = revision, checked_intake
+        elif jobs is None and startup_clock is not None and not added_dates:
+            external_dates = startup_clock != watch_inventory.date_revision(vault)
+        if added_dates or external_dates:
+            from . import knowledge
+            if external_dates and jobs is not None:
+                # 备份恢复或库外补录可能改了旧日期，不能只按本轮新增的版本判断。
+                jobs.dates = knowledge.SourceDateIndex()
+            knowledge.refresh_views(vault, source_dates_changed=True,
+                                    date_index=jobs.dates if jobs is not None else None,
+                                    changed_sources=observed.get("dated_sources", ()))
+    except (RequestError, OSError, sqlite3.Error) as exc:
+        from . import knowledge
+        if jobs is not None:
+            jobs.date_inputs = jobs.date_revision = ()
+        issue = {"file": knowledge.OVERVIEW,
+                 "error": str(exc) if isinstance(exc, RequestError) else "local_io_failed"}
+        result["errors"].append(issue)
+        if issue["error"] == "invalid_knowledge_state":
+            invalid_view = issue
     now = int(time.time())
+    views_pending = False
     with contextlib.closing(database(vault)) as db:
+        generation = db.execute("PRAGMA data_version").fetchone()[0]
         with db:
             db.executemany("INSERT OR IGNORE INTO workflow (sha256,folder,admitted) VALUES (?,?,?)",
                            ((sha, folder, now) for sha, folder in admitted.items()))
+            # 空扫描件不能通过重试得到新文字。标记后停止调度，不占用研读或知识等待名额。
+            db.executemany("""UPDATE workflow SET error='requires_ocr',next_at=0
+                                WHERE sha256=? AND phase!='ready' AND (error IS NULL OR error='local_only')""",
+                           ((row["sha256"],) for row in collected["versions"] if row.get("readable") is False))
             if binding is not None:
                 # 设备号可由 rebind 更新。只延续同一路径、同一目录 inode 的入队记录。
                 inbox_path, _, inbox_inode = binding
                 db.executemany("INSERT OR IGNORE INTO automatic_admission VALUES (?,?,?)",
                                ((sha, inbox_path, inbox_inode) for sha in admitted if sha not in historical))
+            if incremental:
+                revision = watch_inventory.admission_revision(db)
         if binding is not None:
             admitted_hashes = frozenset(sha for (sha,) in db.execute(
                 "SELECT sha256 FROM automatic_admission WHERE inbox_path=? AND inbox_inode=?",
                 (inbox_path, inbox_inode)))
             approvals = semantic.WatchApprovals(approvals, admitted_hashes, historical,
                                                  inside(vault, ".afr/automatic-baseline.json"), tuple(binding),
-                                                 jobs.stopping if jobs is not None else None)
+                                                 jobs.stopping if jobs is not None else None, history)
         if jobs is None:
             # 单次运行仍同步完成当前可执行的文章，供重放和现有调用方使用。
             with WatchJobs(article_workers=article_workers) as current:
@@ -1185,8 +1437,70 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
                 circuit = None
             if circuit is not None:
                 result["circuit"] = circuit
+        if not _busy(jobs):
+            from . import knowledge
+
+            dirty = vault / knowledge.VIEWS_DIRTY
+            if not invalid_view and _stamp(dirty) and _stamp(vault / knowledge.STATE / "ledger.json"):
+                try:
+                    knowledge.refresh_on_startup(vault, nonblocking=True)
+                except (OSError, ValueError, sqlite3.Error) as exc:
+                    code = str(exc) if isinstance(exc, RequestError) else "local_io_failed"
+                    result["errors"].append({"file": knowledge.OVERVIEW, "error": code})
+                views_pending = _stamp(dirty) is not None
         _maybe_refresh_fast_outputs(vault, db, result["errors"])
-    return {**result, **status(vault)}
+        if (vault / ".afr" / "columns.sqlite").exists():
+            # 专栏是签发后的本机派生物。失败单独重试，绝不能回滚已签发文章。
+            from . import columns
+            try:
+                columns.sync_if_enabled(vault)
+            except (OSError, ValueError, KeyError, sqlite3.Error) as exc:
+                result["errors"].append({"file": "columns", "error": type(exc).__name__})
+        wake = _next_work(db, jobs, approvals, runtime_config) if not _busy(jobs) else 0
+        if observed.get("preview_due") is not None:
+            wake = min(wake, observed["preview_due"])
+        result.update(status(vault, connection=db, compact=compact))
+        # 无新扫描且入队身份不变时，本轮资料和上一轮完全相同。调度仍读取本轮绑定和许可。
+        retained = inventory is not None and observed is inventory.observed and revision == inventory.revision
+        if incremental and not retained:
+            queued = ({sha for sha, in db.execute("SELECT sha256 FROM workflow")} if compact
+                      else {row["sha256"] for row in result["articles"]})
+        external_write = db.execute("PRAGMA data_version").fetchone()[0] != generation
+    databases = watch_inventory.queue_files(vault)
+    outputs = _watch_outputs(vault)
+    if incremental and (checked_intake != databases[0] or checked_intake != outputs[0][0]):
+        return result
+    if incremental:
+        # 只有入队事务已提交后才复用本轮文件列表，中断重启会从原件重新核对。
+        if scan_inputs == watch_inventory.context(vault, legacy_db):
+            if retained and watch_inventory.admission_intact(vault, revision):
+                inventory.databases = databases
+                jobs.inventory = inventory
+            elif not retained and watch_inventory.admission_intact(
+                    vault, revision, binding, observed["confirmed"], historical):
+                jobs.inventory = watch_inventory.Inventory.capture(
+                    options, binding, scan_inputs, databases, revision, observed, collected, inventory, queued,
+                )
+        if not jobs.pending_paths:
+            jobs._settle_at = observed.get("settle_at")
+        if jobs.inventory is None:
+            return result
+    if external_write or databases != outputs[0]:
+        # 入队身份未变时仍可沿用投放清单。控制请求与知识回执可能已变，不能缓存本轮状态。
+        return result
+    # 不完整的账本无法靠重复排版修复。保留明确错误，账本、标记或投放变化立即唤醒。
+    stable_errors = watch_inventory.source_errors(observed)
+    if invalid_view is not None:
+        stable_errors.append(invalid_view)
+    # 扫描/调度期间若有新文件、热指令或许可变更，不能用本轮旧结果盖过变更。
+    if (wake > time.time() and not _busy(jobs) and observed.get("dirs") and not observed.get("unstable")
+            and not result["settling"] and not result.get("pending_files")
+            and not views_pending and not result["collected"] and not result["renamed"] and result["errors"] == stable_errors
+            and all(stamp[3] < started for stamp in observed["dirs"].values())
+            and inputs == _watch_inputs(vault, policy, legacy_db)):
+        holder.idle = dict(observed, options=options, inputs=inputs, outputs=outputs,
+                           cursor=observed.get("cursor", 0), wake=wake, result=dict(result))
+    return result
 
 
 @contextlib.contextmanager
@@ -1217,7 +1531,7 @@ def _apply_retry_locked(db, *, identifier=None, scope=None, all_failed=False, in
             if not include_human and err in ARTICLE_NEEDS_RETRY:
                 continue
             art_changed += db.execute(
-                "UPDATE workflow SET error=NULL,attempts=0,next_at=0 WHERE sha256=? AND phase!='ready'",
+                "UPDATE workflow SET error=NULL,paused_error=NULL,attempts=0,next_at=0 WHERE sha256=? AND phase!='ready'",
                 (sha,),
             ).rowcount
         kb_changed = 0
@@ -1252,7 +1566,7 @@ def _apply_retry_locked(db, *, identifier=None, scope=None, all_failed=False, in
     if identifier in running_articles:
         return {"articles": 0, "knowledge_batches": 0, "skipped_running": True}
     changed = db.execute(
-        "UPDATE workflow SET error=NULL,attempts=0,next_at=0 WHERE sha256=? AND phase!='ready'",
+        "UPDATE workflow SET error=NULL,paused_error=NULL,attempts=0,next_at=0 WHERE sha256=? AND phase!='ready'",
         (identifier,),
     ).rowcount
     kb_changed = 0

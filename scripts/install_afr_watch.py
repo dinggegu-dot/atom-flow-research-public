@@ -197,6 +197,15 @@ def build_plan(args):
         "--settle-seconds", str(args.settle_seconds),
         "--interval", str(args.interval),
     ]
+    if args.summary:
+        program_args.append("--summary")
+    if not 0 <= args.settle_seconds <= 3600 or not 0.2 <= args.interval <= 3600:
+        errors.append("invalid_watch_timing: 写稳等待须为 0–3600 秒，轮询间隔须为 0.2–3600 秒")
+    if args.intake_batch_size is not None:
+        if 1 <= args.intake_batch_size <= 256:
+            program_args.extend(["--intake-batch-size", str(args.intake_batch_size)])
+        else:
+            errors.append("invalid_batch_size: 每轮收录上限须为 1–256")
     if args.new_articles:
         program_args.append("--new-articles")
     if approvals_path is not None:
@@ -371,7 +380,7 @@ def parse_args(argv=None):
     parser.add_argument("--python", type=Path, default=Path(sys.executable), help="运行 afr_agent 的 Python 路径")
     parser.add_argument("--workdir", type=Path, default=REPO_ROOT, help="包含 afr_agent 包的仓库根目录")
     parser.add_argument("--inbox", type=Path, help="自动监听的研报投放目录")
-    parser.add_argument("--vault", type=Path, help="Obsidian 研究知识库目录")
+    parser.add_argument("--vault", type=Path, help="本机 Obsidian 库目录")
     parser.add_argument("--approvals", type=Path, help="属主独享（0600）的出站许可文件")
     parser.add_argument("--legacy-db", type=Path, default=None, help="可选旧解析库 sqlite 路径")
     parser.add_argument("--runtime", choices=runtime.RUNTIMES, default=None, help="默认运行时：codex 或 antigravity")
@@ -391,6 +400,11 @@ def parse_args(argv=None):
                         help="知识策展并行泳道数（仅 curator 模式生效，默认 1，范围 1–4；大批量投放推荐 2–3）")
     parser.add_argument("--settle-seconds", type=float, default=2, help="文件写稳等待秒数")
     parser.add_argument("--interval", type=float, default=3, help="后台轮询间隔秒数")
+    parser.add_argument("--intake-batch-size", type=int, help="连续监听每轮最多收录的新版本数（1–256）")
+    logs = parser.add_mutually_exclusive_group()
+    logs.add_argument("--summary", action="store_true", default=True, help="服务默认只记录进度数量和错误代码")
+    logs.add_argument("--full-status", action="store_false", dest="summary",
+                      help="在本机日志记录完整队列，包含文章路径，大批投放时日志较大")
     parser.add_argument("--skip-live-probe", action="store_true", help="跳过实时 agy models 探测（仅供离线规划/测试）")
     return parser.parse_args(argv)
 

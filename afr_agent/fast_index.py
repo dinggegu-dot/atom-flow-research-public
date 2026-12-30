@@ -5,7 +5,10 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 import contextlib
 from datetime import date, datetime, timedelta, timezone
+import fcntl
+from functools import lru_cache
 import hashlib
+from itertools import islice
 import json
 import os
 from pathlib import Path
@@ -27,9 +30,13 @@ ROTATION_OUTBOX_PATH = ".afr/rotation-signals.sqlite"
 CLAIMS_OUTBOX_PATH = ".afr/claims-outbox.sqlite"
 TECH_OUTBOX_PATH = ".afr/tech-insights.sqlite"
 EVENTS_OUTBOX_PATH = ".afr/events-outbox.sqlite"
+OUTPUT_DATABASES = (INDEX_PATH, OUTBOX_PATH, ROTATION_OUTBOX_PATH, CLAIMS_OUTBOX_PATH, TECH_OUTBOX_PATH,
+                    EVENTS_OUTBOX_PATH)
 FEEDBACK_DB_PATH = ".afr/finance-feedback.sqlite"
 OUTPUTS_STAMP_PATH = ".afr/outputs-refresh.json"
-INDEX_SCHEMA_VERSION = "afr-fast-index-v3"
+OUTPUTS_STAMP_VERSION = "afr50-outputs-v4"
+INDEX_SCHEMA_VERSION = "afr-fast-index-v5"
+TOPIC_PROVENANCE = "linked-sources-v1"
 
 _CJK_RUN = re.compile(r"[\u4e00-\u9fff]+")
 _ASCII_TOKEN = re.compile(r"[a-z0-9][a-z0-9._+-]{0,31}")
@@ -390,30 +397,61 @@ def _infer_stage_level(stage: str = "", text: str = "") -> str:
 def _stat_sig(path: Path) -> str:
     try:
         st = path.stat()
-        base = f"{st.st_mtime_ns}:{st.st_size}"
+        base = f"{st.st_ino}:{st.st_mtime_ns}:{st.st_ctime_ns}:{st.st_size}"
     except OSError:
         return "missing"
     if path.suffix.lower() in (".sqlite", ".sqlite3", ".db"):
         wal = Path(f"{path}-wal")
         try:
             wst = wal.stat()
-            return f"{base}|wal:{wst.st_mtime_ns}:{wst.st_size}"
+            return f"{base}|wal:{wst.st_ino}:{wst.st_mtime_ns}:{wst.st_ctime_ns}:{wst.st_size}"
         except OSError:
             pass
     return base
 
 
+def _version_hash(versions):
+    return hashlib.sha256(",".join(sorted(versions)).encode("ascii")).hexdigest()[:16]
+
+
+def reading_metadata(index):
+    """同一次读取复用体裁和页码。旧索引可只读分流，不推测缺失的 PDF 页码。"""
+    has_meta = index.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='article_reading'").fetchone()
+
+    @lru_cache(maxsize=64)
+    def profile(sha, title):
+        if has_meta:
+            row = index.execute("SELECT genre,pages_json FROM article_reading WHERE sha256=?", (sha,)).fetchone()
+            if row:
+                return row[0], json.loads(row[1])
+        text = "\n".join(r[0] for r in index.execute(
+            "SELECT text FROM passages WHERE sha256=? ORDER BY evidence_number LIMIT 35", (sha,)))
+        return rotation_genre.detect_document_genre(title or "", text)["genre"], {}
+
+    def lookup(sha, title, number=None):
+        genre, pages = profile(sha, title)
+        page = pages.get(str(number))
+        return {"genre": genre, "page": page} if type(page) is int and page > 0 else {"genre": genre}
+
+    return lookup
+
+
+def output_database_signatures(vault):
+    return {name: _stat_sig(inside(vault, name)) for name in OUTPUT_DATABASES}
+
+
 def _compute_fingerprint(vault: Path, versions: frozenset[str], legacy_articles: dict | None) -> str:
     legacy_shas = sorted(legacy_articles.keys()) if legacy_articles else []
     payload = {
-        "schema": INDEX_SCHEMA_VERSION,
+        "schema": INDEX_SCHEMA_VERSION, "topic_provenance": TOPIC_PROVENANCE,
+        "incremental": 1,
         "workflow": _stat_sig(inside(vault, ".afr/workflow.sqlite")),
         "ledger": _stat_sig(inside(vault, f"{knowledge.STATE}/ledger.json")),
         "legacy_manifest": _stat_sig(inside(vault, ".afr/legacy-import-manifest.json")),
         "locations": _stat_sig(inside(vault, ".afr/article-locations.json")),
         "taxonomy": _stat_sig(entities.shared_taxonomy_path()),
         "signed_count": len(versions),
-        "signed_hash": hashlib.sha256(",".join(sorted(versions)).encode("ascii")).hexdigest()[:16],
+        "signed_hash": _version_hash(versions),
         "legacy_count": len(legacy_shas),
         "legacy_hash": hashlib.sha256(",".join(legacy_shas).encode("ascii")).hexdigest()[:16],
     }
@@ -423,8 +461,6 @@ def _compute_fingerprint(vault: Path, versions: frozenset[str], legacy_articles:
 def _init_index_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
         CREATE TABLE IF NOT EXISTS meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
@@ -437,6 +473,16 @@ def _init_index_schema(conn: sqlite3.Connection) -> None:
             board_path TEXT NOT NULL,
             is_legacy INTEGER NOT NULL DEFAULT 0,
             state TEXT NOT NULL DEFAULT ''
+        );
+        CREATE TABLE IF NOT EXISTS article_inputs (
+            sha256 TEXT PRIMARY KEY, original_folder TEXT NOT NULL, viewpoint_count INTEGER NOT NULL,
+            receipt_stamps TEXT
+        );
+        CREATE TABLE IF NOT EXISTS article_reading (
+            sha256 TEXT PRIMARY KEY, genre TEXT NOT NULL, pages_json TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS output_dirty (
+            seq INTEGER PRIMARY KEY AUTOINCREMENT, sha256 TEXT NOT NULL UNIQUE
         );
         CREATE TABLE IF NOT EXISTS passages (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -494,6 +540,8 @@ def _init_index_schema(conn: sqlite3.Connection) -> None:
         );
         """
     )
+    if "receipt_stamps" not in {row[1] for row in conn.execute("PRAGMA table_info(article_inputs)")}:
+        conn.execute("ALTER TABLE article_inputs ADD COLUMN receipt_stamps TEXT")
 
 
 def _read_meta(conn: sqlite3.Connection, key: str) -> str | None:
@@ -504,6 +552,35 @@ def _read_meta(conn: sqlite3.Connection, key: str) -> str | None:
         return None
 
 
+def _changed_receipts(conn, vault, versions):
+    """刷新出箱时只核对元数据，变更的签发凭据才重新读取和验真。"""
+    analysis = vault / ".afr" / "analysis"
+    remaining = set(versions)
+    changed = set()
+    for sha, state, stamps in conn.execute(
+        "SELECT a.sha256,a.state,i.receipt_stamps FROM articles a LEFT JOIN article_inputs i USING(sha256) "
+        "WHERE a.is_legacy=0"
+    ):
+        if sha not in remaining:
+            continue
+        remaining.remove(sha)
+        folder = analysis / sha
+        if state != "reviewed":
+            if (folder / "publication.json").is_file():
+                changed.add(sha)
+            continue
+        try:
+            saved = json.loads(stamps) if stamps else {}
+            if not saved or any(
+                Path(name).name != name or semantic._receipt_stamp(folder / name) != tuple(expected)
+                for name, expected in saved.items()
+            ):
+                changed.add(sha)
+        except (OSError, TypeError, ValueError, AttributeError):
+            changed.add(sha)
+    return changed | remaining
+
+
 def _rebuild_articles_and_topics(
     conn: sqlite3.Connection,
     vault: Path,
@@ -511,20 +588,35 @@ def _rebuild_articles_and_topics(
     legacy_articles: dict | None,
     *,
     force_reindex: bool = False,
+    changed_receipts: frozenset[str] = frozenset(),
 ) -> None:
     """增量同步已获准文章、历史固定原文与知识账本到 SQLite FTS5 派生缓存。"""
-    existing_rows = {
-        row[0]: (row[1], row[2], row[3])
-        for row in conn.execute("SELECT sha256, title, source_path, is_legacy FROM articles")
-    }
+    existing_rows = {row[0]: row[1:] for row in conn.execute(
+        "SELECT a.sha256,a.title,a.source_path,a.is_legacy,a.state,a.rel_folder,i.original_folder,i.viewpoint_count "
+        "FROM articles a LEFT JOIN article_inputs i USING(sha256)")}
+    indexed_viewpoint_shas = {row[0] for row in conn.execute("SELECT DISTINCT sha256 FROM viewpoints")}
+    mapping = locations.load(vault)
     target_signed = set(versions)
-    target_legacy = set(legacy_articles.keys()) if legacy_articles else set()
 
     # 1. 增量写入缺失或路径变更的 signed 文章
     for sha in sorted(target_signed):
+        cached = existing_rows.get(sha)
+        if cached and sha not in changed_receipts and not force_reindex and not cached[2]:
+            _, _, _, state, previous, original, count = cached
+            same_path = locations.resolve(original or previous, mapping) == previous
+            if same_path and state == "reviewed" and (sha in indexed_viewpoint_shas or count == 0):
+                continue
+            if same_path and state in ("review_pending", "requires_ocr") and not (
+                    vault / ".afr" / "analysis" / sha / "publication.json").is_file():
+                continue
         try:
-            folder, evidence = evidence_for(vault, sha)
+            folder, evidence = evidence_for(vault, sha, mapping=mapping)
         except (OSError, ValueError, TypeError, KeyError, RequestError):
+            if cached and not cached[2] and cached[5]:
+                for table in ("fts_passages", "passages", "fts_viewpoints", "viewpoints", "article_inputs",
+                              "article_reading", "articles"):
+                    conn.execute(f"DELETE FROM {table} WHERE sha256=?", (sha,))
+                conn.execute("INSERT OR REPLACE INTO output_dirty(sha256) VALUES (?)", (sha,))
             continue
         rel_folder = folder.relative_to(vault).as_posix()
         title = evidence["title"]
@@ -534,25 +626,33 @@ def _rebuild_articles_and_topics(
         board_path = f"{rel_folder}/文章白板.canvas"
 
         plan = None
+        proof = {}
         state = "review_pending" if evidence["parts"] else "requires_ocr"
         try:
-            plan = reviewed_plan(vault, sha, source=(folder, evidence))
+            plan = semantic.take_publication(vault, sha, folder, evidence, proof=proof)
+            if plan is None:
+                plan = reviewed_plan(vault, sha, source=(folder, evidence), proof=proof,
+                                     stored_locations=mapping)
             state = "reviewed"
         except RequestError:
             plan = None
 
-        cached = existing_rows.get(sha)
-        # 如果已索引且标题/路径/状态无变化，且非 schema/词表升级全量回填，跳过重插
-        if not force_reindex and cached == (title, source_path, 0):
-            has_vp = conn.execute("SELECT 1 FROM viewpoints WHERE sha256=? LIMIT 1", (sha,)).fetchone()
-            if state != "reviewed" or has_vp is not None:
-                continue
-
-        # 删除旧记录后重插该 sha
-        conn.execute("DELETE FROM fts_passages WHERE sha256=?", (sha,))
-        conn.execute("DELETE FROM passages WHERE sha256=?", (sha,))
-        conn.execute("DELETE FROM fts_viewpoints WHERE sha256=?", (sha,))
-        conn.execute("DELETE FROM viewpoints WHERE sha256=?", (sha,))
+        # FTS 的 sha256 是 UNINDEXED，新增稿不做四次无意义删除。
+        if cached:
+            conn.execute("DELETE FROM fts_passages WHERE sha256=?", (sha,))
+            conn.execute("DELETE FROM passages WHERE sha256=?", (sha,))
+            conn.execute("DELETE FROM fts_viewpoints WHERE sha256=?", (sha,))
+            conn.execute("DELETE FROM viewpoints WHERE sha256=?", (sha,))
+        viewpoints = list(semantic.article_viewpoints(plan)) if plan is not None else []
+        conn.execute("INSERT OR REPLACE INTO article_inputs VALUES (?,?,?,?)",
+                     (sha, evidence["folder"], len(viewpoints), json.dumps(proof) if plan is not None else None))
+        opening = "\n".join(part["text"] for part in evidence["parts"][:35])
+        genre = rotation_genre.detect_document_genre(title, opening)["genre"]
+        industrial = genre == "industrial_report"
+        pages = {n: p for n, part in enumerate(evidence["parts"], 1)
+                 if type(p := part.get("locator", {}).get("page")) is int and p > 0}
+        conn.execute("INSERT OR REPLACE INTO article_reading VALUES (?,?,?)", (sha, genre, json.dumps(pages)))
+        conn.execute("INSERT OR REPLACE INTO output_dirty(sha256) VALUES (?)", (sha,))
         conn.execute(
             """INSERT OR REPLACE INTO articles
                (sha256, title, rel_folder, source_path, board_path, is_legacy, state)
@@ -572,16 +672,18 @@ def _rebuild_articles_and_topics(
                 (toks, sha, pid),
             )
         if plan is not None:
-            for vp in semantic.article_viewpoints(plan):
+            for vp in viewpoints:
                 grounds = vp.get("grounds") or []
                 conditions = vp.get("conditions") or []
                 ents = vp.get("entities") or []
                 evs = vp.get("evidence") or []
-                stage_lvl = _infer_stage_level(str(vp.get("stage", "")), str(vp.get("judgment", "")))
+                stage_lvl = _infer_stage_level(str(vp.get("stage", "")), str(vp.get("judgment", ""))) if industrial else ""
                 chain_node = str(vp.get("chain_node") or "").strip()
-                if not chain_node:
+                if not industrial:
+                    chain_node = ""
+                elif not chain_node:
                     chain_node = entities.match_chain_node(f"{title} {vp.get('judgment', '')} {' '.join(ents)}")
-                raw_cc = vp.get("company_claims") or []
+                raw_cc = (vp.get("company_claims") or []) if industrial else []
                 company_claims = []
                 seen_cc: set[str] = set()
                 for item in raw_cc:
@@ -599,7 +701,7 @@ def _rebuild_articles_and_topics(
                     if key not in seen_cc:
                         seen_cc.add(key)
                         company_claims.append(enriched)
-                if len(company_claims) < 6:
+                if industrial and len(company_claims) < 6:
                     for auto_item in entities.extract_company_claims(
                         f"{vp.get('judgment', '')} {' '.join(grounds)}",
                         ents,
@@ -654,7 +756,7 @@ def _rebuild_articles_and_topics(
     if legacy_articles:
         for sha, article in legacy_articles.items():
             cached = existing_rows.get(sha)
-            if cached == (article.title, article.path, 1):
+            if not force_reindex and cached and cached[:3] == (article.title, article.path, 1):
                 continue
             conn.execute("DELETE FROM fts_passages WHERE sha256=?", (sha,))
             conn.execute("DELETE FROM passages WHERE sha256=?", (sha,))
@@ -677,26 +779,32 @@ def _rebuild_articles_and_topics(
                     (toks, sha, pid),
                 )
 
-    # 3. 同步知识主题账本（轻量，通常 < 20ms）
+    # 3. 确认账本没有中断写入，才能清理旧索引。
+    from . import ledger_io
+    ledger_path = inside(vault, f"{knowledge.STATE}/ledger.json")
+    has_ledger = ledger_io.present(ledger_path)
+    topic_sig = TOPIC_PROVENANCE + "|" + _stat_sig(ledger_path) + "|" + _stat_sig(vault / locations.MANIFEST)
+    if not force_reindex and _read_meta(conn, "topics_input") == topic_sig:
+        return
     conn.execute("DELETE FROM topics_cache")
     conn.execute("DELETE FROM fts_topics")
-    ledger_path = inside(vault, f"{knowledge.STATE}/ledger.json")
-    if ledger_path.is_file():
-        try:
-            ledger = knowledge._state(ledger_path)
-            mapping = locations.load(vault)
-        except (OSError, ValueError, RequestError):
-            ledger = {"topics": {}}
-            mapping = {}
+    if has_ledger:
+        ledger = knowledge._state(ledger_path)
         for tid, topic in ledger.get("topics", {}).items():
             category = knowledge._category(topic)
             events = sorted(topic.get("events", ()), key=knowledge._source_order)
             packed_events = []
             tok_parts = [
+                str(topic.get("short_title", "")),
                 str(topic.get("object", "")),
                 str(topic.get("dimension", "")),
                 str(topic.get("main_judgment", "")),
                 str(topic.get("overview", "")),
+                *(str(n) for n in (topic.get("chain_nodes") or ())),
+                *(
+                    f"{e.get('label', '')} {e.get('summary', '')}"
+                    for e in (topic.get("extensions") or ()) if isinstance(e, dict)
+                ),
             ]
             for ev in events:
                 resolved_path = locations.resolve(ev["source_path"], mapping)
@@ -705,6 +813,7 @@ def _rebuild_articles_and_topics(
                         "id": ev["id"],
                         "sha256": ev["sha256"],
                         "topic_id": ev["topic_id"],
+                        "linked_sources": [link.get("sha256") for link in ev.get("evidence_links", ())],
                         "evidence_number": ev["evidence_number"],
                         "date": ev.get("date", ""),
                         "source_date": knowledge._source_label(ev),
@@ -725,7 +834,10 @@ def _rebuild_articles_and_topics(
                         "article_title": ev.get("article_title", ""),
                     }
                 )
-                tok_parts.extend((knowledge._headline(ev), ev["claim"], ev.get("origin", ""), ev["quote"]))
+                tok_parts.extend((
+                    knowledge._headline(ev), ev["claim"], ev.get("origin", ""), ev["quote"],
+                    str(ev.get("extension_label", "")),
+                ))
             conn.execute(
                 """INSERT INTO topics_cache
                    (topic_id, object_name, dimension, category, category_label,
@@ -748,27 +860,37 @@ def _rebuild_articles_and_topics(
                 "INSERT INTO fts_topics (tokens, topic_id) VALUES (?, ?)",
                 (_tokenize_for_fts(" ".join(tok_parts)), tid),
             )
+    conn.execute("INSERT OR REPLACE INTO meta VALUES ('topics_input',?)", (topic_sig,))
 
 
 def ensure_index(
     vault: Path,
     versions: frozenset[str],
     legacy_articles: dict | None = None,
+    *,
+    verify_receipts: bool = False,
 ) -> tuple[sqlite3.Connection, bool]:
     """确保派生 FTS5 索引存在且与当前授权范围/文件指纹一致；返回 (连接, cache_hit)。"""
     vault = Path(vault).resolve()
     db_path = inside(vault, INDEX_PATH)
     fp = _compute_fingerprint(vault, versions, legacy_articles)
+    changed_receipts = frozenset()
 
     # 快速路径：只读探测指纹是否已最新
     if db_path.is_file():
+        ro = None
         try:
             ro = storage.connect(db_path, readonly=True)
-            if _read_meta(ro, "fingerprint") == fp:
-                return ro, True
-            ro.close()
+            if verify_receipts and _read_meta(ro, "schema_version") == INDEX_SCHEMA_VERSION:
+                changed_receipts = frozenset(_changed_receipts(ro, vault, versions))
+            if _read_meta(ro, "fingerprint") == fp and not changed_receipts:
+                hit, ro = ro, None
+                return hit, True
         except (OSError, sqlite3.Error):
             pass
+        finally:
+            if ro is not None:
+                ro.close()
 
     # 需要增量构建或更新；若目录只读则回退内存库，保证绝不阻塞查询
     conn = None
@@ -782,7 +904,9 @@ def ensure_index(
             or _read_meta(conn, "taxonomy_sig") != tax_sig
         )
         with conn:
-            _rebuild_articles_and_topics(conn, vault, versions, legacy_articles, force_reindex=force_reindex)
+            conn.execute("BEGIN IMMEDIATE")
+            _rebuild_articles_and_topics(conn, vault, versions, legacy_articles, force_reindex=force_reindex,
+                                         changed_receipts=changed_receipts)
             conn.execute(
                 "INSERT OR REPLACE INTO meta (key, value) VALUES ('fingerprint', ?)",
                 (fp,),
@@ -807,9 +931,17 @@ def ensure_index(
             except sqlite3.Error:
                 pass
         mem = sqlite3.connect(":memory:")
-        _init_index_schema(mem)
-        _rebuild_articles_and_topics(mem, vault, versions, legacy_articles, force_reindex=True)
+        try:
+            _init_index_schema(mem)
+            _rebuild_articles_and_topics(mem, vault, versions, legacy_articles, force_reindex=True)
+        except BaseException:
+            mem.close()
+            raise
         return mem, False
+    except BaseException:
+        if conn is not None:
+            conn.close()
+        raise
 
 
 def _score_groups(text_folded: str, groups: list[frozenset[str]]) -> tuple[int, int]:
@@ -842,8 +974,11 @@ def build_research_pack(
     include_finance_feedback: bool | None = None,
     include_finance_context: bool = False,
     finance_dir: Path | None = None,
+    readonly: bool = False,
 ) -> dict:
     """一次调用完成跨知识库 + 签发观点 + 全文 + 可选金融验证反馈与行情快照的毫秒级综合研究包组装。"""
+    from .column_sources import quote_only
+
     t0 = time.perf_counter()
     groups = entities.query_groups(query)
     if not groups:
@@ -878,7 +1013,12 @@ def build_research_pack(
     entity_stages: dict[str, set[str]] = defaultdict(set)
     entity_refs: dict[str, list[str]] = defaultdict(list)
 
-    conn, cache_hit = ensure_index(vault, versions, legacy_articles)
+    if readonly:
+        # 阅读台查询不能因为会话范围变窄而改写 watch 共享的索引。
+        from .reading_store import local_path, open_snapshot
+        conn, cache_hit = open_snapshot(local_path(vault, INDEX_PATH)), True
+    else:
+        conn, cache_hit = ensure_index(vault, versions, legacy_articles)
     try:
         articles_meta = {
             row[0]: {
@@ -894,6 +1034,7 @@ def build_research_pack(
             if row[0] in allowed_all
         }
 
+        metadata = reading_metadata(conn)
         # 1. 检索知识主题（严格执行 partial_scope 授权隔离，绝不泄漏未授权来源的综合文案）
         candidate_tids: list[str] = []
         if fts_expr:
@@ -916,7 +1057,7 @@ def build_research_pack(
                            main_judgment, overview, follow_up, change_summary, events_json
                     FROM topics_cache WHERE topic_id IN ({placeholders})""",
                 candidate_tids,
-            ).fetchall()
+            )
             for row in topic_rows:
                 (
                     tid, obj_name, dim, cat, cat_label,
@@ -928,7 +1069,13 @@ def build_research_pack(
                 approved_events = [ev for ev in all_events if ev.get("sha256") in allowed_signed]
                 if not approved_events:
                     continue
-                all_approved = len(approved_events) == len(all_events)
+                # 旧缓存无附属凭据的版本清单，按混源处理，待下一次正常同步补齐。
+                all_approved = len(approved_events) == len(all_events) and all(
+                    "linked_sources" in ev and set(ev["linked_sources"]) <= allowed_signed for ev in all_events
+                )
+                if not all_approved:
+                    obj_name = dim = ""
+                    approved_events = [quote_only(event) for event in approved_events]
                 approved_ids = {ev["id"] for ev in approved_events}
 
                 header_parts = [obj_name, dim]
@@ -965,8 +1112,10 @@ def build_research_pack(
                             "overview": overview if all_approved else "",
                             "follow_up": follow_up if all_approved else "",
                             "change_summary": change_sum if all_approved else "",
-                            "events": approved_events,
-                            "approved_ids": approved_ids,
+                            # 排名和总数基于全部证据，展示仅需最后五条及其已许可的前序关系。
+                            "events": approved_events[-5:],
+                            "approved_ids": {ev.get("related_event") for ev in approved_events[-5:]
+                                             if ev.get("related_event") in approved_ids},
                         },
                     )
                 )
@@ -1024,7 +1173,9 @@ def build_research_pack(
                 # 统计主题对象作为核心实体
                 if tdata["object"]:
                     entity_counter[tdata["object"]] += 1
-                    lvl = _infer_stage_level(ev.get("stage", ""), ev["claim"])
+                    art = articles_meta.get(ev["sha256"])
+                    industrial = art and metadata(ev["sha256"], art["title"])["genre"] == "industrial_report"
+                    lvl = _infer_stage_level(ev.get("stage", ""), ev["claim"]) if industrial else ""
                     if lvl:
                         entity_stages[tdata["object"]].add(lvl)
                     if len(entity_refs[tdata["object"]]) < 3:
@@ -1050,10 +1201,11 @@ def build_research_pack(
         if fts_expr and allowed_signed:
             try:
                 rows = conn.execute(
-                    "SELECT vp_id, sha256 FROM fts_viewpoints WHERE fts_viewpoints MATCH ? ORDER BY bm25(fts_viewpoints) LIMIT 80",
+                    "SELECT vp_id, sha256 FROM fts_viewpoints WHERE fts_viewpoints MATCH ? ORDER BY bm25(fts_viewpoints)",
                     (fts_expr,),
-                ).fetchall()
-                vp_candidates = [row[0] for row in rows if row[1] in allowed_signed]
+                )
+                # 先按本次许可过滤，其他会话建立的缓存不能挤掉获准查看的匹配项。
+                vp_candidates = list(islice((row[0] for row in rows if row[1] in allowed_signed), 80))
             except sqlite3.Error:
                 vp_candidates = []
 
@@ -1079,6 +1231,12 @@ def build_research_pack(
                 ents = json.loads(ents_raw)
                 evs = json.loads(evs_raw)
                 company_claims = json.loads(cc_raw)
+                first_num = evs[0]["number"] if evs else 1
+                profile = metadata(sha, art["title"], first_num)
+                industrial = profile["genre"] == "industrial_report"
+                if not industrial:
+                    chain_node = ""
+                    company_claims = []
                 hay = " ".join(
                     (
                         art["title"],
@@ -1101,9 +1259,9 @@ def build_research_pack(
                         score += 3
                     elif track_rec["hit_rate_pct"] < 40.0:
                         score -= 2
-                first_num = evs[0]["number"] if evs else 1
                 ev_path = f"{art['source_path']}#^e{first_num}"
                 vp_payload = {
+                    **profile,
                     "sha256": sha,
                     "article_title": art["title"],
                     "viewpoint_id": vpid,
@@ -1112,8 +1270,8 @@ def build_research_pack(
                     "speaker": speaker,
                     "kind": kind,
                     "stage": stage,
-                    "stage_level": _infer_stage_level(stage, judgment),
-                    "pfboec_stage": _infer_pfboec_stage(stage, f"{judgment} {' '.join(grounds)}"),
+                    "stage_level": _infer_stage_level(stage, judgment) if industrial else "",
+                    "pfboec_stage": _infer_pfboec_stage(stage, f"{judgment} {' '.join(grounds)}") if industrial else "",
                     "event_date": ev_date,
                     "grounds": [knowledge._short(g, 120) for g in grounds[:3]],
                     "conditions": [knowledge._short(c, 120) for c in conditions[:3]],
@@ -1166,10 +1324,10 @@ def build_research_pack(
         if fts_expr and allowed_all:
             try:
                 rows = conn.execute(
-                    "SELECT passage_id, sha256 FROM fts_passages WHERE fts_passages MATCH ? ORDER BY bm25(fts_passages) LIMIT 120",
+                    "SELECT passage_id, sha256 FROM fts_passages WHERE fts_passages MATCH ? ORDER BY bm25(fts_passages)",
                     (fts_expr,),
-                ).fetchall()
-                passage_candidates = [row[0] for row in rows if row[1] in allowed_all]
+                )
+                passage_candidates = list(islice((row[0] for row in rows if row[1] in allowed_all), 120))
             except sqlite3.Error:
                 passage_candidates = []
 
@@ -1214,6 +1372,7 @@ def build_research_pack(
             if per_art_passages[sha] >= 2:
                 continue
             per_art_passages[sha] += 1
+            p_item.update(metadata(sha, p_item["title"], p_item["evidence_number"]))
             passages_out.append(p_item)
             if sha not in articles_hit and len(articles_hit) < limit_articles:
                 art = articles_meta[sha]
@@ -1304,8 +1463,6 @@ def build_research_pack(
 def _init_outbox_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
-        PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = NORMAL;
         CREATE TABLE IF NOT EXISTS signals_outbox (
             signal_id TEXT PRIMARY KEY,
             topic_id TEXT NOT NULL,
@@ -1411,7 +1568,7 @@ def emit_topic_signals(vault: Path, state: dict, topic_ids: list[str] | set[str]
     """在知识账本入账后向 .afr/signals-outbox.sqlite 写入脱敏的逻辑变化信号（按 topic_id 精确去重）。"""
     vault = Path(vault).resolve()
     topics = state.get("topics", {}) if isinstance(state, dict) else {}
-    if not topic_ids or not topics:
+    if not topic_ids and not prune_missing:
         return 0
     mapping = locations.load(vault)
     admitted_dates = _workflow_admitted_dates(vault)
@@ -1510,8 +1667,6 @@ def sync_signals_from_ledger(vault: Path) -> int:
     """将当前知识账本中的全部既有主题幂等同步到脱敏信号出箱，供下游立即消费。"""
     vault = Path(vault).resolve()
     ledger_path = inside(vault, f"{knowledge.STATE}/ledger.json")
-    if not ledger_path.is_file():
-        return 0
     state = knowledge._state(ledger_path)
     return emit_topic_signals(vault, state, list(state.get("topics", {}).keys()), prune_missing=True)
 
@@ -1635,7 +1790,6 @@ _CLAIM_THEMES: tuple[tuple[str, tuple[str, ...]], ...] = (
 def _init_rotation_outbox_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
-        PRAGMA journal_mode = WAL;
         CREATE TABLE IF NOT EXISTS rotation_signals (
             signal_id TEXT PRIMARY KEY,
             content_sha256 TEXT UNIQUE NOT NULL,
@@ -1660,6 +1814,7 @@ def _init_rotation_outbox_schema(conn: sqlite3.Connection) -> None:
     cols = {r[1] for r in conn.execute("PRAGMA table_info(rotation_signals)")}
     if "source_sha256" not in cols:
         conn.execute("ALTER TABLE rotation_signals ADD COLUMN source_sha256 TEXT NOT NULL DEFAULT ''")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_rot_sha ON rotation_signals(source_sha256)")
     if "half_life_days" not in cols:
         conn.execute("ALTER TABLE rotation_signals ADD COLUMN half_life_days INTEGER NOT NULL DEFAULT 14")
     if "expires_at" not in cols:
@@ -1669,7 +1824,6 @@ def _init_rotation_outbox_schema(conn: sqlite3.Connection) -> None:
 def _init_claims_outbox_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
-        PRAGMA journal_mode = WAL;
         CREATE TABLE IF NOT EXISTS verifiable_claims (
             claim_id TEXT PRIMARY KEY,
             source_sha256 TEXT NOT NULL,
@@ -1847,88 +2001,100 @@ def _infer_claim_stance(kind: str, text: str) -> str:
     return "support"
 
 
-def sync_rotation_signals(vault: Path, conn_index: sqlite3.Connection | None = None) -> int:
+def _affected(conn, sql, changed):
+    if changed is None:
+        return conn.execute(sql)
+    where = " AND " if " WHERE " in sql else " WHERE "
+    return conn.execute(sql + where + "sha256 IN (SELECT value FROM json_each(?))", (json.dumps(changed),))
+
+
+def _clear_affected(db, table, changed):
+    if changed is not None:
+        db.executemany(f"DELETE FROM {table} WHERE source_sha256=?", ((sha,) for sha in changed))
+    elif table != "rotation_signals":
+        # 轮动还可以来自对话直贴，不能清掉与本次刷新无关的独立来源。
+        db.execute(f"DELETE FROM {table}")
+
+
+def sync_rotation_signals(vault: Path, conn_index: sqlite3.Connection | None = None, *, changed=None) -> int:
     """扫描已签发文章中的市场轮动体裁材料，幂等写入 `.afr/rotation-signals.sqlite`。"""
     vault = Path(vault).resolve()
     idx_path = inside(vault, INDEX_PATH)
-    own_conn = False
     if conn_index is None:
         if not idx_path.is_file():
             return 0
-        conn_index = storage.connect(idx_path, readonly=True)
-        own_conn = True
+        with contextlib.closing(storage.connect(idx_path, readonly=True)) as own:
+            return sync_rotation_signals(vault, own, changed=changed)
 
     out_path = inside(vault, ROTATION_OUTBOX_PATH)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    admitted_dates = _workflow_admitted_dates(vault)
+    admitted_dates = _workflow_admitted_dates(vault, changed)
     emitted = 0
-    try:
-        rows = conn_index.execute(
-            "SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0"
-        ).fetchall()
-        with contextlib.closing(storage.connect(out_path, readonly=False)) as out_conn:
-            _init_rotation_outbox_schema(out_conn)
-            with out_conn:
-                for sha, title, sp in rows:
-                    passages = [
-                        r[0]
-                        for r in conn_index.execute(
-                            "SELECT text FROM passages WHERE sha256=? ORDER BY evidence_number ASC LIMIT 35",
-                            (sha,),
-                        )
-                    ]
-                    if not passages:
-                        continue
-                    body = "\n".join(passages)
-                    g = rotation_genre.detect_document_genre(title or "", body)
-                    if g["genre"] != "market_rotation":
-                        continue
-                    asof = _infer_date_from_title(
-                        title or "",
-                        fallback=admitted_dates.get(sha) or date.today().isoformat(),
+    rows = _affected(conn_index, "SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0 AND state='reviewed'",
+                     changed).fetchall()
+    with contextlib.closing(storage.connect(out_path, readonly=False)) as out_conn:
+        _init_rotation_outbox_schema(out_conn)
+        with out_conn:
+            _clear_affected(out_conn, "rotation_signals", changed)
+            for sha, title, sp in rows:
+                passages = [
+                    r[0]
+                    for r in conn_index.execute(
+                        "SELECT text FROM passages WHERE sha256=? ORDER BY evidence_number ASC LIMIT 35",
+                        (sha,),
                     )
-                    sig = rotation_genre.extract_rotation_signal(
-                        title or "",
-                        body,
-                        asof_date=asof,
-                        speaker=g.get("speaker") or "AFR策略研报",
-                        source_path=sp or "",
-                        sha256=sha,
-                    )
-                    half_life = 14
-                    try:
-                        exp = (date.fromisoformat(sig["asof_date"]) + timedelta(days=half_life)).isoformat()
-                    except ValueError:
-                        exp = ""
-                    out_conn.execute(
-                        """INSERT OR REPLACE INTO rotation_signals
-                           (signal_id, content_sha256, source_sha256, asof_date, speaker, title,
-                            market_stance, stance_tone, position_bias, sectors_json, triggers_json,
-                            invalidations_json, source_path, half_life_days, expires_at, created_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            sig["signal_id"],
-                            sig["content_sha256"],
-                            sha,
-                            sig["asof_date"],
-                            sig["speaker"],
-                            sig["title"],
-                            sig["market_stance"],
-                            sig["stance_tone"],
-                            sig["position_bias"],
-                            json.dumps(sig.get("sectors") or [], ensure_ascii=False),
-                            json.dumps(sig.get("triggers") or [], ensure_ascii=False),
-                            json.dumps(sig.get("invalidations") or [], ensure_ascii=False),
-                            sig.get("source_path") or "",
-                            half_life,
-                            exp,
-                            sig["created_at"],
-                        ),
-                    )
-                    emitted += 1
-    finally:
-        if own_conn and conn_index is not None:
-            conn_index.close()
+                ]
+                if not passages:
+                    continue
+                body = "\n".join(passages)
+                g = rotation_genre.detect_document_genre(title or "", body)
+                if g["genre"] != "market_rotation":
+                    continue
+                asof = _infer_date_from_title(
+                    title or "",
+                    fallback=admitted_dates.get(sha) or date.today().isoformat(),
+                )
+                sig = rotation_genre.extract_rotation_signal(
+                    title or "",
+                    body,
+                    asof_date=asof,
+                    speaker=g.get("speaker") or "AFR策略研报",
+                    source_path=sp or "",
+                    sha256=sha,
+                )
+                half_life = 14
+                try:
+                    exp = (date.fromisoformat(sig["asof_date"]) + timedelta(days=half_life)).isoformat()
+                except ValueError:
+                    exp = ""
+                out_conn.execute(
+                    """INSERT OR REPLACE INTO rotation_signals
+                       (signal_id, content_sha256, source_sha256, asof_date, speaker, title,
+                        market_stance, stance_tone, position_bias, sectors_json, triggers_json,
+                        invalidations_json, source_path, half_life_days, expires_at, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        sig["signal_id"],
+                        sig["content_sha256"],
+                        sha,
+                        sig["asof_date"],
+                        sig["speaker"],
+                        sig["title"],
+                        sig["market_stance"],
+                        sig["stance_tone"],
+                        sig["position_bias"],
+                        json.dumps(sig.get("sectors") or [], ensure_ascii=False),
+                        json.dumps(sig.get("triggers") or [], ensure_ascii=False),
+                        json.dumps(sig.get("invalidations") or [], ensure_ascii=False),
+                        sig.get("source_path") or "",
+                        half_life,
+                        exp,
+                        sig["created_at"],
+                    ),
+                )
+                emitted += 1
+        if changed is not None:
+            return out_conn.execute("SELECT count(*) FROM rotation_signals").fetchone()[0]
     return emitted
 
 
@@ -1948,14 +2114,14 @@ def _clean_source_org(speaker: str, title: str) -> str:
     return (t[:28] if t else "AFR 签发研报")
 
 
-def _workflow_admitted_dates(vault: Path) -> dict[str, str]:
+def _workflow_admitted_dates(vault: Path, changed=None) -> dict[str, str]:
     wf_path = inside(vault, ".afr/workflow.sqlite")
     out: dict[str, str] = {}
     if not wf_path.is_file():
         return out
     try:
         with contextlib.closing(storage.connect(wf_path, readonly=True)) as wconn:
-            for sha, ts in wconn.execute("SELECT sha256, admitted FROM workflow"):
+            for sha, ts in _affected(wconn, "SELECT sha256, admitted FROM workflow", changed):
                 if isinstance(sha, str) and isinstance(ts, (int, float)) and ts > 0:
                     out[sha] = datetime.fromtimestamp(ts, tz=timezone.utc).astimezone().strftime("%Y-%m-%d")
     except (OSError, sqlite3.Error):
@@ -1963,121 +2129,121 @@ def _workflow_admitted_dates(vault: Path) -> dict[str, str]:
     return out
 
 
-def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = None) -> int:
+def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = None, *, changed=None) -> int:
     """从已签发结构化观点中提炼带时间窗/量化指标的可核验预测主张，写入 `.afr/claims-outbox.sqlite`。"""
     vault = Path(vault).resolve()
     idx_path = inside(vault, INDEX_PATH)
-    own_conn = False
     if conn_index is None:
         if not idx_path.is_file():
             return 0
-        conn_index = storage.connect(idx_path, readonly=True)
-        own_conn = True
+        with contextlib.closing(storage.connect(idx_path, readonly=True)) as own:
+            return sync_verifiable_claims(vault, own, changed=changed)
 
     out_path = inside(vault, CLAIMS_OUTBOX_PATH)
+    metadata = reading_metadata(conn_index)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     now_iso = datetime.now(timezone.utc).isoformat()
-    admitted_dates = _workflow_admitted_dates(vault)
+    admitted_dates = _workflow_admitted_dates(vault, changed)
     emitted = 0
-    try:
-        art_map = {
-            r[0]: (r[1], r[2])
-            for r in conn_index.execute("SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0")
-        }
-        vp_rows = conn_index.execute(
-            """SELECT id, sha256, card_id, viewpoint_id, judgment, speaker, kind, stage, event_date,
-                      grounds_json, conditions_json, entities_json, evidence_json, chain_node
-               FROM viewpoints"""
-        ).fetchall()
-        with contextlib.closing(storage.connect(out_path, readonly=False)) as out_conn:
-            _init_claims_outbox_schema(out_conn)
-            with out_conn:
-                # 每次全量重建，彻底清除旧版本残留的泛称（如「本报告作者」）与非投资噪声
-                out_conn.execute("DELETE FROM verifiable_claims")
-                for row in vp_rows:
+    art_map = {
+        r[0]: (r[1], r[2])
+        for r in _affected(conn_index, "SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0", changed)
+    }
+    vp_rows = _affected(conn_index,
+        """SELECT id, sha256, card_id, viewpoint_id, judgment, speaker, kind, stage, event_date,
+                  grounds_json, conditions_json, entities_json, evidence_json, chain_node
+           FROM viewpoints""", changed
+    ).fetchall()
+    with contextlib.closing(storage.connect(out_path, readonly=False)) as out_conn:
+        _init_claims_outbox_schema(out_conn)
+        with out_conn:
+            _clear_affected(out_conn, "verifiable_claims", changed)
+            for row in vp_rows:
+                (
+                    vid, sha, card_id, vp_id, judgment, speaker, kind, stage, ev_date,
+                    grounds_raw, conds_raw, ents_raw, evs_raw, chain_node,
+                ) = row
+                if sha not in art_map:
+                    continue
+                title, src_path = art_map[sha]
+                genre = metadata(sha, title)["genre"]
+                if genre == "theory_canon":
+                    continue
+                # 屏蔽纯社会/地方治理/历史纪要，避免污染金融 TOPS 记分卡
+                if src_path and any(skip in src_path for skip in ("资料档案/治理与地缘/", "资料档案/社会与劳动/", "资料档案/认知与方法/")):
+                    if not _TICKER_PATTERN.search(f"{title} {judgment}"):
+                        continue
+                j_norm = rotation_genre.normalize_text(judgment or "")
+                if len(j_norm) < 14:
+                    continue
+                conds = json.loads(conds_raw or "[]")
+                ents = json.loads(ents_raw or "[]")
+                evs = json.loads(evs_raw or "[]")
+                combined = f"{j_norm} {' '.join(conds)}"
+                has_horizon = bool(_TIME_HORIZON_RE.search(combined))
+                has_measurable = any(c in combined for c in _MEASURABLE_CUES)
+                stage_lvl = _infer_stage_level(stage or "", combined) if genre == "industrial_report" else ""
+                # 严苛门槛：必须同时具备可验证量化/阶段特征，且含时间窗或明确的 L2–L5 产业节点，过滤空泛观点
+                if not ((has_horizon and has_measurable) or (stage_lvl in ("L2", "L3", "L4", "L5") and (ents or has_measurable))):
+                    continue
+
+                fallback_day = admitted_dates.get(sha, "")
+                pub_date = _resolve_article_published_date(title or "", str(ev_date or ""), fallback_day)
+                # 若观点仅提及早于文章发布年的历史年份且无未来/相对时间窗与 L2-L5 产业进度，则过滤纯回顾陈述
+                try:
+                    pub_year = date.fromisoformat(pub_date).year
+                except ValueError:
+                    pub_year = date.today().year
+                explicit_years = [int(y) for y in re.findall(r"(?<!\d)(20\d{2})(?=\s*年|Q[1-4]|q[1-4]|[-/.]\d{1,2})", combined)]
+                if (
+                    explicit_years
+                    and all(y < pub_year for y in explicit_years)
+                    and not _RELATIVE_FUTURE_RE.search(combined)
+                    and stage_lvl not in ("L2", "L3", "L4", "L5")
+                ):
+                    continue
+                due_date = _infer_claim_due_date(combined, pub_date, event_date=str(ev_date or ""))
+                theme = _infer_claim_theme(f"{title} {j_norm} {' '.join(ents)} {chain_node or ''}")
+                stance = _infer_claim_stance(kind or "", j_norm)
+                spk = rotation_genre.normalize_text(speaker or "").strip()
+                source_org = _clean_source_org(spk, title or "")
+                debate = (chain_node or "").strip() or (ents[0] if ents else title[:32])
+                metric = (conds[0][:140] if conds else f"核验「{j_norm[:55]}」在 {due_date} 前的公告/行情/产业数据兑现情况")
+                ev_num = int(evs[0].get("number", 1)) if (evs and isinstance(evs[0], dict)) else 1
+                stable_sig = hashlib.sha256(
+                    f"{sha}:{card_id}:{vp_id or j_norm[:80]}".encode("utf-8")
+                ).hexdigest()[:10]
+                cid = f"afr-{sha[:10]}-{card_id}-{stable_sig}"
+
+                out_conn.execute(
+                    """INSERT OR REPLACE INTO verifiable_claims
+                       (claim_id, source_sha256, article_title, source_org, author, theme,
+                        debate_topic, stance, thesis, verify_metric, due_date, published_date,
+                        stage_level, entities_json, source_path, evidence_number, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
                     (
-                        vid, sha, card_id, vp_id, judgment, speaker, kind, stage, ev_date,
-                        grounds_raw, conds_raw, ents_raw, evs_raw, chain_node,
-                    ) = row
-                    if sha not in art_map:
-                        continue
-                    title, src_path = art_map[sha]
-                    # 屏蔽纯社会/地方治理/历史纪要，避免污染金融 TOPS 记分卡
-                    if src_path and any(skip in src_path for skip in ("资料档案/治理与地缘/", "资料档案/社会与劳动/", "资料档案/认知与方法/")):
-                        if not _TICKER_PATTERN.search(f"{title} {judgment}"):
-                            continue
-                    j_norm = rotation_genre.normalize_text(judgment or "")
-                    if len(j_norm) < 14:
-                        continue
-                    conds = json.loads(conds_raw or "[]")
-                    ents = json.loads(ents_raw or "[]")
-                    evs = json.loads(evs_raw or "[]")
-                    combined = f"{j_norm} {' '.join(conds)}"
-                    has_horizon = bool(_TIME_HORIZON_RE.search(combined))
-                    has_measurable = any(c in combined for c in _MEASURABLE_CUES)
-                    stage_lvl = _infer_stage_level(stage or "", combined)
-                    # 严苛门槛：必须同时具备可验证量化/阶段特征，且含时间窗或明确的 L2–L5 产业节点，过滤空泛观点
-                    if not ((has_horizon and has_measurable) or (stage_lvl in ("L2", "L3", "L4", "L5") and (ents or has_measurable))):
-                        continue
-
-                    fallback_day = admitted_dates.get(sha, "")
-                    pub_date = _resolve_article_published_date(title or "", str(ev_date or ""), fallback_day)
-                    # 若观点仅提及早于文章发布年的历史年份且无未来/相对时间窗与 L2-L5 产业进度，则过滤纯回顾陈述
-                    try:
-                        pub_year = date.fromisoformat(pub_date).year
-                    except ValueError:
-                        pub_year = date.today().year
-                    explicit_years = [int(y) for y in re.findall(r"(?<!\d)(20\d{2})(?=\s*年|Q[1-4]|q[1-4]|[-/.]\d{1,2})", combined)]
-                    if (
-                        explicit_years
-                        and all(y < pub_year for y in explicit_years)
-                        and not _RELATIVE_FUTURE_RE.search(combined)
-                        and stage_lvl not in ("L2", "L3", "L4", "L5")
-                    ):
-                        continue
-                    due_date = _infer_claim_due_date(combined, pub_date, event_date=str(ev_date or ""))
-                    theme = _infer_claim_theme(f"{title} {j_norm} {' '.join(ents)} {chain_node or ''}")
-                    stance = _infer_claim_stance(kind or "", j_norm)
-                    spk = rotation_genre.normalize_text(speaker or "").strip()
-                    source_org = _clean_source_org(spk, title or "")
-                    debate = (chain_node or "").strip() or (ents[0] if ents else title[:32])
-                    metric = (conds[0][:140] if conds else f"核验「{j_norm[:55]}」在 {due_date} 前的公告/行情/产业数据兑现情况")
-                    ev_num = int(evs[0].get("number", 1)) if (evs and isinstance(evs[0], dict)) else 1
-                    stable_sig = hashlib.sha256(
-                        f"{sha}:{card_id}:{vp_id or j_norm[:80]}".encode("utf-8")
-                    ).hexdigest()[:10]
-                    cid = f"afr-{sha[:10]}-{card_id}-{stable_sig}"
-
-                    out_conn.execute(
-                        """INSERT OR REPLACE INTO verifiable_claims
-                           (claim_id, source_sha256, article_title, source_org, author, theme,
-                            debate_topic, stance, thesis, verify_metric, due_date, published_date,
-                            stage_level, entities_json, source_path, evidence_number, created_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            cid,
-                            sha,
-                            title or "",
-                            source_org[:48],
-                            spk[:48],
-                            theme,
-                            debate[:64],
-                            stance,
-                            j_norm[:280],
-                            metric[:220],
-                            due_date,
-                            pub_date,
-                            stage_lvl,
-                            json.dumps(ents[:6], ensure_ascii=False),
-                            f"{src_path}#^e{ev_num}" if src_path else "",
-                            ev_num,
-                            now_iso,
-                        ),
-                    )
-                    emitted += 1
-    finally:
-        if own_conn and conn_index is not None:
-            conn_index.close()
+                        cid,
+                        sha,
+                        title or "",
+                        source_org[:48],
+                        spk[:48],
+                        theme,
+                        debate[:64],
+                        stance,
+                        j_norm[:280],
+                        metric[:220],
+                        due_date,
+                        pub_date,
+                        stage_lvl,
+                        json.dumps(ents[:6], ensure_ascii=False),
+                        f"{src_path}#^e{ev_num}" if src_path else "",
+                        ev_num,
+                        now_iso,
+                    ),
+                )
+                emitted += 1
+        if changed is not None:
+            return out_conn.execute("SELECT count(*) FROM verifiable_claims").fetchone()[0]
     return emitted
 
 
@@ -2106,7 +2272,6 @@ _INDUSTRIAL_NOISE_CTX_RE = re.compile(
 def _init_tech_outbox_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
-        PRAGMA journal_mode = WAL;
         CREATE TABLE IF NOT EXISTS tech_insights (
             insight_id TEXT PRIMARY KEY,
             source_sha256 TEXT NOT NULL,
@@ -2122,134 +2287,135 @@ def _init_tech_outbox_schema(conn: sqlite3.Connection) -> None:
             evidence_number INTEGER NOT NULL DEFAULT 1,
             created_at TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS idx_tech_sha ON tech_insights(source_sha256);
         CREATE INDEX IF NOT EXISTS idx_tech_cat ON tech_insights(category, published_date DESC);
         """
     )
 
 
-def sync_tech_insights(vault: Path, conn_index: sqlite3.Connection | None = None) -> int:
+def sync_tech_insights(vault: Path, conn_index: sqlite3.Connection | None = None, *, changed=None) -> int:
     """AFR 4.5 第五路出箱：从已签发研报与市场观察中自动捕获技术指标与盘面细节假设，喂入技术研发实验室。"""
     vault = Path(vault).resolve()
     idx_path = inside(vault, INDEX_PATH)
-    own_conn = False
     if conn_index is None:
         if not idx_path.is_file():
             return 0
-        conn_index = storage.connect(idx_path, readonly=True)
-        own_conn = True
+        with contextlib.closing(storage.connect(idx_path, readonly=True)) as own:
+            return sync_tech_insights(vault, own, changed=changed)
 
     out_path = inside(vault, TECH_OUTBOX_PATH)
+    metadata = reading_metadata(conn_index)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     now_iso = datetime.now(timezone.utc).isoformat()
-    admitted_dates = _workflow_admitted_dates(vault)
+    admitted_dates = _workflow_admitted_dates(vault, changed)
     emitted = 0
-    try:
-        art_map = {
-            r[0]: (r[1], r[2])
-            for r in conn_index.execute("SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0")
-        }
-        vp_rows = conn_index.execute(
-            """SELECT id, sha256, card_id, viewpoint_id, judgment, speaker, event_date, conditions_json, evidence_json
-               FROM viewpoints"""
-        ).fetchall()
-        with contextlib.closing(storage.connect(out_path, readonly=False)) as out_conn:
-            _init_tech_outbox_schema(out_conn)
-            with out_conn:
-                out_conn.execute("DELETE FROM tech_insights")
-                for vid, sha, card_id, vp_id, judgment, speaker, ev_date, conds_raw, evs_raw in vp_rows:
-                    if sha not in art_map:
-                        continue
-                    title, src_path = art_map[sha]
-                    j_norm = rotation_genre.normalize_text(judgment or "")
-                    conds = json.loads(conds_raw or "[]")
-                    evs = json.loads(evs_raw or "[]")
-                    blob = f"{j_norm} {' '.join(conds)}".casefold()
-                    # 排除非金融社科/地缘治理文章及政治/社会博弈中的比喻性用词（如“政治筹码/高位筹码换手”），除非含明确K线/指标术语
-                    is_non_fin_folder = any(
-                        p in (src_path or "")
-                        for p in ("资料档案/治理与地缘/", "资料档案/社会与劳动/", "资料档案/认知与方法/")
+    art_map = {
+        r[0]: (r[1], r[2])
+        for r in _affected(conn_index, "SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0", changed)
+    }
+    vp_rows = _affected(conn_index,
+        """SELECT id, sha256, card_id, viewpoint_id, judgment, speaker, event_date, conditions_json, evidence_json
+           FROM viewpoints""", changed
+    ).fetchall()
+    with contextlib.closing(storage.connect(out_path, readonly=False)) as out_conn:
+        _init_tech_outbox_schema(out_conn)
+        with out_conn:
+            _clear_affected(out_conn, "tech_insights", changed)
+            for vid, sha, card_id, vp_id, judgment, speaker, ev_date, conds_raw, evs_raw in vp_rows:
+                if sha not in art_map:
+                    continue
+                title, src_path = art_map[sha]
+                if metadata(sha, title)["genre"] == "theory_canon":
+                    continue
+                j_norm = rotation_genre.normalize_text(judgment or "")
+                conds = json.loads(conds_raw or "[]")
+                evs = json.loads(evs_raw or "[]")
+                blob = f"{j_norm} {' '.join(conds)}".casefold()
+                # 排除非金融社科/地缘治理文章及政治/社会博弈中的比喻性用词（如“政治筹码/高位筹码换手”），除非含明确K线/指标术语
+                is_non_fin_folder = any(
+                    p in (src_path or "")
+                    for p in ("资料档案/治理与地缘/", "资料档案/社会与劳动/", "资料档案/认知与方法/")
+                )
+                is_social_metaphor = any(
+                    w in blob
+                    for w in ("政商", "旋转门", "政治博弈", "选举", "老百姓", "地方势力", "西方", "操盘周期", "社会操盘", "内外套利")
+                )
+                strict_chart_term = any(
+                    t in blob
+                    for t in (
+                        "布林", "boll", "macd", "kdj", "rsi", "破五", "反五", "均线",
+                        "5日线", "五日线", "10日线", "20日线", "60日线", "k线", "日线",
+                        "涨停", "回踩", "量比", "冰点", "止损", "放量突破", "放量滞涨", "缩量回踩",
                     )
-                    is_social_metaphor = any(
-                        w in blob
-                        for w in ("政商", "旋转门", "政治博弈", "选举", "老百姓", "地方势力", "西方", "操盘周期", "社会操盘", "内外套利")
-                    )
-                    strict_chart_term = any(
-                        t in blob
-                        for t in (
-                            "布林", "boll", "macd", "kdj", "rsi", "破五", "反五", "均线",
-                            "5日线", "五日线", "10日线", "20日线", "60日线", "k线", "日线",
-                            "涨停", "回踩", "量比", "冰点", "止损", "放量突破", "放量滞涨", "缩量回踩",
-                        )
-                    )
-                    if (is_non_fin_folder or is_social_metaphor) and not strict_chart_term:
-                        continue
-                    # 若出现产业端“产能/出货/机器人放量”且缺乏明确二级市场盘面指标词，直接跳过
-                    if _INDUSTRIAL_VOLUME_RE.search(blob) and not strict_chart_term:
-                        continue
-                    if _INDUSTRIAL_NOISE_CTX_RE.search(blob) and not _MARKET_VOLUME_CTX_RE.search(blob):
-                        continue
+                )
+                if (is_non_fin_folder or is_social_metaphor) and not strict_chart_term:
+                    continue
+                # 若出现产业端“产能/出货/机器人放量”且缺乏明确二级市场盘面指标词，直接跳过
+                if _INDUSTRIAL_VOLUME_RE.search(blob) and not strict_chart_term:
+                    continue
+                if _INDUSTRIAL_NOISE_CTX_RE.search(blob) and not _MARKET_VOLUME_CTX_RE.search(blob):
+                    continue
 
-                    best = None
-                    best_hits = 0
-                    matched_terms: list[str] = []
-                    for cat, cat_lbl, preset_id, kws in _TECH_CATEGORIES:
-                        hits = [k for k in kws if k in blob]
-                        if len(hits) > best_hits:
-                            best_hits = len(hits)
-                            best = (cat, cat_lbl, preset_id)
-                            matched_terms = hits
-                    # 至少命中 2 个技术特征词（或 1 个强专用K线/指标词）才捕获；严防产业“放量/突破”误触发
-                    trading_tech_ctx = bool(_MARKET_VOLUME_CTX_RE.search(blob)) or any(
-                        t in blob
-                        for t in (
-                            "套牢", "买点", "卖点", "洗盘", "震仓", "破五", "反五",
-                            "量比", "冰点", "抗跌", "高低切", "趋势线", "缺口", "止损", "仓位", "平台突破",
-                        )
+                best = None
+                best_hits = 0
+                matched_terms: list[str] = []
+                for cat, cat_lbl, preset_id, kws in _TECH_CATEGORIES:
+                    hits = [k for k in kws if k in blob]
+                    if len(hits) > best_hits:
+                        best_hits = len(hits)
+                        best = (cat, cat_lbl, preset_id)
+                        matched_terms = hits
+                # 至少命中 2 个技术特征词（或 1 个强专用K线/指标词）才捕获；严防产业“放量/突破”误触发
+                trading_tech_ctx = bool(_MARKET_VOLUME_CTX_RE.search(blob)) or any(
+                    t in blob
+                    for t in (
+                        "套牢", "买点", "卖点", "洗盘", "震仓", "破五", "反五",
+                        "量比", "冰点", "抗跌", "高低切", "趋势线", "缺口", "止损", "仓位", "平台突破",
                     )
-                    strong_single = any(
-                        t in blob
-                        for t in (
-                            "布林", "boll", "macd", "kdj", "rsi", "破五", "反五", "冰点",
-                            "均线", "5日线", "五日线", "20日线", "60日线", "回踩", "背离", "背驰",
-                            "金叉", "死叉", "缩量", "获利盘", "放量突破", "放量滞涨", "平台突破",
-                        )
+                )
+                strong_single = any(
+                    t in blob
+                    for t in (
+                        "布林", "boll", "macd", "kdj", "rsi", "破五", "反五", "冰点",
+                        "均线", "5日线", "五日线", "20日线", "60日线", "回踩", "背离", "背驰",
+                        "金叉", "死叉", "缩量", "获利盘", "放量突破", "放量滞涨", "平台突破",
                     )
-                    if not best or not trading_tech_ctx or (best_hits < 2 and not strong_single):
-                        continue
-                    cat, cat_lbl, preset_id = best
-                    fallback_day = admitted_dates.get(sha, "")
-                    pub_date = _resolve_article_published_date(title or "", str(ev_date or ""), fallback_day)
-                    ev_num = int(evs[0].get("number", 1)) if (evs and isinstance(evs[0], dict)) else 1
-                    stable_sig = hashlib.sha256(
-                        f"{sha}:{card_id}:{vp_id or j_norm[:80]}".encode("utf-8")
-                    ).hexdigest()[:10]
-                    iid = f"tech-{sha[:10]}-{card_id}-{stable_sig}"
-                    q_hint = f"命中技术维度：{'、'.join(matched_terms[:4])}" + (f"；前提：{conds[0][:80]}" if conds else "")
-                    out_conn.execute(
-                        """INSERT OR REPLACE INTO tech_insights
-                           (insight_id, source_sha256, article_title, speaker, category, category_label,
-                            hypothesis, quant_hint, preset_id, published_date, source_path, evidence_number, created_at)
-                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                        (
-                            iid,
-                            sha,
-                            title or "",
-                            _clean_source_org(speaker or "", title or ""),
-                            cat,
-                            cat_lbl,
-                            j_norm[:260],
-                            q_hint[:200],
-                            preset_id,
-                            pub_date,
-                            f"{src_path}#^e{ev_num}" if src_path else "",
-                            ev_num,
-                            now_iso,
-                        ),
-                    )
-                    emitted += 1
-    finally:
-        if own_conn and conn_index is not None:
-            conn_index.close()
+                )
+                if not best or not trading_tech_ctx or (best_hits < 2 and not strong_single):
+                    continue
+                cat, cat_lbl, preset_id = best
+                fallback_day = admitted_dates.get(sha, "")
+                pub_date = _resolve_article_published_date(title or "", str(ev_date or ""), fallback_day)
+                ev_num = int(evs[0].get("number", 1)) if (evs and isinstance(evs[0], dict)) else 1
+                stable_sig = hashlib.sha256(
+                    f"{sha}:{card_id}:{vp_id or j_norm[:80]}".encode("utf-8")
+                ).hexdigest()[:10]
+                iid = f"tech-{sha[:10]}-{card_id}-{stable_sig}"
+                q_hint = f"命中技术维度：{'、'.join(matched_terms[:4])}" + (f"；前提：{conds[0][:80]}" if conds else "")
+                out_conn.execute(
+                    """INSERT OR REPLACE INTO tech_insights
+                       (insight_id, source_sha256, article_title, speaker, category, category_label,
+                        hypothesis, quant_hint, preset_id, published_date, source_path, evidence_number, created_at)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (
+                        iid,
+                        sha,
+                        title or "",
+                        _clean_source_org(speaker or "", title or ""),
+                        cat,
+                        cat_lbl,
+                        j_norm[:260],
+                        q_hint[:200],
+                        preset_id,
+                        pub_date,
+                        f"{src_path}#^e{ev_num}" if src_path else "",
+                        ev_num,
+                        now_iso,
+                    ),
+                )
+                emitted += 1
+        if changed is not None:
+            return out_conn.execute("SELECT count(*) FROM tech_insights").fetchone()[0]
     return emitted
 
 
@@ -2307,7 +2473,6 @@ def list_tech_insights(
 def _init_events_outbox_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(
         """
-        PRAGMA journal_mode = WAL;
         CREATE TABLE IF NOT EXISTS finance_events (
             event_id TEXT PRIMARY KEY,
             event_kind TEXT NOT NULL,
@@ -2342,139 +2507,130 @@ def sync_finance_events(vault: Path) -> int:
             # 1. 产业链逻辑增量事件
             sig_db = inside(vault, OUTBOX_PATH)
             if sig_db.is_file():
-                try:
-                    with contextlib.closing(storage.connect(sig_db, readonly=True)) as sconn:
-                        scols = {r[1] for r in sconn.execute("PRAGMA table_info(signals_outbox)")}
-                        req_sel = "required_shas_json" if "required_shas_json" in scols else "'[]'"
-                        for sig_id, tid, ev_t, cat, obj, dim, sd, head, kw_r, refs_r, req_r in sconn.execute(
-                            "SELECT signal_id, topic_id, event_type, category, object_name, dimension, "
-                            f"source_date, headline_short, sanitized_keywords_json, evidence_refs_json, {req_sel} "
-                            "FROM signals_outbox ORDER BY source_date DESC, created_at DESC LIMIT 80"
-                        ):
-                            refs = json.loads(refs_r or "[]")
-                            req_shas = sorted({
-                                str(s).strip() for s in json.loads(req_r or "[]")
-                                if isinstance(s, str) and s.strip()
-                            } | {
-                                str(r.get("sha256") or "").strip() for r in refs
-                                if isinstance(r, dict) and str(r.get("sha256") or "").strip()
-                            })
-                            if not req_shas:
-                                continue
-                            first_sha = req_shas[0]
-                            sector_hint = entities.match_chain_node(f"{obj} {dim} {' '.join(json.loads(kw_r or '[]'))}")
-                            conn.execute(
-                                """INSERT OR REPLACE INTO finance_events
-                                   (event_id, event_kind, source_sha256, required_shas_json, sector_hint,
-                                    title, payload_json, event_date, created_at)
-                                   VALUES (?,?,?,?,?,?,?,?,?)""",
-                                (
-                                    f"ev-sig-{sig_id}",
-                                    "chain_evidence",
-                                    first_sha,
-                                    json.dumps(req_shas, ensure_ascii=False),
-                                    sector_hint,
-                                    head,
-                                    json.dumps({
-                                        "signal_id": sig_id, "topic_id": tid, "event_type": ev_t,
-                                        "category": cat, "object": obj, "dimension": dim,
-                                        "sanitized_keywords": json.loads(kw_r or "[]"),
-                                        "evidence_refs": refs,
-                                    }, ensure_ascii=False),
-                                    sd or "",
-                                    now_iso,
-                                ),
-                            )
-                            emitted += 1
-                except (OSError, sqlite3.Error, ValueError):
-                    pass
+                with contextlib.closing(storage.connect(sig_db, readonly=True)) as sconn:
+                    scols = {r[1] for r in sconn.execute("PRAGMA table_info(signals_outbox)")}
+                    req_sel = "required_shas_json" if "required_shas_json" in scols else "'[]'"
+                    for sig_id, tid, ev_t, cat, obj, dim, sd, head, kw_r, refs_r, req_r in sconn.execute(
+                        "SELECT signal_id, topic_id, event_type, category, object_name, dimension, "
+                        f"source_date, headline_short, sanitized_keywords_json, evidence_refs_json, {req_sel} "
+                        "FROM signals_outbox ORDER BY source_date DESC, created_at DESC LIMIT 80"
+                    ):
+                        refs = json.loads(refs_r or "[]")
+                        req_shas = sorted({
+                            str(s).strip() for s in json.loads(req_r or "[]")
+                            if isinstance(s, str) and s.strip()
+                        } | {
+                            str(r.get("sha256") or "").strip() for r in refs
+                            if isinstance(r, dict) and str(r.get("sha256") or "").strip()
+                        })
+                        if not req_shas:
+                            continue
+                        first_sha = req_shas[0]
+                        sector_hint = entities.match_chain_node(f"{obj} {dim} {' '.join(json.loads(kw_r or '[]'))}")
+                        conn.execute(
+                            """INSERT OR REPLACE INTO finance_events
+                               (event_id, event_kind, source_sha256, required_shas_json, sector_hint,
+                                title, payload_json, event_date, created_at)
+                               VALUES (?,?,?,?,?,?,?,?,?)""",
+                            (
+                                f"ev-sig-{sig_id}",
+                                "chain_evidence",
+                                first_sha,
+                                json.dumps(req_shas, ensure_ascii=False),
+                                sector_hint,
+                                head,
+                                json.dumps({
+                                    "signal_id": sig_id, "topic_id": tid, "event_type": ev_t,
+                                    "category": cat, "object": obj, "dimension": dim,
+                                    "sanitized_keywords": json.loads(kw_r or "[]"),
+                                    "evidence_refs": refs,
+                                }, ensure_ascii=False),
+                                sd or "",
+                                now_iso,
+                            ),
+                        )
+                        emitted += 1
 
             # 2. 轮动只读预览事件（绝不自动落盘已确认观点）
             rot_db = inside(vault, ROTATION_OUTBOX_PATH)
             if rot_db.is_file():
-                try:
-                    with contextlib.closing(storage.connect(rot_db, readonly=True)) as rconn:
-                        cols = {r[1] for r in rconn.execute("PRAGMA table_info(rotation_signals)")}
-                        src_col = (
-                            "COALESCE(NULLIF(source_sha256, ''), content_sha256)"
-                            if "source_sha256" in cols
-                            else "content_sha256"
+                with contextlib.closing(storage.connect(rot_db, readonly=True)) as rconn:
+                    cols = {r[1] for r in rconn.execute("PRAGMA table_info(rotation_signals)")}
+                    src_col = (
+                        "COALESCE(NULLIF(source_sha256, ''), content_sha256)"
+                        if "source_sha256" in cols
+                        else "content_sha256"
+                    )
+                    for row in rconn.execute(
+                        f"SELECT signal_id, {src_col}, asof_date, speaker, title, market_stance, stance_tone, "
+                        "position_bias, sectors_json, triggers_json, invalidations_json, source_path "
+                        "FROM rotation_signals ORDER BY asof_date DESC LIMIT 20"
+                    ):
+                        src_sha = str(row[1] or "").strip()
+                        if not src_sha:
+                            continue
+                        conn.execute(
+                            """INSERT OR REPLACE INTO finance_events
+                               (event_id, event_kind, source_sha256, required_shas_json, sector_hint,
+                                title, payload_json, event_date, created_at)
+                               VALUES (?,?,?,?,?,?,?,?,?)""",
+                            (
+                                f"ev-rot-{row[0]}",
+                                "rotation_preview",
+                                src_sha,
+                                json.dumps([src_sha], ensure_ascii=False),
+                                "市场轮动",
+                                str(row[4] or ""),
+                                json.dumps({
+                                    "signal_id": row[0], "asof_date": row[2], "speaker": row[3],
+                                    "market_stance": row[5], "stance_tone": row[6],
+                                    "position_bias": row[7], "sectors": json.loads(row[8] or "[]"),
+                                    "triggers": json.loads(row[9] or "[]"),
+                                    "invalidations": json.loads(row[10] or "[]"),
+                                    "source_path": row[11] or "", "readonly_preview": True,
+                                }, ensure_ascii=False),
+                                str(row[2] or ""),
+                                now_iso,
+                            ),
                         )
-                        for row in rconn.execute(
-                            f"SELECT signal_id, {src_col}, asof_date, speaker, title, market_stance, stance_tone, "
-                            "position_bias, sectors_json, triggers_json, invalidations_json, source_path "
-                            "FROM rotation_signals ORDER BY asof_date DESC LIMIT 20"
-                        ):
-                            src_sha = str(row[1] or "").strip()
-                            if not src_sha:
-                                continue
-                            conn.execute(
-                                """INSERT OR REPLACE INTO finance_events
-                                   (event_id, event_kind, source_sha256, required_shas_json, sector_hint,
-                                    title, payload_json, event_date, created_at)
-                                   VALUES (?,?,?,?,?,?,?,?,?)""",
-                                (
-                                    f"ev-rot-{row[0]}",
-                                    "rotation_preview",
-                                    src_sha,
-                                    json.dumps([src_sha], ensure_ascii=False),
-                                    "市场轮动",
-                                    str(row[4] or ""),
-                                    json.dumps({
-                                        "signal_id": row[0], "asof_date": row[2], "speaker": row[3],
-                                        "market_stance": row[5], "stance_tone": row[6],
-                                        "position_bias": row[7], "sectors": json.loads(row[8] or "[]"),
-                                        "triggers": json.loads(row[9] or "[]"),
-                                        "invalidations": json.loads(row[10] or "[]"),
-                                        "source_path": row[11] or "", "readonly_preview": True,
-                                    }, ensure_ascii=False),
-                                    str(row[2] or ""),
-                                    now_iso,
-                                ),
-                            )
-                            emitted += 1
-                except (OSError, sqlite3.Error, ValueError):
-                    pass
+                        emitted += 1
 
             # 3. 技术假设 1-click dryrun 卡片事件
             tech_db = inside(vault, TECH_OUTBOX_PATH)
             if tech_db.is_file():
-                try:
-                    with contextlib.closing(storage.connect(tech_db, readonly=True)) as tconn:
-                        for row in tconn.execute(
-                            "SELECT insight_id, source_sha256, article_title, speaker, category, category_label, "
-                            "hypothesis, quant_hint, preset_id, published_date, source_path "
-                            "FROM tech_insights ORDER BY published_date DESC LIMIT 30"
-                        ):
-                            src_sha = str(row[1] or "").strip()
-                            if not src_sha:
-                                continue
-                            conn.execute(
-                                """INSERT OR REPLACE INTO finance_events
-                                   (event_id, event_kind, source_sha256, required_shas_json, sector_hint,
-                                    title, payload_json, event_date, created_at)
-                                   VALUES (?,?,?,?,?,?,?,?,?)""",
-                                (
-                                    f"ev-lab-{row[0]}",
-                                    "lab_dryrun_card",
-                                    src_sha,
-                                    json.dumps([src_sha], ensure_ascii=False),
-                                    str(row[5] or ""),
-                                    str(row[6] or "")[:90],
-                                    json.dumps({
-                                        "insight_id": row[0], "article_title": row[2], "speaker": row[3],
-                                        "category": row[4], "category_label": row[5],
-                                        "hypothesis": row[6], "quant_hint": row[7],
-                                        "preset_id": row[8], "source_path": row[10] or "",
-                                        "dryrun_payload": {"preset_id": row[8], "save": False},
-                                    }, ensure_ascii=False),
-                                    str(row[9] or ""),
-                                    now_iso,
-                                ),
-                            )
-                            emitted += 1
-                except (OSError, sqlite3.Error, ValueError):
-                    pass
+                with contextlib.closing(storage.connect(tech_db, readonly=True)) as tconn:
+                    for row in tconn.execute(
+                        "SELECT insight_id, source_sha256, article_title, speaker, category, category_label, "
+                        "hypothesis, quant_hint, preset_id, published_date, source_path "
+                        "FROM tech_insights ORDER BY published_date DESC LIMIT 30"
+                    ):
+                        src_sha = str(row[1] or "").strip()
+                        if not src_sha:
+                            continue
+                        conn.execute(
+                            """INSERT OR REPLACE INTO finance_events
+                               (event_id, event_kind, source_sha256, required_shas_json, sector_hint,
+                                title, payload_json, event_date, created_at)
+                               VALUES (?,?,?,?,?,?,?,?,?)""",
+                            (
+                                f"ev-lab-{row[0]}",
+                                "lab_dryrun_card",
+                                src_sha,
+                                json.dumps([src_sha], ensure_ascii=False),
+                                str(row[5] or ""),
+                                str(row[6] or "")[:90],
+                                json.dumps({
+                                    "insight_id": row[0], "article_title": row[2], "speaker": row[3],
+                                    "category": row[4], "category_label": row[5],
+                                    "hypothesis": row[6], "quant_hint": row[7],
+                                    "preset_id": row[8], "source_path": row[10] or "",
+                                    "dryrun_payload": {"preset_id": row[8], "save": False},
+                                }, ensure_ascii=False),
+                                str(row[9] or ""),
+                                now_iso,
+                            ),
+                        )
+                        emitted += 1
     return emitted
 
 
@@ -2486,6 +2642,14 @@ def refresh_all_outputs(
 ) -> dict:
     """AFR 5.0 统一六路出箱增量刷新：FTS5 索引 + 产业逻辑信号 + 市场轮动信号 + 可核验卖方主张 + 技术细节假设 + 金融事件总线。"""
     vault = Path(vault).resolve()
+    lock_path = inside(vault, ".afr/fast-outputs.lock")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    with lock_path.open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _refresh_outputs(vault, versions, legacy_articles)
+
+
+def _refresh_outputs(vault, versions, legacy_articles):
     t0 = time.perf_counter()
     if versions is None:
         wf_path = inside(vault, ".afr/workflow.sqlite")
@@ -2497,18 +2661,40 @@ def refresh_all_outputs(
                         found.add(sha)
         versions = frozenset(found)
 
-    conn, cache_hit = ensure_index(vault, versions, legacy_articles=legacy_articles)
+    conn, cache_hit = ensure_index(vault, versions, legacy_articles=legacy_articles, verify_receipts=True)
     try:
-        logic_cnt = sync_signals_from_ledger(vault)
-        rot_cnt = sync_rotation_signals(vault, conn)
-        claims_cnt = sync_verifiable_claims(vault, conn)
-        tech_cnt = sync_tech_insights(vault, conn)
+        # 查询也可能先更新 FTS。脏记录随索引同事务提交，只有六路成功后才确认本批序号。
+        conn.execute("BEGIN")
+        durable = bool(conn.execute("PRAGMA database_list").fetchone()[2])
+        dirty = conn.execute("SELECT seq,sha256 FROM output_dirty ORDER BY seq").fetchall()
+        prior = _read_meta(conn, "outbox_input")
+        topics_input = _read_meta(conn, "topics_input")
+        changed = [sha for _, sha in dirty] if durable and prior is not None and all(
+            inside(vault, name).is_file() for name in (ROTATION_OUTBOX_PATH, CLAIMS_OUTBOX_PATH, TECH_OUTBOX_PATH)
+        ) else None
+        logic_path = inside(vault, OUTBOX_PATH)
+        if prior == topics_input and logic_path.is_file():
+            with contextlib.closing(storage.connect(logic_path, readonly=True)) as signals:
+                logic_cnt = signals.execute("SELECT count(*) FROM signals_outbox").fetchone()[0]
+        else:
+            logic_cnt = sync_signals_from_ledger(vault)
+        rot_cnt = sync_rotation_signals(vault, conn, changed=changed)
+        claims_cnt = sync_verifiable_claims(vault, conn, changed=changed)
+        tech_cnt = sync_tech_insights(vault, conn, changed=changed)
     finally:
         conn.close()
     events_cnt = sync_finance_events(vault)
+    if durable and (dirty or prior != topics_input):
+        with contextlib.closing(storage.connect(inside(vault, INDEX_PATH))) as writer, writer:
+            writer.executemany("DELETE FROM output_dirty WHERE seq=? AND sha256=?", dirty)
+            writer.execute("INSERT OR REPLACE INTO meta VALUES ('outbox_input', ?)", (topics_input,))
 
     stamp = {
-        "schema": "afr50-outputs-v4",
+        "schema": OUTPUTS_STAMP_VERSION,
+        "index_schema": INDEX_SCHEMA_VERSION,
+        "signed_hash": _version_hash(versions),
+        "locations_sig": _stat_sig(vault / locations.MANIFEST),
+        "taxonomy_sig": _stat_sig(entities.shared_taxonomy_path()),
         "refreshed_at": datetime.now(timezone.utc).isoformat(),
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         "index_cache_hit": cache_hit,
@@ -2520,11 +2706,12 @@ def refresh_all_outputs(
         "finance_events": events_cnt,
         "workflow_sig": _stat_sig(inside(vault, ".afr/workflow.sqlite")),
         "ledger_sig": _stat_sig(inside(vault, f"{knowledge.STATE}/ledger.json")),
+        "database_sigs": output_database_signatures(vault),
     }
     try:
         stamp_path = inside(vault, OUTPUTS_STAMP_PATH)
         stamp_path.parent.mkdir(parents=True, exist_ok=True)
-        stamp_path.write_text(json.dumps(stamp, ensure_ascii=False, indent=2), encoding="utf-8")
+        storage.replace_cache(stamp_path, json.dumps(stamp, ensure_ascii=False, indent=2).encode())
     except OSError:
         pass
     return stamp

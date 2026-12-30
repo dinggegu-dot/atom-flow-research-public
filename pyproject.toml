@@ -32,4 +32,4 @@ include = ["afr_agent*"]
 exclude = ["afr_agent.tests*"]
 
 [tool.setuptools.package-data]
-afr_agent = ["*.css", "*-STANDARD.md"]
+afr_agent = ["*.css", "*-STANDARD.md", "workbench_static/*.html", "workbench_static/*.css", "workbench_static/*.js"]

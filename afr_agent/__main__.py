@@ -25,6 +25,7 @@ def main():
     read = actions.add_parser("read")
     read.add_argument("--ref", required=True)
     read.add_argument("--revision", required=True)
+    read.add_argument("--path", help="搜索命中的库内相对路径，仅在该笔记核对段落和版本")
     scan = actions.add_parser("scan")
     scan.add_argument("--inbox", type=Path, required=True)
     scan.add_argument("--legacy-db", type=Path)
@@ -44,7 +45,10 @@ def main():
     watch.add_argument("--legacy-db", type=Path)
     watch.add_argument("--settle-seconds", type=float, default=2)
     watch.add_argument("--interval", type=float, default=3)
+    watch.add_argument("--intake-batch-size", type=int, default=256,
+                       help="连续监听每轮最多收录的新版本数（1–256，默认 256）。首批最多 8 篇，单次模式不限。")
     watch.add_argument("--once", action="store_true")
+    watch.add_argument("--summary", action="store_true", help="仅输出队列数量、错误代码和知识批次概况")
     watch.add_argument("--new-articles", action="store_true", help="按首次启用后的新投放自动授权")
     watch.add_argument("--auto-rebind-device", action="store_true",
                        help="macOS 重启导致 APFS 设备号顺延时，若规范路径与目录 inode 未变则自动安全重绑基线")
@@ -58,7 +62,24 @@ def main():
     curate = actions.add_parser("curate", help="对 1–3 篇已签发文章手动执行工具驱动增量知识策展")
     curate.add_argument("--sha256", action="append", required=True, help="已签发文章的原件 SHA-256（可重复，最多 3 篇）")
     curate.add_argument("--approvals", type=Path)
-    for cmd in (process, watch, curate):
+    desk = actions.add_parser("workbench", help="只在本机环回地址提供阅读台，默认无模型调用")
+    desk.add_argument("--port", type=int, default=18765)
+    sync = actions.add_parser("columns-sync", help="根据已审账本增量编排五栏")
+    sync.add_argument("--revise", action="store_true", help="按供应商许可尝试局部修订，默认仅在本机挂接")
+    sync.add_argument("--export-markdown", type=Path, help="同步后向库外空目录写出六份 Markdown")
+    load_book = actions.add_parser("columns-import", help="将本机 v2 资料包作为首版导入")
+    load_book.add_argument("--bundle", type=Path, required=True)
+    for cmd in (sync, load_book):
+        cmd.add_argument("--dry-run", action="store_true", help="只在内存中预演，零模型、零持久化")
+    for cmd in (desk, sync):
+        cmd.add_argument("--approvals", type=Path, help="0600 目的地许可文件，阅读台使用受限会话")
+        cmd.add_argument("--allow-signed", action="store_true", help="配合许可文件允许已签发文章")
+        cmd.add_argument("--new-articles", action="store_true", help="配合许可文件允许基线后的新文章")
+    export = actions.add_parser("columns-export", help="向库外空目录导出五栏和总编刊")
+    export.add_argument("--out", type=Path, required=True)
+    snapshot = actions.add_parser("reality-import", help="只导入本地指标快照，不请求行情")
+    snapshot.add_argument("--json", type=Path, required=True)
+    for cmd in (process, watch, curate, sync, desk):
         cmd.add_argument("--runtime", choices=("codex", "antigravity"), default=None,
                          help="选择执行运行时（默认 codex；可选 antigravity）")
         cmd.add_argument("--model", default=None, help="覆盖默认运行时的模型名称")
@@ -76,10 +97,18 @@ def main():
     rebind.add_argument("--old-device", type=int, required=True)
     rebind.add_argument("--new-device", type=int, required=True)
     watch.add_argument("--interpret", action="store_true", help="试用经独立校读的整理论述")
-    status = actions.add_parser("status", help="查看文章签发和知识总结状态")
+    status = actions.add_parser("status", help="只读查看收录、签发、索引和知识总结状态")
+    status_format = status.add_mutually_exclusive_group()
+    status_format.add_argument("--summary", action="store_true", help="只返回统计，不输出文章标题、路径或正文")
+    status_format.add_argument("--attention", action="store_true", help="同时列出需要核对的原文、文章和知识批次")
+    status.add_argument("--limit", type=int, help="待办每组返回 1–100 条，默认 10")
+    status.add_argument("--offset", type=int, help="待办每组跳过的条数，默认 0")
     dashboard = actions.add_parser("dashboard", help="更新 Obsidian 阅读首页")
     views = actions.add_parser("refresh-views", help="从本机知识记录重绘知识白板和时间线")
     views.add_argument("--topic", action="append", help="仅重绘指定知识主题和相关导航，可重复")
+    consolidate_cmd = actions.add_parser("consolidate", help="按归并蓝图无损收敛存量研究问题为产业链母题底座（anchor-tree-v1）")
+    consolidate_cmd.add_argument("--plan", type=Path, required=True, help="归并蓝图 JSON 路径")
+    consolidate_cmd.add_argument("--skip-outputs", action="store_true", help="跳过 FTS5 与出箱重建")
     outputs_cmd = actions.add_parser("refresh-outputs", help="增量刷新 FTS5 索引与产业/轮动/可核验主张四路出箱")
     retry = actions.add_parser("retry", help="重排待处理版本（支持后台监听运行时热重排、批量重排与定向手术修复）")
     retry.add_argument("--sha256", default=None, help="单个待重排文章的原件 SHA-256")
@@ -96,7 +125,9 @@ def main():
     adopt = actions.add_parser("adopt-candidate", help="采纳已校读的跨篇候选研究问题")
     adopt.add_argument("--batch", required=True)
     adopt.add_argument("--position", required=True, type=int)
-    for cmd in (read, search, scan, evidence, publish, process, watch, curate, baseline, rebind, status, dashboard, views, outputs_cmd, retry, human_reviews, approve_human, adopt):
+    for cmd in (read, search, scan, evidence, publish, process, watch, curate, baseline, rebind, status,
+                dashboard, views, consolidate_cmd, outputs_cmd, retry, human_reviews, approve_human, adopt,
+                load_book, sync, export, snapshot, desk):
         cmd.add_argument("--vault", type=Path, required=True)
     try:
         args = parser.parse_args()
@@ -107,7 +138,32 @@ def main():
             print(json.dumps(result, ensure_ascii=False))
             return 0
         vault = args.vault.expanduser().resolve()
-        if args.action == "search":
+        if args.action in ("workbench", "columns-sync"):
+            from . import columns, runtime, workbench
+            if (args.allow_signed or args.new_articles or getattr(args, "revise", False)) and not args.approvals:
+                raise library.RequestError("approvals_required")
+            config = runtime.load(args.model_config, runtime=args.runtime, model=args.model,
+                                  effort=args.effort, vault=vault) if args.approvals else None
+            options = dict(allow_new=args.new_articles, allow_signed=args.allow_signed, runtime_config=config)
+            approval_file = args.approvals.expanduser() if args.approvals else None
+            if args.action == "workbench":
+                workbench.serve(vault, args.port, approvals=approval_file, **options)
+                return 0
+            if args.dry_run and (args.revise or args.export_markdown):
+                raise library.RequestError("incompatible_dry_run")
+            data = columns.sync_columns(vault, approval_file if args.revise else None, dry_run=args.dry_run, **options)
+            if args.export_markdown:
+                data.update(columns.export_markdown(vault, args.export_markdown.expanduser()))
+        elif args.action == "columns-import":
+            from . import columns
+            data = columns.import_bundle(vault, args.bundle.expanduser(), dry_run=args.dry_run)
+        elif args.action == "columns-export":
+            from . import columns
+            data = columns.export_markdown(vault, args.out.expanduser())
+        elif args.action == "reality-import":
+            from . import reality
+            data = reality.import_snapshot(vault, args.json.expanduser())
+        elif args.action == "search":
             data = library.search(vault, args.query, args.limit, args.scope)
         elif args.action == "scan":
             from .intake import scan as collect
@@ -148,7 +204,8 @@ def main():
             data = rebind_baseline(vault, args.inbox.expanduser().resolve(),
                                    old_device=args.old_device, new_device=args.new_device)
         elif args.action == "watch":
-            from . import dashboard, knowledge, runtime, workflow
+            from . import domain_index, knowledge, runtime, workflow
+            from .watch_home import WatchHome
             if not 0.2 <= args.interval <= 3600:
                 raise library.RequestError("invalid_request")
             inbox = args.inbox.expanduser().resolve()
@@ -162,42 +219,36 @@ def main():
             legacy_db = args.legacy_db.expanduser().resolve() if args.legacy_db else None
             with workflow.watcher_lock(vault), (
                 nullcontext(None) if args.once
-                else workflow.WatchJobs(article_workers=article_workers, knowledge_workers=knowledge_workers)
+                else workflow.WatchJobs(article_workers=article_workers, knowledge_workers=knowledge_workers,
+                                        intake_batch_size=args.intake_batch_size)
             ) as jobs:
-                view_error = None
+                if not args.new_articles and legacy_db is None:
+                    workflow.check_intake_roots(vault, inbox)
+                    domain_index.initialize_if_empty(vault)
+                view_error = startup_clock = None
                 try:
-                    knowledge.refresh_views(vault)
+                    startup_clock = knowledge.refresh_on_startup(vault)
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     view_error = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
-                last = dashboard_state = None
+                home = WatchHome(vault)
+                last = None
                 while True:
                     data = workflow.cycle(vault, inbox, args.approvals,
                                           settle_seconds=args.settle_seconds,
                                           preserve_original=not args.interpret,
                                           new_articles=args.new_articles, legacy_db=legacy_db,
-                                          rename_generic=args.rename_generic, jobs=jobs,
+                                          rename_generic=args.rename_generic, jobs=jobs, startup_clock=startup_clock,
+                                          compact=args.summary,
                                           runtime_config=cycle_runtime,
                                           knowledge_mode=args.knowledge_mode,
                                           article_workers=article_workers,
                                           auto_rebind_device=args.auto_rebind_device)
                     if view_error:
                         data["knowledge_view_error"] = view_error
-                    active = frozenset(row["sha256"] for row in jobs.articles.values()) if jobs else frozenset()
-                    snapshot = (dict(data), active)
-                    if snapshot != dashboard_state:
-                        try:
-                            dashboard.refresh_canvas(
-                                vault,
-                                active=active,
-                                warning=data.get("warning"),
-                                circuit=data.get("circuit"),
-                                unsupported=data.get("unsupported") or (),
-                            )
-                        except (OSError, ValueError, sqlite3.Error) as exc:
-                            error = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
-                            data["dashboard_error"] = error
-                        else:
-                            dashboard_state = snapshot
+                    home.update(data, jobs, compact=args.summary)
+                    if args.summary:
+                        from .progress import watch_summary
+                        data = watch_summary(data)
                     if args.once:
                         break
                     if data != last:
@@ -212,6 +263,13 @@ def main():
             protected = refresh_views(vault, force=True, selected=args.topic)
             data = {"state": "no_knowledge" if protected is None else "protected" if protected else "refreshed",
                     "protected_paths": protected or []}
+        elif args.action == "consolidate":
+            from . import consolidate
+            plan_data = json.loads(args.plan.expanduser().resolve().read_text(encoding="utf-8"))
+            data = consolidate.run(vault, plan_data, rebuild_outputs=not args.skip_outputs)
+            if data.get("state") == "protected":
+                print(json.dumps(dict(data, version=1, ok=False, error="user_edit_conflict"), ensure_ascii=False))
+                return 2
         elif args.action == "refresh-outputs":
             from . import fast_index, legacy_mcp
             legacy = legacy_mcp.load(vault)
@@ -220,8 +278,15 @@ def main():
             from .dashboard import refresh_canvas
             data = refresh_canvas(vault)
         elif args.action == "status":
-            from .workflow import status as progress
-            data = progress(vault)
+            if not args.attention and (args.limit is not None or args.offset is not None):
+                raise library.RequestError("invalid_request")
+            if args.summary or args.attention:
+                from .progress import summary
+                data = summary(vault, attention=args.attention, limit=10 if args.limit is None else args.limit,
+                               offset=0 if args.offset is None else args.offset)
+            else:
+                from .workflow import status
+                data = status(vault)
         elif args.action == "retry":
             from .workflow import retry as requeue
             data = requeue(
@@ -243,7 +308,7 @@ def main():
             from .reconcile import adopt_candidate
             data = adopt_candidate(vault, args.batch, args.position)
         else:
-            data = library.read(vault, args.ref, args.revision)
+            data = library.read(vault, args.ref, args.revision, path=args.path)
         result = {**data, "version": 1, "ok": True}
     except KeyboardInterrupt:
         return 130

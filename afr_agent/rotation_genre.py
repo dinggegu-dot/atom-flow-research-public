@@ -332,7 +332,6 @@ def extract_rotation_signal(
 def _ensure_outbox(db_path: Path) -> None:
     db_path.parent.mkdir(parents=True, exist_ok=True)
     with closing(storage.connect(db_path, readonly=False)) as con:
-        con.execute("PRAGMA journal_mode = WAL")
         con.execute(
             """CREATE TABLE IF NOT EXISTS rotation_signals (
                 signal_id TEXT PRIMARY KEY,

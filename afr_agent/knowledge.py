@@ -9,12 +9,19 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import unicodedata
 
-from . import knowledge_hierarchy, locations, reading_canvas, runtime, semantic, storage
+from . import anchor_views, knowledge_hierarchy, ledger_io, locations, reading_canvas, reading_store, runtime, semantic, storage
 from .board_style import ROOT_COLOR, branch_color
 from .codex import measured, run_structured
-from .intake import digest, exclusive_json, inside, plain, source_bytes, source_day
+from .material_quality import reading_limits
+from .knowledge_access import quote_only, validation_events, visible_events
+from .evidence_quality import (
+    conflicting_milestone, display_mismatch, excerpt as source_excerpt, fact_key,
+    opposing_values, valid_date as _valid_date, whole_quote,
+)
+from .intake import _file_stamp, digest, exclusive_json, inside, plain, source_bytes, source_day
 from .library import RequestError
 from .presentation import card_body, evidence_for
 from .questions import _write_projection, read_topic
@@ -23,10 +30,11 @@ ROOT = "知识总结"
 INDEX = f"{ROOT}/知识总结索引.md"
 OVERVIEW = f"{ROOT}/知识总结总白板.canvas"
 STATE = ".afr/knowledge-summary"
+VIEWS_DIRTY = f"{STATE}/views.dirty"
 STANDARD = Path(__file__).with_name("KNOWLEDGE-SUMMARY-STANDARD.md")
 CONTRACT = "knowledge-summary-v1"
 APPLICATION_REVISION = "resolve-evidence-card-and-preserve-canvas-v2"
-VIEW_REVISION = 14
+VIEW_REVISION = 15
 LONG_TIMELINE = 12
 READING_BRANCH_COLORS = ("#9ab2bd", "#a3b59d", "#b2a6c5", "#bba997")
 MAX_TOPICS = 18
@@ -43,7 +51,9 @@ EVENT_RELATION_FIELDS = {"relation", "related_event", "ref", "viewpoint_id"}
 STRING = {"type": "string"}
 INTEGER = {"type": "integer"}
 EVENT_CARD_FIELDS = {"headline": 100, "context": 260, "estimate": 260, "to_verify": 180}
+EVENT_EXTENSION_FIELDS = {"extension_label": 80}
 TOPIC_CARD_FIELDS = {"main_judgment": 120, "overview": 180, "follow_up": 160, "change_summary": 180}
+TOPIC_ANCHOR_FIELDS = {"short_title": 40, "tier": 20, "parent_topic_id": 26, "extension_label": 80}
 
 DOMAINS = (
     ("technology", "科技与产业", "#8faec5", (
@@ -104,6 +114,8 @@ SCHEMA = _object({"topics": _array(TOPIC)})
 PROPOSE = "第一轮。先查跨篇候选，再遍历篇内卡补漏。围绕具体对象和维度找有出处的新进展，单篇可建立值得持续跟踪的主题。最多 18 个主题，每主题最多 24 条事件。"
 REVIEW = "第二轮。对照固定片段独立校读，另查候选遗漏。草案为空时仍逐组检查证据。最多 18 个主题，每主题最多 24 条事件。"
 FIELD_LIMITS_NOTE = (
+    "引用签发观点时，claim、origin 沿用 judgment、speaker；有日期与阶段时照录，保留事实、预期和观点的区别。"
+    "概述写在 headline，观点有已知条件时在 context 中保留。"
     "字段长度与格式约束（超限或格式错误会被系统拒收）："
     "object、dimension、origin、headline、reading_branches.title、arguments.title 各不超过 100 字；"
     "main_judgment 不超过 120 字；follow_up、arguments.scope 不超过 160 字；"
@@ -218,7 +230,7 @@ def _evidence_excerpt(text, terms, budget):
     stride = max(1, budget // 3)
     starts = [*range(0, len(text) - budget, stride), len(text) - budget]
     start = max(starts, key=lambda offset: _term_weight(text[offset:offset + budget], terms))
-    return text[start:start + budget]
+    return source_excerpt(text, budget, start=start)
 
 
 def _payload_size(value):
@@ -240,6 +252,37 @@ def _card_directory(cards, limit):
         cards = _spaced(cards, count)
         size = _payload_size(cards)
     return cards
+
+
+def _source_pointer(title, passages, by_id, signed):
+    """前两项兼容无观点旧卡，第三项是签发引文，第四项仅供本机核对签发口径。"""
+    pointer = title, " … ".join(dict.fromkeys(passages))
+    if not by_id:
+        return pointer
+    quotes = {vid: tuple(items) for vid, items in by_id.items()}
+    return (*pointer, quotes, {vid: signed[vid] for vid in quotes})
+
+
+def _viewpoint_mismatch(event, record):
+    """不用策展或差量校读输出替换已签发事实。旧卡没有的可选字段仍允许补全。"""
+    if not record:
+        return None
+    allowed_kind = {
+        "reported_fact": {"事实", "更正", "撤回"}, "forecast": {"预期"},
+        "interpretation": {"观点"}, "recommendation": {"观点"}, "uncertainty": {"观点", "预期"},
+    }
+    if event["kind"] not in allowed_kind.get(record["kind"], ()):
+        return "viewpoint_kind_mismatch"
+    if record.get("event_date") and event["date"] != record["event_date"]:
+        return "viewpoint_date_mismatch"
+    if record.get("stage") in STAGES and record["stage"] not in {"未知", "其他"} and event["stage"] != record["stage"]:
+        return "viewpoint_stage_mismatch"
+    speaker = " ".join(record["speaker"].split())
+    if speaker and event["origin"] != speaker:
+        return "viewpoint_origin_mismatch"
+    if fact_key(event["claim"]) != fact_key(record["judgment"]):
+        return "viewpoint_claim_mismatch"
+    return display_mismatch(event, record)
 
 
 def _signed_reading_viewpoints(records, group, parts):
@@ -324,6 +367,8 @@ def _article_payload(vault, scope):
         article = {"sha256": sha, "plan_sha256": plan["plan_sha256"],
                    "title": _short(evidence["title"], 180), "published_at": _publication_date(evidence),
                    "opening": _short(opening, 240), "cards": article_cards}
+        if limits := reading_limits(evidence):
+            article["reading_limits"] = limits
         if omitted := len(all_cards) - len(article_cards):
             article["omitted_cards"] = omitted
         records.append(article)
@@ -376,7 +421,8 @@ def _article_payload(vault, scope):
         for card in article["cards"]:
             passages = defaultdict(list)
             viewpoints = defaultdict(lambda: defaultdict(list))
-            for record in card.get("viewpoints", ()):
+            signed = {vp["id"]: vp for vp in card.get("viewpoints", ())}
+            for record in signed.values():
                 for citation in record["evidence"]:
                     number, quote = citation["number"], citation["quote"]
                     passages[number].append(quote)
@@ -391,10 +437,7 @@ def _article_payload(vault, scope):
             if omitted := end - start + 1 - len(passages):
                 card["omitted_paragraphs"] = omitted
             for number, quotes in passages.items():
-                pointer = (title, " … ".join(dict.fromkeys(quotes)))
-                if viewpoints[number]:
-                    pointer += ({key: tuple(items) for key, items in viewpoints[number].items()},)
-                pointers[sha, card["id"], number] = pointer
+                pointers[sha, card["id"], number] = _source_pointer(title, quotes, viewpoints[number], signed)
     return records, pointers, candidates
 
 
@@ -409,11 +452,23 @@ def _topic_digest(topics, articles, scope, new_sources=None):
                              or article["sha256"] in new_sources)
     ranked = []
     for identifier, topic in topics.items():
-        events = [event for event in topic["events"] if event["sha256"] in scope]
-        # 每次只发送本批许可证据。主题名也须能由本批材料词项支持。
-        labels = _words(topic["object"] + " " + topic["dimension"])
-        hits = len(terms & labels)
-        if events and hits >= max(1, (len(labels) + 1) // 2):
+        events, complete = visible_events(topic, scope)
+        if not events:
+            continue
+        if complete:
+            labels = _words(topic["object"] + " " + topic["dimension"])
+            hits = len(terms & labels)
+            matched = hits >= max(1, (len(labels) + 1) // 2)
+        else:
+            # 同一母题的名称和旧判断可能来自另一篇。只用本批明确带入的旧原文进行匹配。
+            if new_sources is not None and all(event["sha256"] in new_sources for event in events):
+                continue
+            events = [quote_only(event, scope) for event in events]
+            labels = _words(" ".join(event["quote"] for event in events))
+            hits = len(terms & labels)
+            matched = bool(incoming & labels)
+            topic = {"object": "", "dimension": "", "category": _category(topic), "partial_scope": True}
+        if matched:
             # 旧的原始判断也可能是新佐证或更正的目标，优先提供与来料有关的记录。
             relevant = sorted(enumerate(events), key=lambda pair: (
                 len(incoming & _words(pair[1]["claim"] + " " + pair[1].get("origin", ""))), pair[0]),
@@ -421,7 +476,7 @@ def _topic_digest(topics, articles, scope, new_sources=None):
             ranked.append((len(incoming & labels), hits, identifier, topic, relevant))
 
     def event_digest(event, visible_ids):
-        detail = {key: event[key] for key in
+        detail = {key: event.get(key, "") for key in
                   ("id", "date", "stage", "kind", "claim", "origin", "independence", "sha256")}
         if event.get("supersedes") in visible_ids:
             detail["supersedes"] = event["supersedes"]
@@ -438,6 +493,7 @@ def _topic_digest(topics, articles, scope, new_sources=None):
         visible_ids = {event["id"] for event in events}
         return {"id": identifier, "object": topic["object"], "dimension": topic["dimension"],
                 "category": _category(topic),
+                **({"partial_scope": True} if topic.get("partial_scope") else {}),
                 "recent_events": [event_digest(event, visible_ids) for event in events]}
 
     selected = sorted(ranked, reverse=True)[:12]
@@ -453,18 +509,6 @@ def _bounded_string(value, maximum, *, empty=False):
             and len(value) <= maximum and not any(ord(char) < 32 for char in value))
 
 
-def _valid_date(value):
-    if value == "":
-        return True
-    if not isinstance(value, str) or not re.fullmatch(r"\d{4}(?:-\d{2}(?:-\d{2})?)?", value):
-        return False
-    try:
-        date.fromisoformat(value + {4: "-01-01", 7: "-01", 10: ""}[len(value)])
-    except ValueError:
-        return False
-    return True
-
-
 def _topic_id(subject, dimension):
     return "k-" + semantic.fingerprint([_normalized(subject), _normalized(dimension)])[:24]
 
@@ -478,7 +522,7 @@ def _normalize_event_fields(event):
         return event
     cleaned = dict(event)
     for key in ("origin", "claim", "date", "supersedes", "related_event", "ref", "viewpoint_id",
-                *EVENT_CARD_FIELDS):
+                *EVENT_CARD_FIELDS, *EVENT_EXTENSION_FIELDS):
         if key in cleaned and isinstance(cleaned[key], str):
             cleaned[key] = _clean_single_line(cleaned[key])
     return cleaned
@@ -488,7 +532,7 @@ def _normalize_topic_fields(topic):
     if not isinstance(topic, dict):
         return topic
     cleaned = dict(topic)
-    for key in ("topic_id", "object", "dimension", *TOPIC_CARD_FIELDS):
+    for key in ("topic_id", "object", "dimension", *TOPIC_CARD_FIELDS, *TOPIC_ANCHOR_FIELDS):
         if key in cleaned and isinstance(cleaned[key], str):
             cleaned[key] = _clean_single_line(cleaned[key])
     if isinstance(cleaned.get("reading_branches"), list):
@@ -520,10 +564,11 @@ def _normalize_topic_fields(topic):
 
 def _validated_event_with_reason(event, pointers, prior_events):
     event = _normalize_event_fields(event)
-    fields = set(EVENT["properties"])
-    if not isinstance(event, dict) or not fields - EVENT_CARD_FIELDS.keys() - EVENT_RELATION_FIELDS <= set(event) <= fields:
+    fields = set(EVENT["properties"]) | set(EVENT_EXTENSION_FIELDS)
+    required_min = set(EVENT["properties"]) - EVENT_CARD_FIELDS.keys() - EVENT_RELATION_FIELDS
+    if not isinstance(event, dict) or not required_min <= set(event) <= fields:
         return None, "invalid_event_schema"
-    for key, size in EVENT_CARD_FIELDS.items():
+    for key, size in (*EVENT_CARD_FIELDS.items(), *EVENT_EXTENSION_FIELDS.items()):
         if not _bounded_string(event.get(key, ""), size, empty=True):
             return None, f"event_field_invalid:{key}"
     if (not isinstance(event["sha256"], str) or type(event["topic_id"]) is not int
@@ -545,8 +590,11 @@ def _validated_event_with_reason(event, pointers, prior_events):
     signed_quotes = extra[0] if extra else {}
     if not _bounded_string(event["quote"], 220) or len(event["quote"]) < 4 or " … " in event["quote"]:
         return None, "quote_length_or_format_invalid"
-    if event["quote"] not in " ".join(excerpt.split()):
+    source = " ".join(excerpt.split())
+    if event["quote"] not in source:
         return None, "quote_not_in_source"
+    if not whole_quote(source, event["quote"]):
+        return None, "quote_truncates_number"
     if not _bounded_string(event["claim"], 500):
         return None, "event_field_invalid:claim"
     if not _bounded_string(event["origin"], 100, empty=True):
@@ -563,9 +611,19 @@ def _validated_event_with_reason(event, pointers, prior_events):
         return None, "invalid_event_enum"
     if not _bounded_string(viewpoint_id, 26, empty=True):
         return None, "invalid_viewpoint_id"
-    if viewpoint_id and not any(event["quote"] in " ".join(quote.split())
+    if viewpoint_id and not any(whole_quote(" ".join(quote.split()), event["quote"])
                                 for quote in signed_quotes.get(viewpoint_id, ())):
         return None, "viewpoint_quote_mismatch"
+    if len(extra) > 1:
+        # 差量校读可能删掉 viewpoint_id。仍使用同一签发引文时，不得借此改写口径。
+        candidates = ([viewpoint_id] if viewpoint_id else [
+            vid for vid, quotes in signed_quotes.items()
+            if any(whole_quote(" ".join(q.split()), event["quote"])
+                   or whole_quote(event["quote"], " ".join(q.split())) for q in quotes)
+        ])
+        conflicts = [_viewpoint_mismatch(event, extra[1][vid]) for vid in candidates]
+        if conflicts and all(conflicts):
+            return None, conflicts[0]
     if not _bounded_string(event.get("related_event", ""), 64, empty=True):
         return None, "invalid_related_event"
     if not _bounded_string(event.get("ref", ""), 40, empty=True) or (
@@ -573,9 +631,9 @@ def _validated_event_with_reason(event, pointers, prior_events):
         return None, "invalid_ref_format"
     if event["independence"] == "独立" and not _normalized(event["origin"]):
         return None, "missing_independent_origin"
-    stable_fields = [*pointer, event["stage"], event["kind"], event["date"], _normalized(event["claim"])]
+    stable_fields = list(event_signature(event))
     if event.get("relation") in EVIDENCE_RELATIONS:
-        stable_fields.extend((_normalized(event["origin"]), _normalized(event["quote"])))
+        stable_fields.extend((_normalized(event["origin"]), fact_key(event["quote"])))
     return {**event, "id": "e-" + semantic.fingerprint(stable_fields)[:24], "article_title": article_title}, None
 
 
@@ -586,7 +644,7 @@ def _validated_event(event, pointers, prior_events):
     return validated
 
 
-def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=None):
+def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=None, *, aliases=None):
     """逐条校验并精准隔离单条坏事件及其失效依赖，避免单条格式失误拖垮整条主题。"""
     issues = []
     seen_refs = set()
@@ -603,7 +661,7 @@ def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=N
     available = set(permitted).union(usable_refs)
 
     candidates = []
-    seen_ids = set()
+    seen_ids = {}
     used_refs = set()
     for index, raw in enumerate(raw_events, 1):
         if isinstance(raw, dict):
@@ -614,10 +672,17 @@ def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=N
         if validated is None:
             issues.append({"event_index": index, "reason": reason})
             continue
-        if validated["id"] in seen_ids:
-            issues.append({"event_index": index, "reason": "duplicate_event_id"})
-            continue
-        seen_ids.add(validated["id"])
+        previous = seen_ids.get(validated["id"])
+        if previous is not None:
+            # 同一签发主张可引用同一段的不同句子。关系和指向仍须一致，
+            # 两条都完成来源与依赖校验后再合并，保留第二条 ref 的解析能力。
+            fields = ("independence", "related_event", "supersedes")
+            if (event_signature(previous) != event_signature(validated)
+                    or previous.get("relation", "新增") != validated.get("relation", "新增")
+                    or any(previous.get(k, "") != validated.get(k, "") for k in fields)):
+                issues.append({"event_index": index, "reason": "duplicate_event_id"})
+                continue
+        seen_ids[validated["id"]] = validated
         if validated.get("ref"):
             used_refs.add(validated["ref"])
         candidates.append((index, validated))
@@ -656,6 +721,18 @@ def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=N
                     removed = True
                     continue
                 if relation in EVIDENCE_RELATIONS:
+                    # 显式“佐证/转载”也不能把同一句里的相反方向或小数差异挂成同一判断。
+                    prior_claim = target.get("claim", "")
+                    if (opposing_values(prior_claim, event["claim"])
+                            or _normalized(prior_claim) == _normalized(event["claim"])
+                            and fact_key(prior_claim) != fact_key(event["claim"])):
+                        issues.append({"event_index": index, "reason": "conflicting_numeric_evidence"})
+                        removed = True
+                        continue
+                    if conflicting_milestone(target, event):
+                        issues.append({"event_index": index, "reason": "conflicting_milestone_evidence"})
+                        removed = True
+                        continue
                     origin = _normalized(event["origin"])
                     same_origin = origin == _normalized(target["origin"])
                     raw_links = target.get("evidence_links")
@@ -685,13 +762,22 @@ def _related_events_isolated(raw_events, pointers, permitted, eligible_sources=N
                     visited.add(current)
             if not cyclic:
                 resolved = []
+                positions = {}
                 for index, event in kept:
                     event = dict(event)
                     reference = event.get("related_event") or event["supersedes"]
                     if reference:
                         target = lookup[reference]
                         event["related_event" if event.get("related_event") else "supersedes"] = target["id"]
-                    resolved.append((index, event))
+                    if event["id"] in positions:
+                        pos = positions[event["id"]]
+                        previous_index, prior = resolved[pos]
+                        resolved[pos] = previous_index, preserve_quotes(prior, event)
+                        if aliases is not None:
+                            aliases[index] = previous_index
+                    else:
+                        positions[event["id"]] = len(resolved)
+                        resolved.append((index, event))
                 return resolved, issues
             candidates = []
             for index, event in kept:
@@ -738,10 +824,11 @@ def _inspect_topic_updates(result, pointers, known, catalog, new_sources, *, rev
     updates = {}
     deferred = 0
     diagnostics = []
-    fields = set(TOPIC["properties"])
+    fields = set(TOPIC["properties"]) | set(TOPIC_ANCHOR_FIELDS)
+    required_min = set(TOPIC["properties"]) - TOPIC_CARD_FIELDS.keys() - {"category", "reading_branches"}
     for topic_index, raw_topic in enumerate(result["topics"], 1):
         topic = _normalize_topic_fields(raw_topic)
-        if not isinstance(topic, dict) or not fields - TOPIC_CARD_FIELDS.keys() - {"category", "reading_branches"} <= set(topic) <= fields:
+        if not isinstance(topic, dict) or not required_min <= set(topic) <= fields:
             deferred += 1
             diagnostics.append({"topic_index": topic_index, "reason": "invalid_topic_schema"})
             continue
@@ -749,12 +836,21 @@ def _inspect_topic_updates(result, pointers, known, catalog, new_sources, *, rev
             deferred += 1
             diagnostics.append({"topic_index": topic_index, "reason": "invalid_category"})
             continue
-        bad_card = next((key for key, size in TOPIC_CARD_FIELDS.items()
+        bad_card = next((key for key, size in (*TOPIC_CARD_FIELDS.items(), *TOPIC_ANCHOR_FIELDS.items())
                          if not _bounded_string(topic.get(key, ""), size, empty=True)), None)
         if bad_card is not None:
             deferred += 1
             diagnostics.append({"topic_index": topic_index, "reason": f"topic_field_invalid:{bad_card}"})
             continue
+        if topic.get("tier") and topic["tier"] not in anchor_views.TIER_LABELS:
+            deferred += 1
+            diagnostics.append({"topic_index": topic_index, "reason": "invalid_tier"})
+            continue
+        # 直到本机核验才按固定 ID 对齐隐藏的母题身份。任何送审数据均不回填本地名称。
+        tid = topic["topic_id"]
+        if isinstance(tid, str) and tid in known and catalog.get(tid, {}).get("partial_scope"):
+            topic = {k: v for k, v in topic.items() if k not in TOPIC_CARD_FIELDS and k not in TOPIC_ANCHOR_FIELDS}
+            topic.update(object=known[tid]["object"], dimension=known[tid]["dimension"])
         if (not _bounded_string(topic["topic_id"], 26, empty=True)
                 or not _bounded_string(topic["object"], 100)
                 or not _bounded_string(topic["dimension"], 100)
@@ -774,12 +870,21 @@ def _inspect_topic_updates(result, pointers, known, catalog, new_sources, *, rev
             deferred += 1
             diagnostics.append({"topic_index": topic_index, "reason": "existing_topic_label_mismatch"})
             continue
-        permitted = {event["id"]: event for event in catalog.get(identifier, {}).get("recent_events", ())}
+        permitted = validation_events(catalog.get(identifier, {}), prior)
+        aliases = {}
         resolved, event_issues = _related_events_isolated(
-            topic["events"], pointers, permitted, new_sources if prior else None,
+            topic["events"], pointers, permitted, new_sources if prior else None, aliases=aliases,
         )
         for issue in event_issues:
-            diagnostics.append({"topic_index": topic_index, **issue})
+            note = {"topic_index": topic_index, **issue}
+            # 退回的指针不能当作已核验链接。只显示本批版本和模型报出的卡号、段号。
+            raw = topic["events"][issue["event_index"] - 1]
+            if reviewed and isinstance(raw, dict) and isinstance(raw.get("sha256"), str) and raw["sha256"] in new_sources:
+                note["sha256"] = raw["sha256"]
+                for source, field in (("topic_id", "card_id"), ("evidence_number", "reported_evidence_number")):
+                    if type(raw.get(source)) is int and raw[source] > 0:
+                        note[field] = raw[source]
+            diagnostics.append(note)
         events = [event for _, event in resolved]
         if not events:
             deferred += 1
@@ -790,12 +895,17 @@ def _inspect_topic_updates(result, pointers, known, catalog, new_sources, *, rev
             diagnostics.append({"topic_index": topic_index, "reason": "insufficient_knowledge_evidence"})
             continue
         index_map = {orig_index: new_index for new_index, (orig_index, _) in enumerate(resolved, 1)}
+        index_map.update((index, index_map[target]) for index, target in aliases.items())
         branches = _remap_reading_branches(topic.get("reading_branches"), index_map)
+        if event_issues:
+            # 被隔离事件可能是主题概述的唯一依据。有效记录可发布，不用混合文案覆盖旧概述。
+            topic = {k: v for k, v in topic.items() if k not in TOPIC_CARD_FIELDS}
         updates[identifier] = {"object": topic["object"], "dimension": topic["dimension"],
                                "category": _category(topic),
                                "events": events, "permitted_event_ids": set(permitted),
-                               "reading_branches": knowledge_hierarchy.candidate(branches, events, _normalized),
-                               **{key: topic[key] for key in TOPIC_CARD_FIELDS if topic.get(key)}}
+                               "reading_branches": knowledge_hierarchy.candidate(branches, events, fact_key),
+                               **{key: topic[key] for key in TOPIC_CARD_FIELDS if topic.get(key)},
+                               **{key: topic[key] for key in TOPIC_ANCHOR_FIELDS if topic.get(key)}}
     return updates, deferred, diagnostics
 
 
@@ -809,11 +919,29 @@ def _same_origin_claim(event, previous):
             and event["date"] == previous["date"]
             and bool(_normalized(event["origin"]))
             and _normalized(event["origin"]) == _normalized(previous["origin"])
-            and _normalized(event["claim"]) == _normalized(previous["claim"]))
+            and fact_key(event["claim"]) == fact_key(previous["claim"]))
 
 
 def _evidence_key(event):
     return event["sha256"], event["topic_id"], event["evidence_number"]
+
+
+def event_signature(event):
+    """普通事件的同一主张可以有多条同段原文，不能据此改编号或增加独立来源。"""
+    return (event.get("sha256", ""), event.get("topic_id", 0), event.get("evidence_number", 0),
+            event.get("stage", ""), event.get("kind", ""), event.get("date", ""), fact_key(event.get("claim", "")))
+
+
+def preserve_quotes(prior, incoming):
+    def citation(record):
+        return {key: record[key] for key in ("quote", "origin", "viewpoint_id") if record.get(key)}
+
+    first = citation(prior)
+    extra = list(prior.get("additional_quotes", ()))
+    for quote in (citation(incoming), *incoming.get("additional_quotes", ())):
+        if quote.get("quote") and quote != first and quote not in extra:
+            extra.append(quote)
+    return {**prior, "additional_quotes": extra} if extra else prior
 
 
 def _recorded_event(event, history):
@@ -821,13 +949,12 @@ def _recorded_event(event, history):
         _evidence_key(event) == _evidence_key(previous)
         and event["stage"] == previous["stage"] and event["kind"] == previous["kind"]
         and event["date"] == previous["date"]
-        and _normalized(event["quote"]) == _normalized(previous["quote"])
-        and _normalized(event["claim"]) == _normalized(previous["claim"])
+        and fact_key(event["claim"]) == fact_key(previous["claim"])
     )), None)
 
 
 def _evidence_identity(event):
-    key = [*_evidence_key(event), _normalized(event["quote"]), _normalized(event["origin"])]
+    key = [*_evidence_key(event), fact_key(event["quote"]), _normalized(event["origin"])]
     return "p-" + semantic.fingerprint(key)[:24]
 
 
@@ -865,12 +992,15 @@ def _merge_events(history, fresh, comparable, stamp):
             continue
         recorded = _recorded_event(event, history)
         if recorded:
+            if event_signature(recorded) != event_signature(event):
+                raise RequestError("conflicting_event_identity")
             aliases[event["id"]] = recorded["id"]
+            history[recorded["id"]] = preserve_quotes(recorded, event)
             continue
         linked_before = next((previous["id"] for previous in history.values()
                               for proof in previous.get("evidence_links", ())
                               if _evidence_key(event) == _evidence_key(proof)
-                              and _normalized(event["claim"]) == _normalized(proof.get("claim", ""))), "")
+                              and fact_key(event["claim"]) == fact_key(proof.get("claim", ""))), "")
         if linked_before and relation == "新增" and not event["supersedes"] and event["id"] not in references:
             aliases[event["id"]] = linked_before
             continue
@@ -941,7 +1071,7 @@ def _checked_evidence(vault, events):
             cache[key] = read_topic(vault, *key)
         topic = cache[key]
         citation = next((item for item in topic["citations"] if item["number"] == number), None)
-        if not citation or event["quote"] not in " ".join(citation["text"].split()):
+        if not citation or not whole_quote(" ".join(citation["text"].split()), event["quote"]):
             raise RequestError("knowledge_evidence_changed")
         if sha not in publications:
             source = evidence_for(vault, sha)
@@ -950,7 +1080,7 @@ def _checked_evidence(vault, events):
                 signed_viewpoints[sha] = _signed_viewpoint_quotes(vault, sha, source)
         if viewpoint_id := event.get("viewpoint_id"):
             quotes = signed_viewpoints[sha].get((card, number, viewpoint_id), ())
-            if not any(event["quote"] in quote for quote in quotes):
+            if not any(whole_quote(quote, event["quote"]) for quote in quotes):
                 raise RequestError("knowledge_evidence_changed")
         for label, path in (("card_path", topic["path"]), ("source_path", citation["path"])):
             event[label] = locations.resolve(path, mapping, reverse=True)
@@ -981,7 +1111,7 @@ def _apply(vault, state, updates, new_sources):
         event_ids.extend(new_records)
         evidence_links.extend({"topic_id": identifier, **link} for link in links)
         if len(history) == previous_count:
-            if links:
+            if links or history != previous:
                 state["topics"][identifier] = {**prior, "events": history}
         else:
             added += len(history) - previous_count
@@ -995,9 +1125,56 @@ def _apply(vault, state, updates, new_sources):
             record = {key: value for key, value in record.items() if key not in refreshed}
             topic = {**record, "events": history, "category": category, "native_reading": True,
                      **{key: item[key] for key in TOPIC_CARD_FIELDS if key in item}}
+            if item.get("short_title") and not prior:
+                topic["short_title"] = item["short_title"]
+            elif item.get("short_title") and not topic.get("short_title"):
+                topic["short_title"] = item["short_title"]
+            if item.get("tier") and (not prior or topic.get("tier") == "observation"):
+                topic["tier"] = item["tier"]
+            elif not prior and anchor_views.is_anchor_mode(state) and not topic.get("tier"):
+                topic["tier"] = "anchor"
+            if item.get("parent_topic_id") and not topic.get("parent_topic_id"):
+                topic["parent_topic_id"] = item["parent_topic_id"]
+            topic_ext = (item.get("extension_label") or "").strip()
+            new_set = set(new_records)
+            if topic_ext and new_set:
+                for ev in topic["events"]:
+                    if ev["id"] in new_set and not (ev.get("extension_label") or "").strip():
+                        ev["extension_label"] = topic_ext
+            new_ext_labels = defaultdict(list)
+            for ev in topic["events"]:
+                if ev["id"] in new_set and (ev.get("extension_label") or "").strip():
+                    new_ext_labels[ev["extension_label"].strip()].append(ev)
+            if new_ext_labels:
+                existing_exts = list(topic.get("extensions") or ())
+                by_label = {e.get("label"): e for e in existing_exts if isinstance(e, dict) and e.get("label")}
+                for ext_lbl, ext_evs in new_ext_labels.items():
+                    newest_ev = ext_evs[-1]
+                    summary_txt = _headline(newest_ev)
+                    day_txt = anchor_views._event_day_iso(newest_ev)
+                    if ext_lbl in by_label:
+                        cur = dict(by_label[ext_lbl])
+                        cur_ids = list(cur.get("event_ids") or ())
+                        for ev in ext_evs:
+                            if ev["id"] not in cur_ids:
+                                cur_ids.append(ev["id"])
+                        cur["event_ids"] = cur_ids
+                        cur["summary"] = summary_txt
+                        if day_txt:
+                            cur["updated_at"] = day_txt
+                        by_label[ext_lbl] = cur
+                    else:
+                        by_label[ext_lbl] = {
+                            "id": "ext-" + semantic.fingerprint([identifier, ext_lbl])[:12],
+                            "label": ext_lbl,
+                            "summary": summary_txt,
+                            "event_ids": [ev["id"] for ev in ext_evs],
+                            "updated_at": day_txt,
+                        }
+                topic["extensions"] = list(by_label.values())
             hierarchy = knowledge_hierarchy.admitted(
                 _title(topic), _topic_overview(topic), item.get("reading_branches", []), history, new_records,
-                _normalized, prior=(prior or {}).get("reading_hierarchy"))
+                fact_key, prior=(prior or {}).get("reading_hierarchy"))
             if hierarchy:
                 topic["reading_hierarchy"] = hierarchy
                 topic["retain_full_timeline"] = True
@@ -1047,6 +1224,19 @@ def _event_links(event, mapping):
     return " · ".join(links)
 
 
+def same_passage_quotes(event):
+    """同一主张的补充引句仍属同一段，不计作额外的独立材料。"""
+    seen = {event.get("quote")}
+    for item in event.get("additional_quotes", ()):
+        quote = item.get("quote")
+        if quote and quote not in seen:
+            seen.add(quote)
+            origin = item.get("origin")
+            label = f"同段补充（{plain(origin)}）" if origin and origin != event.get("origin") else "同段补充"
+            yield f"> {label}　{plain(quote)}"
+            yield ""
+
+
 def _source_label(event):
     modified_ns = event.get("source_modified_ns")
     if modified_ns is None:
@@ -1069,7 +1259,7 @@ def _topic_overview(topic):
 
 def _record_details(event):
     lines = []
-    if _normalized(_headline(event)) != _normalized(event["claim"]):
+    if fact_key(_headline(event)) != fact_key(event["claim"]):
         lines.append(plain(event["claim"]))
     for key, label in (("context", "为什么关注"), ("estimate", "测算"), ("to_verify", "待核对")):
         if event.get(key):
@@ -1115,12 +1305,16 @@ def _topic_stems(topics):
     return stems
 
 
-def _topic_path_map(topics):
+def _topic_path_map(topics, *, state=None):
+    if anchor_views.is_anchor_mode(state):
+        return anchor_views.topic_path_map(topics, knowledge_mod=sys.modules[__name__])
     return {identifier: f"{CATEGORIES[_category(topics[identifier])]}/{stem}"
             for identifier, stem in _topic_stems(topics).items()}
 
 
-def _topic_paths(identifier, topic_paths=None):
+def _topic_paths(identifier, topic_paths=None, *, state=None):
+    if anchor_views.is_anchor_mode(state) and topic_paths is not None:
+        return anchor_views.topic_paths(identifier, topic_paths)
     folder = identifier if topic_paths is None else topic_paths[identifier]
     title = folder.rsplit("/", 1)[-1]
     stem = f"{ROOT}/{folder}/{title}" if "/" in folder else f"{ROOT}/{folder}"
@@ -1259,7 +1453,8 @@ def _timeline_cue(event):
     return _short(text or _headline(event), 49)
 
 
-def _continuous_timeline(root, events, cards, paths, mapping, minimum_heights, branch_cards=()):
+def _continuous_timeline(root, events, cards, paths, mapping, minimum_heights, branch_cards=(), *,
+                         reverse_months=False, pick_link_fn=None):
     """主题的每个月按两列连续展开，沿同一条纵向阅读路径。"""
     width, gutter, inset = 524, 48, 34
     span = width * 2 + gutter + inset * 2
@@ -1268,15 +1463,22 @@ def _continuous_timeline(root, events, cards, paths, mapping, minimum_heights, b
         stamp = event.get("source_modified_ns")
         month = source_day(stamp).strftime("%Y年%m月") if stamp is not None else "材料时间待核"
         sections.setdefault(month, []).append((event, card))
-    picks = {month: max(items, key=lambda entry: (
+    month_keys = list(sections)
+    if reverse_months:
+        # 最新月份置顶，但「材料时间待核」固定留在最底部。
+        dated = [m for m in month_keys if m != "材料时间待核"]
+        month_keys = [*dated, *(["材料时间待核"] if "材料时间待核" in sections else [])]
+    picks = {month: max(sections[month], key=lambda entry: (
         entry[0]["kind"] in ("更正", "撤回"), entry[0].get("timeline_pick", 0),
         entry[0].get("relation") in ("进展", "分歧"), entry[0]["kind"] == "事实"))[0]
-        for month, items in sections.items()}
+        for month in month_keys}
 
     def pick_link(event):
+        if pick_link_fn is not None:
+            return pick_link_fn(event)
         return f"[[{paths[event['id']]}|{plain(_headline(event))}]] · [[{_timeline_source(event, mapping)}|固定原文]]"
 
-    shortcuts = [f"**{month} · {len(sections[month])} 条**　{pick_link(pick)}" for month, pick in picks.items()]
+    shortcuts = [f"**{month} · {len(sections[month])} 条**　{pick_link(picks[month])}" for month in month_keys]
     intro = root["text"] + "\n\n### 按月选读\n\n" + "\n\n".join(shortcuts)
     root_height = max(170, ceil(_card_height(intro) * 0.82) + 54)
     header = {"id": "choose-month", "type": "group", "label": "按月选读", "x": 0, "y": 0,
@@ -1293,19 +1495,22 @@ def _continuous_timeline(root, events, cards, paths, mapping, minimum_heights, b
             result.extend(row)
             top += max(card["height"] for card in row) + 44
         top += 56
-    for month, items in sections.items():
+    for month in month_keys:
+        items = sections[month]
         pick = picks[month]
         section = {"id": "month-" + month, "type": "group",
                    "label": f"{month} · {len(items)} 条　{_timeline_cue(pick)}",
                    "x": 0, "y": top, "width": span, "color": ROOT_COLOR}
         result.append(section)
-        strip = _text_node("pick-" + month, f"**本月选读**　{pick_link(pick)}", ROOT_COLOR, inset,
-                           top + inset, span - 2 * inset, max(84, 42 + 28 * ceil(len(_headline(pick)) / 44)))
+        strip_text = f"**本月选读**　{pick_link(pick)}"
+        strip_display_len = len(re.sub(r"\[\[[^\]\n]+\|([^\]]+)\]\]", r"\1", strip_text))
+        strip = _text_node("pick-" + month, strip_text, ROOT_COLOR, inset,
+                           top + inset, span - 2 * inset, max(88, 44 + 28 * ceil(strip_display_len / 52)))
         result.append(strip)
         y = strip["y"] + strip["height"] + 32
         for start in range(0, len(items), 2):
             row = [{**card, "x": inset + column * (width + gutter), "y": y, "width": width,
-                    "height": max(210, ceil(_card_height(card["text"]) * 1.10) + 16,
+                    "height": max(card["height"], 210, ceil(_card_height(card["text"]) * 1.10) + 16,
                                   minimum_heights.get(card["id"], 0))}
                    for column, (_, card) in enumerate(items[start:start + 2])]
             result.extend(row)
@@ -1319,6 +1524,11 @@ def _render_topic(identifier, topic, mapping, topic_paths=None, *, vault=None, s
     page, canvas = _topic_paths(identifier, topic_paths)
     title = _title(topic)
     events = sorted(topic["events"], key=_source_order)
+    # 精简索引不能当完整知识账本发布。缺少旧出处或修订关系时保留原页并交还核对。
+    required = {"supersedes", "published_at", "admitted_at", "recorded_at", "article_title",
+                "origin", "date", "stage", "kind", "id", "quote", "claim", "source_path", "card_path"}
+    if any(not required.issubset(event) for event in events):
+        raise RequestError("invalid_knowledge_state")
     replaced = {event["supersedes"]: event["id"] for event in events if event["supersedes"]}
     hierarchy = topic.get("reading_hierarchy")
     paths = _argument_paths(canvas, topic["events"])
@@ -1349,7 +1559,7 @@ def _render_topic(identifier, topic, mapping, topic_paths=None, *, vault=None, s
         links = _event_links(event, mapping)
         link = f"[[{paths[identifier]}|{heading}]]"
         lines.extend(["", f"### {link}", "", label, "", *[part for detail in details for part in (detail, "")],
-                      f"> {plain(event['quote'])}", "",
+                      f"> {plain(event['quote'])}", "", *same_passage_quotes(event),
                       f"- {plain(event['article_title'])} · {links}",
                       f"- 来源发表 {plain(event['published_at'] or '未知')} · "
                       f"收录 {plain(event['admitted_at'] or '未知')} · 知识更新 {plain(event['recorded_at'])}"])
@@ -1368,7 +1578,7 @@ def _render_topic(identifier, topic, mapping, topic_paths=None, *, vault=None, s
         if steps:
             lead = steps[0]["body"]
         else:
-            lead = event.get("context") or (event["claim"] if _normalized(event["claim"]) != _normalized(_headline(event))
+            lead = event.get("context") or (event["claim"] if fact_key(event["claim"]) != fact_key(_headline(event))
                                             else event["quote"])
         references = " · ".join(filter(None, (f"[[{paths[identifier]}|读作者的理由]]",
                     _related_record_link(event, paths), f"[[{source}|固定原文]]")))
@@ -1472,7 +1682,9 @@ def _text_node(identifier, text, color, x, y, width, height):
             "x": x, "y": y, "width": width, "height": height}
 
 
-def _projections(vault, topics, selected=None, categories=()):
+def _projections(vault, topics, selected=None, categories=(), *, state=None):
+    if anchor_views.is_anchor_mode(state):
+        return anchor_views.projections(vault, state, selected, categories, knowledge_mod=sys.modules[__name__])
     if not topics or selected is not None and not selected:
         return {}
     mapping = locations.load(vault)
@@ -1543,7 +1755,13 @@ def _generated_markdown(original):
 
 
 def _markdown_boundary(content):
-    return {"bytes": len(content), "opening": content.split(b"\n", 1)[0].decode("utf-8") + "\n"}
+    lines = content.split(b"\n")
+    if lines and lines[0] == b"---" and len(lines) >= 3:
+        # 带 YAML Frontmatter 的笔记前两/三行组合在全文唯一，避免与结束分隔线 `---` 碰撞。
+        opening = b"\n".join(lines[:3]).decode("utf-8") + "\n"
+    else:
+        opening = lines[0].decode("utf-8") + "\n"
+    return {"bytes": len(content), "opening": opening}
 
 
 def _checked_markdown(original, ledger, relative):
@@ -1606,13 +1824,20 @@ def _canvas_by_id(content):
         return None
 
 
-def _retain_canvas_order(current, content):
-    actual, proposed = json.loads(current), json.loads(content)
+def _retain_canvas_order(actual, proposed, content):
+    """复用校验时已解析的节点。顺序相同时保持生成字节，避免再解码、重排和序列化。"""
+    if proposed is None:
+        return content
+    ordered = {}
+    changed = False
     for field in ("nodes", "edges"):
-        positions = {item["id"]: index for index, item in enumerate(actual[field])}
-        proposed[field].sort(key=lambda item: -1 if item["id"] == "choose-month"
-                             else positions.get(item["id"], len(positions)))
-    return _json_bytes(proposed)
+        positions = {key: index for index, key in enumerate(actual[field])}
+        keys = sorted(proposed[field], key=lambda key: -1 if key == "choose-month"
+                      else positions.get(key, len(positions)))
+        if keys != list(proposed[field]):
+            changed = True
+        ordered[field] = [proposed[field][key] for key in keys]
+    return _json_bytes(ordered) if changed else content
 
 
 def _publish_projection(path, content, expected, previous=None):
@@ -1624,43 +1849,63 @@ def _publish_projection(path, content, expected, previous=None):
             raise RequestError("user_edit_conflict") from None
         _write_projection(path, None, content)
         return digest(content)
+    if current == content:
+        return digest(current)
     actual = _canvas_by_id(current)
-    if actual is not None and actual == _canvas_by_id(content):
+    proposed = _canvas_by_id(content) if actual is not None else None
+    if actual is not None and actual == proposed:
         return digest(current)
     if current != content and digest(current) != expected:
         # Obsidian 可重排同一组节点或重写 JSON。只接受与上版逐 ID 完全一致的板。
         if actual is None or previous is None or actual != _canvas_by_id(previous):
             raise RequestError("user_edit_conflict")
     if actual is not None:
-        content = _retain_canvas_order(current, content)
+        content = _retain_canvas_order(actual, proposed, content)
     _write_projection(path, current, content)
     return digest(content)
 
 
 def _save(path, state):
-    try:
-        original = source_bytes(path)
-    except FileNotFoundError:
-        original = None
-    _write_projection(path, original, _json_bytes(state))
+    ledger_io.save(path, state)
 
 
-def _sync_source_times(vault, topics):
-    events = [event for topic in topics.values() for event in topic["events"]]
-    intake_db = inside(vault, ".afr/intake.sqlite")
-    if not events or not intake_db.is_file():
-        return False
-    with closing(storage.connect(intake_db, readonly=True)) as db:
-        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_times'").fetchone():
-            return False
-        dates = dict(db.execute("SELECT sha, modified_ns FROM source_times"))
-    changed = False
-    for event in events:
-        modified = dates.get(event["sha256"])
-        if modified is not None and event.get("source_modified_ns") != modified:
-            event["source_modified_ns"] = modified
-            changed = True
-    return changed
+class SourceDateIndex:
+    """仅供同一监听器跳过不涉及旧事件的日期补录。缓存不保存文章或授权。"""
+
+    def __init__(self):
+        self.signature = None
+        self.sources = frozenset()
+
+    def unaffected(self, signature, changed):
+        return bool(changed) and self.signature == signature and self.sources.isdisjoint(changed)
+
+    def remember(self, signature, topics):
+        self.sources = frozenset(e["sha256"] for topic in topics.values() for e in topic["events"])
+        self.signature = signature
+
+
+def _source_time_updates(vault, topics):
+    """先对比，不要为了发现没有日期变化而预排版整座资料库。"""
+    if not topics:
+        return []
+    with reading_store.reader(vault, ".afr/intake.sqlite") as db:
+        if db is None or not db.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='source_times'").fetchone():
+            return []
+        # 单个母题的增量发布只按主键取所需日期，避免读取其他所有材料。
+        identifiers = {event["sha256"] for topic in topics.values() for event in topic["events"]}
+        dates = {}
+        while identifiers:
+            batch = [identifiers.pop() for _ in range(min(len(identifiers), 500))]
+            marks = ",".join("?" for _ in batch)
+            dates.update(db.execute(f"SELECT sha, modified_ns FROM source_times WHERE sha IN ({marks})", batch))
+    changes = []
+    for identifier, topic in topics.items():
+        for event in topic["events"]:
+            modified = dates.get(event["sha256"])
+            if modified is not None and event.get("source_modified_ns") != modified:
+                changes.append((identifier, event, modified))
+    return changes
 
 
 def _legacy_projection_moves(state):
@@ -1780,8 +2025,29 @@ def _migrate_topic_paths(vault, path, state, moves):
 
 
 def _publish(vault, path, state, previous=None, *, selected=None, categories=()):
+    ledger_io.require_current(path, state)
+    dirty = inside(vault, VIEWS_DIRTY)
+    try:
+        dirty.touch(exist_ok=False)
+    except FileExistsError:
+        # 上一轮可能只发布了一部分，续跑须覆盖所有既有视图。
+        selected = None
+    marker = dirty.stat()
+    protected = _publish_projections(vault, path, state, previous, selected=selected, categories=categories)
+    try:
+        current = dirty.stat()
+        if (current.st_ino, current.st_mtime_ns, current.st_ctime_ns) == (
+                marker.st_ino, marker.st_mtime_ns, marker.st_ctime_ns):
+            dirty.unlink()
+    except FileNotFoundError:
+        pass
+    return protected
+
+
+def _publish_projections(vault, path, state, previous=None, *, selected=None, categories=()):
     previous = previous or {}
-    moves = _legacy_projection_moves(state)
+    anchor_mode = anchor_views.is_anchor_mode(state)
+    moves = {} if anchor_mode else _legacy_projection_moves(state)
     protected = _migrate_topic_paths(vault, path, state, moves)
     if protected:
         return protected
@@ -1789,13 +2055,14 @@ def _publish(vault, path, state, previous=None, *, selected=None, categories=())
         selected = None
     topics = state["topics"]
     affected = topics if selected is None else {key: topics[key] for key in selected if key in topics}
-    _sync_source_times(vault, affected)
-    projections = _projections(vault, topics, selected, categories)
-    live_categories = {_category(topic) for topic in topics.values()}
+    for _, event, modified in _source_time_updates(vault, affected):
+        event["source_modified_ns"] = modified
+    projections = _projections(vault, topics, selected, categories, state=state)
+    live_categories = {_category(topic) for topic in topics.values() if not (anchor_mode and anchor_views.is_observation(topic))}
     for key, label in CATEGORIES.items():
         if key in live_categories or selected is not None and key not in categories:
             continue
-        relative = _category_path(key)
+        relative = anchor_views.category_canvas_path(key, knowledge_mod=sys.modules[__name__]) if anchor_mode else _category_path(key)
         if relative in state["projections"] and relative not in projections:
             projections[relative] = _json_bytes({"nodes": [
                 _text_node("root", f"# {label}\n\n暂无主题 · [[{OVERVIEW}|返回知识总结总白板]]",
@@ -1841,6 +2108,12 @@ def _publish(vault, path, state, previous=None, *, selected=None, categories=())
         else:
             state["projections"][relative] = saved
     state.pop("topic_view_pending", None)
+    if anchor_mode:
+        mapping = locations.load(vault)
+        backlink_protected = anchor_views.sync_article_backlinks(
+            vault, state, mapping=mapping, knowledge_mod=sys.modules[__name__], selected=selected,
+        )
+        protected.extend(p for p in backlink_protected if p not in protected)
     _save(path, state)
     return protected
 
@@ -1858,17 +2131,89 @@ def _remember_equivalent_canvases(vault, state, previous):
             state["projections"][relative] = digest(current)
 
 
-def refresh_views(vault, *, source_dates_changed=False, force=False, selected=None):
+def refresh_on_startup(vault, *, nonblocking=False):
+    """只在完整发布时记住签名，返回启动检查实际看到的日期版本。"""
+    from . import watch_inventory
+
+    ledger = inside(vault, f"{STATE}/ledger.json")
+    if not ledger_io.present(ledger):
+        return
+    marker = inside(vault, f"{STATE}/views.signature")
+    dirty = inside(vault, VIEWS_DIRTY)
+    try:
+        previous = source_bytes(marker)
+    except FileNotFoundError:
+        previous = None
+    templates = [Path(__file__), Path(anchor_views.__file__), Path(reading_canvas.__file__)]
+    revision = [VIEW_REVISION, *(digest(p.read_bytes()) for p in templates)]
+    # 停机期间可能只修复了原件日期。渲染前读取版本，不能把渲染期间的新变化一并签收。
+    clock = watch_inventory.date_revision(vault)
+    dates = ([value.hex() if isinstance(value, bytes) else value for value in clock]
+             if clock else watch_inventory.database_files(vault, "intake.sqlite"))
+
+    def signature():
+        return _json_bytes({"views": [revision, *_file_stamp(ledger.stat())], "dates": dates})
+
+    before = signature()
+    if previous == before and not dirty.exists():
+        return clock
+    try:
+        prior = json.loads(previous) if previous else None
+    except ValueError:
+        prior = None
+    only_dates = (isinstance(prior, dict) and prior.get("views") == json.loads(before)["views"]
+                  and not dirty.exists())
+
+    def remember(state):
+        if (not dirty.exists() and not state.get("topic_view_pending") and not state.get("pending_topic_moves")
+                and not any("pending" in x for x in state.get("markdown_boundaries", {}).values())):
+            storage.write_projection(marker, previous, signature())
+
+    refresh_views(vault, force=not only_dates, source_dates_changed=only_dates,
+                  nonblocking=nonblocking, _on_published=remember)
+    return clock
+
+
+def _date_snapshot(vault, path):
+    """只读快查。确实要改日期或补视图时，必须从完整账本重新计算并发布。"""
+    def fields(header, _):
+        return ("sha256", "source_modified_ns") if anchor_views.is_anchor_mode(header) else None
+
+    state = _state(path, select=fields)
+    if (not anchor_views.is_anchor_mode(state) or state.get("view_revision") != VIEW_REVISION
+            or state.get("topic_view_pending") or state.get("pending_topic_moves")
+            or any("pending" in entry for entry in state.get("markdown_boundaries", {}).values())
+            or _source_time_updates(vault, state["topics"])):
+        return None
+    return state
+
+
+def refresh_views(vault, *, source_dates_changed=False, force=False, selected=None, nonblocking=False,
+                  _on_published=None, date_index=None, changed_sources=()):
     """启动监听器时用本机证据更新历史展示，保留用户手写内容。"""
     path = inside(vault, f"{STATE}/ledger.json")
-    if not path.is_file():
+    if not ledger_io.present(path):
         return
     with inside(vault, f"{STATE}/lock").open("a") as lock:
         try:
-            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if source_dates_changed else 0))
+            fcntl.flock(lock, fcntl.LOCK_EX | (fcntl.LOCK_NB if source_dates_changed or nonblocking else 0))
         except BlockingIOError:
-            # 正在处理的知识批次发布时也会读取已核验的原件修改时间。
+            # 持锁者可能已经读完日期，不能假设它会看见本次入库。标记变化让下一轮补齐。
+            if source_dates_changed:
+                inside(vault, VIEWS_DIRTY).touch()
             return
+        only_dates = source_dates_changed and selected is None and not force and date_index is not None
+        if only_dates:
+            signature = (path, _file_stamp(path.stat()))
+            if not inside(vault, VIEWS_DIRTY).exists():
+                if date_index.unaffected(signature, changed_sources):
+                    return
+                current = _date_snapshot(vault, path)
+                if current is not None:
+                    date_index.remember(signature, current["topics"])
+                    if _on_published is not None:
+                        _on_published(current)
+                    return
         state = _state(path)
         topics = state["topics"]
         if selected is not None:
@@ -1876,13 +2221,26 @@ def refresh_views(vault, *, source_dates_changed=False, force=False, selected=No
             if not selected or not selected.issubset(topics):
                 raise RequestError("unknown_knowledge_topic")
         affected = topics if selected is None else {key: topics[key] for key in selected}
-        previous = _projections(vault, topics, selected) if source_dates_changed else None
-        updated_times = source_dates_changed and _sync_source_times(vault, affected)
+        updates = _source_time_updates(vault, affected) if source_dates_changed else []
         pending_markdown = any("pending" in entry for entry in state.get("markdown_boundaries", {}).values())
-        display_pending = state.get("topic_view_pending") or _legacy_projection_moves(state)
-        if (state.get("view_revision") == VIEW_REVISION and not updated_times
+        display_pending = state.get("topic_view_pending") or (False if anchor_views.is_anchor_mode(state) else _legacy_projection_moves(state))
+        if (state.get("view_revision") == VIEW_REVISION and not updates
                 and not force and not pending_markdown and not display_pending):
+            if only_dates:
+                date_index.remember(signature, topics)
+            if _on_published is not None:
+                _on_published(state)
             return
+        if (updates and selected is None and state.get("view_revision") == VIEW_REVISION
+                and not force and not pending_markdown and not display_pending
+                and not state.get("pending_topic_moves") and not inside(vault, VIEWS_DIRTY).exists()):
+            # 日期补录不会更名或改变归属。只重画受影响的母题、所在分类与总览。
+            selected = {key for key, _, _ in updates}
+            affected = {key: topics[key] for key in selected}
+        # 只有确实要发布时才需要变更前的字节，用于识别手写保护。
+        previous = _projections(vault, topics, selected, state=state) if source_dates_changed else None
+        for _, event, modified in updates:
+            event["source_modified_ns"] = modified
         publications = {}
         for topic in affected.values():
             for event in topic["events"]:
@@ -1898,7 +2256,10 @@ def refresh_views(vault, *, source_dates_changed=False, force=False, selected=No
                 event["published_at"] = publications[sha]
         if selected is None:
             state["view_revision"] = VIEW_REVISION
-        return _publish(vault, path, state, previous, selected=selected)
+        protected = _publish(vault, path, state, previous, selected=selected)
+        if _on_published is not None and not protected:
+            _on_published(state)
+        return protected
 
 
 def _scope(version_ids, new_version_ids):
@@ -1915,14 +2276,22 @@ def _scope(version_ids, new_version_ids):
     return scope, frozenset(new_version_ids)
 
 
-def _state(path):
-    if not path.is_file():
-        return {"contract": CONTRACT, "view_revision": VIEW_REVISION,
-                "topics": {}, "batches": {}, "projections": {}}
-    state = semantic.read_json(path)
+def _state(path, *, select=None):
+    if not ledger_io.present(path):
+        empty = ledger_io.Snapshot(contract=CONTRACT, view_revision=VIEW_REVISION,
+                                   topics={}, batches={}, projections={})
+        empty.partial = select is not None
+        return empty
+    state = ledger_io.read(path, select=select)
     if (not isinstance(state, dict) or state.get("contract") != CONTRACT
             or any(not isinstance(state.get(key), dict) for key in ("topics", "batches", "projections"))):
         raise RequestError("invalid_knowledge_state")
+    for topic in state["topics"].values():
+        if (not isinstance(topic, dict) or not isinstance(topic.get("events"), list)
+                or any(not isinstance(event, dict) or not isinstance(event.get("sha256"), str)
+                       for event in topic["events"])
+                or type(topic.get("color_index", 0)) is not int):
+            raise RequestError("invalid_knowledge_state")
     assigned = {topic["color_index"] for topic in state["topics"].values() if "color_index" in topic}
     next_color = max(assigned, default=-1) + 1
     for topic in state["topics"].values():
@@ -2186,7 +2555,7 @@ def run(vault, version_ids, approvals, runner=None, *, new_version_ids=None, run
             authorized()
             categories = {_category(item) for item in updates.values()}
             categories.update(_category(state["topics"][key]) for key in updates if key in state["topics"])
-            previous = _projections(vault, state["topics"], set(updates), categories)
+            previous = _projections(vault, state["topics"], set(updates), categories, state=state)
             _remember_equivalent_canvases(vault, state, previous)
             identifiers, added, event_ids, evidence_links = _apply(vault, state, updates, new_sources)
             added_evidence_links = len(evidence_links)
@@ -2196,6 +2565,7 @@ def run(vault, version_ids, approvals, runner=None, *, new_version_ids=None, run
                        "evidence_links": evidence_links, "view_categories": sorted(categories)}
             if review_issues:
                 receipt["deferred_reasons"] = review_issues[:48]
+                receipt["issue_count"] = len(review_issues)
             if identifiers or not deferred_total:
                 if not from_review_cache:
                     exclusive_json(review_path, saved_review)
@@ -2214,4 +2584,5 @@ def run(vault, version_ids, approvals, runner=None, *, new_version_ids=None, run
                "model_checkpoint": receipt.get("model_checkpoint")}
     if receipt.get("deferred_reasons"):
         summary["deferred_reasons"] = receipt["deferred_reasons"]
+        summary["issue_count"] = receipt.get("issue_count", len(receipt["deferred_reasons"]))
     return summary

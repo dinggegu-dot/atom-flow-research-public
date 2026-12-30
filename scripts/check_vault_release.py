@@ -2,165 +2,25 @@
 """只读检查 AFR 上线副本及 Obsidian 内部链接。"""
 
 import argparse
-from collections import Counter, defaultdict
+from collections import Counter
 from functools import lru_cache
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
-import posixpath
 import re
 import sys
-import unicodedata
-from urllib.parse import parse_qs, unquote, urlsplit
 
 # 口径沿用发布器的账本命名和 Markdown 转义，其余检查直接读取产物。
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from afr_agent import article_argument_boards as article, knowledge, locations
+from afr_agent import anchor_views, article_argument_boards as article, knowledge, ledger_io, locations
+from afr_agent.vault_links import WIKI, Vault, normalized, refs, split_ref
 
-WIKI = re.compile(r"(?<!\\)\[\[([^\[\]\n]+)\]\]")
-OPEN_URI = re.compile(r"obsidian://open\?[^\s<)>\]]+")
-BLOCK = re.compile(r"(?m)(?:^|[ \t])\^([\w-]+)[ \t]*$")
-HEADING = re.compile(r"(?m)^ {0,3}#{1,6}[ \t]+(.+?)[ \t]*#*[ \t]*$")
 CARD = re.compile(r"(?m)^#{1,6} \[\[([^\[\]|\n]*(?:/篇内论述|\./篇内论述)[^\[\]|\n]*\.canvas)\|([^\]\n]+)\]\]")
 ARTICLE_DIRS = ("资料档案", "资料库", "新收研报")
 OLD_ROOTS = ("研究话题", "待确认研究问题", "研究话题总览.canvas",
              "话题阅读入口.md", "文章与研究话题对照.md", "研究问题索引.md",
              "资料核验/待判断论述.md")
-
-
-def normalized(value):
-    return unicodedata.normalize("NFC", value).casefold()
-
-
-def target(value):
-    return value.split("|", 1)[0].removesuffix("\\").strip()
-
-
-def refs(text):
-    for match in WIKI.finditer(text):
-        yield target(match[1])
-    for match in OPEN_URI.finditer(text):
-        yield match[0]
-
-
-def split_ref(value):
-    path, _, fragment = value.partition("#")
-    return path, fragment
-
-
-class Vault:
-    def __init__(self, root, aliases=()):
-        self.root = root
-        self.aliases = (root, *aliases)
-        self.files = {}
-        self.names = defaultdict(list)
-        for path in root.rglob("*"):
-            relative = path.relative_to(root).as_posix()
-            if path.is_symlink() or any(part.startswith(".") for part in PurePosixPath(relative).parts):
-                continue
-            if path.is_file():
-                self.files[normalized(relative)] = relative
-                names = {path.name, path.stem} if path.suffix == ".md" else {path.name}
-                for name in names:
-                    self.names[normalized(name)].append(relative)
-        self.documents = sorted(path for path in self.files.values()
-                                if PurePosixPath(path).suffix in {".md", ".canvas", ".base"})
-
-    @lru_cache(maxsize=None)
-    def content(self, relative):
-        return (self.root / relative).read_text(encoding="utf-8")
-
-    @lru_cache(maxsize=None)
-    def canvas(self, relative):
-        data = json.loads(self.content(relative))
-        if not isinstance(data.get("nodes"), list) or not isinstance(data.get("edges"), list):
-            raise ValueError(f"{relative} 缺少 Canvas 节点或连线")
-        return data
-
-    @lru_cache(maxsize=None)
-    def fragments(self, relative):
-        path = PurePosixPath(relative)
-        if path.suffix == ".md":
-            text = self.content(relative)
-            return (frozenset(BLOCK.findall(text)), frozenset(
-                normalized(unquote(heading.strip())) for heading in HEADING.findall(text)))
-        if path.suffix == ".canvas":
-            return frozenset(node["id"] for node in self.canvas(relative)["nodes"]), frozenset()
-        return frozenset(), frozenset()
-
-    def locate(self, source, raw):
-        encoded = not raw.startswith("obsidian://")
-        uri_fragment = ""
-        if not encoded:
-            uri = urlsplit(raw)
-            query = parse_qs(uri.query)
-            raw = query.get("path", query.get("file", [""]))[0]
-            uri_fragment = unquote(uri.fragment)
-            if not raw:
-                return None, "", "Obsidian URL 无目标"
-        path, fragment = split_ref(raw)
-        if encoded:
-            path, fragment = unquote(path), unquote(fragment)
-        fragment = fragment or uri_fragment
-        path = path.replace("\\ ", " ")
-        if path.startswith("/"):
-            for alias in self.aliases:
-                if path.startswith(str(alias) + "/"):
-                    path = path[len(str(alias)) + 1:]
-                    break
-            else:
-                path = path.lstrip("/")
-        parent = posixpath.dirname(source)
-        if not path:
-            candidates = [source]
-        elif path.startswith(("./", "../")):
-            candidates = [posixpath.normpath(posixpath.join(parent, path))]
-        elif "/" in path:
-            candidates = [posixpath.normpath(path), posixpath.normpath(posixpath.join(parent, path))]
-        else:
-            candidates = [posixpath.join(parent, path), path]
-
-        for candidate in candidates:
-            for spelling in (candidate, candidate + ".md"):
-                if real := self.files.get(normalized(spelling)):
-                    return real, fragment, None
-        if path and not path.startswith(("./", "../")):
-            matches = self.names[normalized(posixpath.basename(path))]
-            if "/" in path:
-                endings = (normalized("/" + path), normalized("/" + path + ".md"))
-                matches = [item for item in matches if normalized("/" + item).endswith(endings)]
-            if len(matches) == 1:
-                return matches[0], fragment, None
-            if len(matches) > 1:
-                return None, fragment, "简称指向多份文件"
-        return None, fragment, "缺文件"
-
-    def check(self, source, raw):
-        relative, fragment, error = self.locate(source, raw)
-        if error or not fragment:
-            return error
-        suffix = PurePosixPath(relative).suffix
-        if suffix == ".pdf" and re.fullmatch(r"page=[1-9]\d*(?:&.*)?", fragment):
-            return None
-        if suffix in {".md", ".canvas"}:
-            blocks, headings = self.fragments(relative)
-            if fragment.startswith("^"):
-                if fragment[1:] in blocks:
-                    return None
-            elif normalized(fragment) in headings or fragment in blocks:
-                return None
-            return "缺锚点"
-        return None
-
-    def document_refs(self, relative):
-        if relative.endswith(".canvas"):
-            for node in self.canvas(relative)["nodes"]:
-                yield from refs(node.get("text", ""))
-                if node.get("type") == "file":
-                    yield node["file"] + node.get("subpath", "")
-        else:
-            yield from refs(self.content(relative))
 
 
 def scan(vault):
@@ -177,8 +37,183 @@ def scan(vault):
     return count, broken
 
 
+def _anchor_knowledge_checks(vault, args, ledger, errors, counts):
+    topics = ledger["topics"]
+    mapping = locations.load(vault.root)
+    names = anchor_views.topic_path_map(topics, knowledge_mod=knowledge)
+    counts["view_mode"] = anchor_views.VIEW_MODE
+    counts["topics"] = len(topics)
+    counts["events"] = sum(len(topic["events"]) for topic in topics.values())
+    if args.expected_topics is not None and counts["topics"] != args.expected_topics:
+        errors.append(f"知识账本应有 {args.expected_topics} 个主题，实际 {counts['topics']}")
+    if args.expected_events is not None and counts["events"] != args.expected_events:
+        errors.append(f"知识账本应有 {args.expected_events} 条事件，实际 {counts['events']}")
+
+    for required in (anchor_views.BRIEF_PATH, anchor_views.BASE_PATH, knowledge.INDEX, knowledge.OVERVIEW):
+        if not (vault.root / required).is_file():
+            errors.append(f"缺少 anchor-tree-v1 核心入口：{required}")
+
+    # 禁止遗留旧版碎论述白板
+    stale_args = sorted(
+        path for path in vault.documents
+        if path.startswith(f"{knowledge.ROOT}/") and PurePosixPath(path).parent.name == "论述" and path.endswith(".canvas")
+    )
+    for path in stale_args:
+        errors.append(f"anchor-tree-v1 不应遗留知识碎论述白板：{path}")
+
+    # 禁止库内残留恢复点或备份目录（污染 Obsidian 搜索与双链）
+    for child in sorted(vault.root.iterdir()):
+        if child.is_dir() and not child.name.startswith(".") and ("恢复点" in child.name or child.name.endswith(".bak")):
+            errors.append(f"Obsidian 库根目录残留备份目录：{child.name}")
+
+    index_text = vault.content(knowledge.INDEX) if (vault.root / knowledge.INDEX).is_file() else ""
+    indexed = set(refs(index_text))
+    categories = {
+        knowledge._category(record)
+        for record in topics.values()
+        if not anchor_views.is_observation(record)
+    }
+    counts["categories"] = len(categories)
+    for category in sorted(categories):
+        cat_md = anchor_views.category_summary_path(category, knowledge_mod=knowledge)
+        cat_canvas = anchor_views.category_canvas_path(category, knowledge_mod=knowledge)
+        if not (vault.root / cat_md).is_file() or cat_md not in indexed:
+            errors.append(f"缺少分类结论总表或未入索引：{cat_md}")
+        if not (vault.root / cat_canvas).is_file():
+            errors.append(f"缺少分类总览白板：{cat_canvas}")
+            continue
+        cat_refs = set(vault.document_refs(cat_canvas))
+        for tid, record in topics.items():
+            if anchor_views.is_observation(record) or knowledge._category(record) != category:
+                continue
+            note_path, board_path = anchor_views.topic_paths(tid, names)
+            if not any(target == board_path for target in cat_refs):
+                errors.append(f"分类总览白板缺母题白板入口：{cat_canvas} -> {board_path}")
+            if note_path not in indexed:
+                errors.append(f"知识总结索引缺母题笔记入口：{tid} · {note_path}")
+
+    arg_dir_cache = {}
+    linked_article_boards = set()
+    proof_boards = set()
+    for tid, topic in topics.items():
+        proof_note = (anchor_views.OBSERVATION_NOTE if anchor_views.is_observation(topic)
+                      else anchor_views.topic_paths(tid, names)[0])
+        note_refs = None
+        for event in topic["events"]:
+            for proof in event.get("evidence_links", ()):
+                if note_refs is None:
+                    note_refs = (set(vault.document_refs(proof_note))
+                                 if (vault.root / proof_note).is_file() else set())
+                source = locations.resolve(proof["source_path"], mapping)
+                if source not in note_refs or not split_ref(source)[1].startswith("^e") or vault.check(proof_note, source):
+                    errors.append(f"母题笔记缺少佐证或转载的原文锚点：{tid} · {source}")
+                else:
+                    counts["linked_evidence_sources"] += 1
+                path = locations.resolve(proof.get("card_path") or source, mapping).partition("#")[0]
+                board = f"{PurePosixPath(path).parent}/文章白板.canvas"
+                if (vault.root / board).is_file():
+                    linked_article_boards.add(board)
+                    proof_boards.add(board)
+        if anchor_views.is_observation(topic):
+            obs_path = anchor_views.OBSERVATION_NOTE
+            if not (vault.root / obs_path).is_file():
+                errors.append(f"缺少单篇观察池笔记：{obs_path}")
+                continue
+            obs_blocks, _ = vault.fragments(obs_path)
+            for event in topic["events"]:
+                if event["id"] not in obs_blocks:
+                    errors.append(f"观察池缺事件锚点：{tid} / {event['id']}")
+            continue
+
+        note_path, board_path = anchor_views.topic_paths(tid, names)
+        if not (vault.root / note_path).is_file():
+            errors.append(f"缺少母题笔记：{note_path}")
+            continue
+        note_blocks, _ = vault.fragments(note_path)
+        try:
+            chronology = vault.canvas(board_path)
+        except (OSError, ValueError, KeyError) as exc:
+            errors.append(f"母题脉络白板不可读：{tid} · {board_path} · {exc}")
+            continue
+        nodes_by_id = {node["id"]: node for node in chronology["nodes"]}
+
+        for event in topic["events"]:
+            ev_id = event["id"]
+            label = f"{tid} / {ev_id} ({board_path})"
+            if ev_id not in note_blocks:
+                errors.append(f"母题笔记缺事件块锚点：{note_path}#^{ev_id}")
+            node = nodes_by_id.get(ev_id)
+            if not node:
+                errors.append(f"母题脉络白板缺事件卡：{label}")
+                continue
+            card_text = node.get("text", "")
+            card_blocks = [b.strip() for b in card_text.split("\n\n") if b.strip()]
+            if not card_blocks or not card_blocks[0].startswith("## "):
+                errors.append(f"事件卡缺 H2 主张标题：{label}")
+            elif len(card_blocks) < 3:
+                errors.append(f"事件卡结构不完整（少于 标题+正文/元数据+直连底栏）：{label}")
+            else:
+                h2_match = re.match(r"^## \[\[[^|\]]+\|([^\]]+)\]\]$", card_blocks[0])
+                h2_title = h2_match.group(1) if h2_match else card_blocks[0].removeprefix("## ").strip()
+                h2_clean = re.sub(r"^(?:🔄 (?:更正|撤回)：|⚡ 分歧：|🌱 )", "", h2_title).strip()
+                body_norm = knowledge._normalized(card_blocks[1])
+                if not card_blocks[1].startswith("*") and body_norm and body_norm == knowledge._normalized(h2_clean):
+                    errors.append(f"事件卡正文与标题同句复读：{label}")
+
+            card_refs = set(refs(card_text))
+            art_links = anchor_views._resolve_article_links(
+                vault.root, event, mapping, arg_dir_cache, knowledge_mod=knowledge
+            )
+            source = art_links["source"]
+            _, source_fragment = split_ref(source)
+            if source not in card_refs or not source_fragment.startswith("^") or vault.check(board_path, source):
+                errors.append(f"事件卡未直连固定原文锚点：{label} · {source}")
+            else:
+                counts["knowledge_events_with_source"] += 1
+
+            expected_primary = art_links["primary_link"]
+            if expected_primary and expected_primary not in card_refs:
+                errors.append(f"事件卡未直连原文章论述或完整阅读：{label} · {expected_primary}")
+            else:
+                counts["knowledge_events_with_article_link"] += 1
+
+            if art_links["article_board"]:
+                linked_article_boards.add(art_links["article_board"])
+                if art_links["article_board"] not in card_refs:
+                    errors.append(f"事件卡未直连文章白板：{label} · {art_links['article_board']}")
+
+            note_anchor = f"{note_path}#^{ev_id}"
+            if note_anchor not in card_refs:
+                errors.append(f"事件卡未回链母题笔记锚点：{label} · {note_anchor}")
+            for relation in ("佐证", "转载"):
+                items = [p for p in event.get("evidence_links", ()) if p.get("relation") == relation]
+                if items:
+                    target = locations.resolve(items[0]["source_path"], mapping) if len(items) == 1 else note_anchor
+                    if f"[[{target}|+{len(items)} 份{relation}]]" not in card_text:
+                        errors.append(f"事件卡{relation}数量或入口不符：{label}")
+
+    # 反向卡允许手改。存在性不能依赖发布器是否曾经记住这张白板。
+    for ab_rel in sorted(linked_article_boards):
+        try:
+            ab_data = vault.canvas(ab_rel)
+        except (OSError, ValueError, KeyError):
+            continue
+        has_backlink = any(n.get("id") == anchor_views.BACKLINKS_NODE_ID for n in ab_data.get("nodes", []))
+        if has_backlink:
+            counts["article_boards_with_backlinks"] += 1
+            if ab_rel in proof_boards:
+                counts["evidence_boards_with_backlinks"] += 1
+        else:
+            errors.append(f"文章白板反向母题卡缺失：{ab_rel}")
+
+
 def knowledge_checks(vault, args, errors, counts):
-    ledger = json.loads((vault.root / knowledge.STATE / "ledger.json").read_bytes())
+    ledger = ledger_io.read(vault.root / knowledge.STATE / "ledger.json")
+    if "pending_consolidation" in ledger:
+        errors.append("知识归并尚未完成，请先核对受保护文件并用原方案续跑")
+    if anchor_views.is_anchor_mode(ledger):
+        _anchor_knowledge_checks(vault, args, ledger, errors, counts)
+        return
     topics = ledger["topics"]
     mapping = locations.load(vault.root)
     names = knowledge._topic_path_map(topics)
@@ -381,6 +416,8 @@ def main():
         vault.aliases += (baseline.root,)
     errors = []
     counts = Counter()
+    for pending in sorted(vault.interrupted_writes):
+        errors.append(f"发现未完成写入，可能含手改内容，请停写并逐一核对临时文件：{pending}")
     old_entry_checks(vault, errors)
     for title, check in (("知识总结", lambda: knowledge_checks(vault, args, errors, counts)),
                          ("文章白板", lambda: article_checks(vault, baseline, errors, counts))):

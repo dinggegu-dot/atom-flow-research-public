@@ -1,4 +1,5 @@
 """保留已签发文章的路径身份，同时解析正式归档位置。"""
+from contextlib import contextmanager
 import json
 import os
 import re
@@ -14,7 +15,8 @@ GENERAL_DOMAIN = "综合研究"
 ARCHIVE_DOMAINS = (*DOMAIN_TERMS, GENERAL_DOMAIN)
 MANIFEST = ".afr/article-locations.json"
 _DOMAINS = {*DOMAIN_TERMS, PENDING_DOMAIN}
-_LIMIT = 1024 * 1024
+# 旧式平铺档案迁入分类时，每篇同时记录旧路径和新路径。限制独立于许可文件和原件。
+_LIMIT = 16 * 1024 * 1024
 _HASH_SUFFIX = re.compile(r".+ · ([0-9a-f]{8}|[0-9a-f]{16})$")
 _INVALID_NAME = re.compile(r"[\x00-\x1f\x7f\\\[\]#^|:*?\"<>]")
 _WIKI_LINK = re.compile(r"(?<!\\)\[\[([^\[\]\r\n|#]+)(?=(?:[#|][^\[\]\r\n]*)?\]\])")
@@ -44,6 +46,16 @@ def _folder(relative):
     return root, domain, match[1]
 
 
+def article_title(relative, sha):
+    """仅隐藏本机登记版本的后缀，未登记的期次、日期和间隔号保留原样。"""
+    name = relative.rsplit("/", 1)[-1]
+    title, _, code = name.rpartition(" · ")
+    if (title and len(code) in (8, 16, 64) and isinstance(sha, str)
+            and sha.startswith(code) and re.fullmatch(r"[0-9a-f]{64}", sha)):
+        return title
+    return name
+
+
 def archive_folder(domain, name):
     if domain not in ARCHIVE_DOMAINS:
         domain = GENERAL_DOMAIN
@@ -61,8 +73,31 @@ def _valid_move(old, new):
     )
 
 
+def generation(vault):
+    from .intake import _file_stamp
+    path = vault / MANIFEST
+    try:
+        return _file_stamp(path.lstat())
+    except FileNotFoundError:
+        return None
+
+
+@contextmanager
+def stable(vault):
+    """同一查询不能返回跨两代归档关系的命中。"""
+    from .library import RequestError
+    path = vault / MANIFEST
+    if path.parent.is_symlink():
+        raise RequestError("invalid_article_locations")
+    before = generation(vault)
+    yield
+    if path.parent.is_symlink() or before != generation(vault):
+        raise RequestError("revision_changed")
+
+
 def load(vault):
     """只接受同一固定原件按历史目录顺序迁入资料档案的映射。"""
+    from .intake import _file_stamp
     from .library import RequestError
 
     path = vault / MANIFEST
@@ -74,12 +109,13 @@ def load(vault):
             if not stat.S_ISREG(info.st_mode) or info.st_size > _LIMIT:
                 raise ValueError("invalid_location_file")
             data = stream.read(_LIMIT + 1)
-            if len(data) != info.st_size or os.fstat(stream.fileno()).st_mtime_ns != info.st_mtime_ns:
+            if (len(data) != info.st_size or _file_stamp(os.fstat(stream.fileno())) != _file_stamp(info)
+                    or generation(vault) != _file_stamp(info)):
                 raise ValueError("invalid_location_file")
             manifest = json.loads(data, object_pairs_hook=_unique_object)
     except FileNotFoundError:
         return {}
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         raise RequestError("invalid_article_locations") from None
     if (not isinstance(manifest, dict) or set(manifest) != {"version", "folders"}
             or type(manifest["version"]) is not int or manifest["version"] != 1

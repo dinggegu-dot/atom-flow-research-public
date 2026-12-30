@@ -1,23 +1,27 @@
 """通过 MCP stdio 入口向 Codex 或 Antigravity 暴露已获准的固定来源与知识总结。"""
 
 import argparse
+from bisect import insort
 import contextlib
 import json
+from itertools import islice
 from pathlib import Path
 import re
 import sqlite3
 import sys
 from urllib.parse import quote
 
-from . import entities, fast_index, knowledge, legacy_mcp, locations, questions, runtime, semantic, storage
+from . import (anchor_views, entities, evidence_quality, fast_index, knowledge, legacy_mcp, locations,
+               mcp_articles, questions, runtime, semantic, storage)
 from .intake import inside
+from .knowledge_access import quote_only, visible_events
 from .library import RequestError
-from .presentation import evidence_for
-from .semantic import approved_versions, reviewed_plan
+from .presentation import EvidenceBatch, evidence_for
+from .semantic import reviewed_plan
 
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
-SHA_PATTERN = r"[0-9a-f]{64}"
+SHA_PATTERN = mcp_articles.SHA_PATTERN
 SHA = {"type": "string", "pattern": f"^{SHA_PATTERN}$"}
 DISCUSSION_ID = {"type": "string", "pattern": r"^d-[0-9a-f]{32}$"}
 KNOWLEDGE_TOPIC_ID = {"type": "string", "pattern": r"^k-[0-9a-f]{24}$"}
@@ -26,6 +30,7 @@ ARTICLE_SEARCH_SCOPE = {"type": "string", "enum": ["all", "viewpoints", "cards",
 TEXT = {"type": "string", "minLength": 1}
 REVISION = {"type": "integer", "minimum": 1, "maximum": (1 << 63) - 1}
 LIMIT = {"type": "integer", "minimum": 1, "maximum": 100}
+TOPIC_LIST_LIMIT = {"type": "integer", "minimum": 1, "maximum": 500}
 OFFSET = {"type": "integer", "minimum": 0}
 BOOL = {"type": "boolean"}
 ARTICLE_TEXT_BYTES = 12_000
@@ -49,7 +54,8 @@ def tool(name, description, properties, required, *, read_only=True):
 
 TOOLS = {
     spec["name"]: spec for spec in (
-        tool("list_articles", "列出当前会话获准使用的固定文章版本及其已校读的论述。", {}, []),
+        tool("list_articles", "分页列出获准版本及已校读论述。默认每页核验 50 份，有 next 时用其完整参数继续，版本变化从头重查。",
+             {"limit": LIMIT, "offset": OFFSET, "scope_revision": SHA}, []),
         tool("search_articles", "按关键词与中英文实体别名跨篇检索已获准研报。all/source 包含获准的迁移固定原文。",
              {"query": TEXT, "limit": LIMIT, "scope": ARTICLE_SEARCH_SCOPE}, ["query"]),
         tool("read_article", "分页读取获准固定原文。start 为从 1 开始的段号，offset 为段内字符位置；继续时使用 next。",
@@ -66,11 +72,11 @@ TOOLS = {
              {"article_sha": SHA, "topic_id": REVISION, "offset": OFFSET, "citation_start": REVISION},
              ["article_sha", "topic_id"]),
         tool("list_knowledge_topics", "列出当前会话获准来源覆盖的知识总结主题及分类。",
-             {"category": CATEGORY, "limit": LIMIT}, []),
+             {"category": CATEGORY, "limit": TOPIC_LIST_LIMIT, "offset": OFFSET}, []),
         tool("search_knowledge", "按关键词与中英文实体别名检索当前会话获准来源的知识总结主题与时间线事件。",
              {"query": TEXT, "limit": LIMIT, "category": CATEGORY}, ["query", "limit"]),
         tool("read_knowledge_topic", "分页读取知识总结主题的已授权时间线事件、出处、关系与固定原文定位。",
-             {"topic_id": KNOWLEDGE_TOPIC_ID, "offset": OFFSET, "limit": LIMIT}, ["topic_id"]),
+             {"topic_id": KNOWLEDGE_TOPIC_ID, "offset": OFFSET, "limit": LIMIT, "newest_first": BOOL}, ["topic_id"]),
         tool("get_workflow_status", "查看 AFR 知识库当前已签发文章数、排队状态与知识策展实时进度（仅返回脱敏计数与阶段）。",
              {}, []),
         tool("build_research_pack", "毫秒级复合研究包：一次返回已获准来源相关的知识时间线、分歧与待核查点、签发观点、来源胜率、★我的已核验研判、提及实体/阶段及固定原文片段；可选联动本机金融中枢快照。",
@@ -124,7 +130,7 @@ def validate_arguments(schema, args):
 class ResearchTools:
     def __init__(self, vault, approvals, allow_write=False, *, allow_discussion_read=False,
                  destination="OpenAI Codex", allow_signed=False, allow_new=False,
-                 allow_finance_context=False):
+                 allow_finance_context=False, knowledge_snapshot=None):
         self.vault = vault
         self.approvals = approvals
         self.allow_write = allow_write
@@ -133,49 +139,16 @@ class ResearchTools:
         self.allow_signed = bool(allow_signed)
         self.allow_new = bool(allow_new)
         self.allow_finance_context = bool(allow_finance_context)
+        # 仅供一次策展使用，内容快照不含许可。独立 MCP 请求仍按调用时的文件读取。
+        self._snapshot = knowledge_snapshot
 
-    def _finance_context_allowed(self):
-        """仅当命令行显式开启 --allow-finance-context 且 0600 策略显式授权时才开放金融反馈与行业快照。"""
-        if not self.allow_finance_context:
-            return False
-        if isinstance(self.approvals, semantic.WatchApprovals) or self.approvals is None:
-            return False
-        policy = semantic.read_approval_policy(self.approvals, destination=self.destination, mode=0o600)
-        return policy.get("allow_finance_context") is True
+    def _article_access(self):
+        return mcp_articles.current(self.vault, self.approvals, self.destination,
+                                    allow_signed=self.allow_signed, allow_new=self.allow_new,
+                                    allow_finance=self.allow_finance_context)
 
     def _authorized_versions(self):
-        """解析当前 MCP 会话获准访问的版本集合；动态模式需命令行参数与 0600 策略文件双重显式放行。"""
-        versions = set(approved_versions(self.approvals, destination=self.destination))
-        if isinstance(self.approvals, semantic.WatchApprovals) or self.approvals is None:
-            return frozenset(versions)
-        if not self.allow_signed and not self.allow_new:
-            return frozenset(versions)
-        policy = semantic.read_approval_policy(self.approvals, destination=self.destination)
-        if not policy:
-            return frozenset()
-        db_path = inside(self.vault, ".afr/workflow.sqlite")
-        if not db_path.is_file():
-            return frozenset(versions)
-        try:
-            with contextlib.closing(storage.connect(db_path, readonly=True)) as db:
-                tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-                if self.allow_signed and policy.get("allow_signed_articles") is True and "workflow" in tables:
-                    for (sha,) in db.execute("SELECT sha256 FROM workflow WHERE phase='ready'"):
-                        if isinstance(sha, str) and re.fullmatch(SHA_PATTERN, sha):
-                            versions.add(sha)
-                if self.allow_new and policy.get("allow_new_articles") is True and "automatic_admission" in tables:
-                    from . import workflow as wf
-                    state, historical = wf.read_baseline(inside(self.vault, ".afr/automatic-baseline.json"))
-                    inbox_path, _, inbox_inode = state["inbox"]
-                    for (sha,) in db.execute(
-                        "SELECT sha256 FROM automatic_admission WHERE inbox_path=? AND inbox_inode=?",
-                        (inbox_path, inbox_inode),
-                    ):
-                        if isinstance(sha, str) and re.fullmatch(SHA_PATTERN, sha) and sha not in historical:
-                            versions.add(sha)
-        except (OSError, ValueError, sqlite3.Error, RequestError):
-            pass
-        return frozenset(versions)
+        return self._article_access().versions
 
     def _obsidian_uri(self, relative_path):
         return (
@@ -184,15 +157,6 @@ class ResearchTools:
             + "&file="
             + quote(relative_path, safe="")
         )
-
-    def _legacy_articles(self):
-        # 历史快照的读取授权仅用于文章工具，不加入问题、知识总结或写入的签发许可。
-        if not self.allow_signed or isinstance(self.approvals, semantic.WatchApprovals):
-            return None
-        policy = semantic.read_approval_policy(self.approvals, destination=self.destination, mode=0o600)
-        if policy.get("allow_signed_articles") is not True:
-            return None
-        return legacy_mcp.load(self.vault)
 
     def available_tools(self):
         return [spec for name, spec in TOOLS.items()
@@ -228,25 +192,40 @@ class ResearchTools:
             ]
         return result
 
-    def list_articles(self, versions):
+    def list_articles(self, access, args):
+        versions, legacy, cursor, issue = access.page(self.vault, **args)
+        batch = EvidenceBatch(self.vault, versions) if len(versions) > 1 else None
         articles = []
         unavailable = []
-        for sha in sorted(versions):
+        for sha in versions:
             try:
-                article = self.article_summary(sha)
+                article = self.article_summary(sha, batch=batch)
             except DATA_ERRORS:
                 unavailable.append(sha)
             else:
                 if article is not None:
                     articles.append(article)
+        missing = 0
+        for item in legacy:
+            if item is None:
+                missing += 1
+            else:
+                articles.append({"sha256": item.sha, "title": item.title, "state": "legacy", "topics": []})
         result = {"articles": articles}
+        if issue:
+            result["legacy_manifest_error"] = issue
+        if missing:
+            # 迁入稿的版本取决于本次读到的字节，缺失时只能报告数量。
+            result["unavailable_legacy"] = missing
+        if cursor is not None:
+            result["next"] = cursor
         if unavailable:
             result["unavailable"] = unavailable
         return result
 
-    def article_summary(self, sha):
+    def article_summary(self, sha, *, batch=None):
         try:
-            folder, evidence = evidence_for(self.vault, sha)
+            folder, evidence = batch.read(sha) if batch else evidence_for(self.vault, sha)
         except RequestError as exc:
             if str(exc) == "not_found":
                 return None
@@ -254,7 +233,8 @@ class ResearchTools:
         topics = []
         state = "review_pending" if evidence["parts"] else "requires_ocr"
         try:
-            plan = reviewed_plan(self.vault, sha)
+            plan = reviewed_plan(self.vault, sha, source=(folder, evidence),
+                                 stored_locations=batch.mapping if batch else None)
         except RequestError as exc:
             if str(exc) != "review_required":
                 raise
@@ -354,25 +334,33 @@ class ResearchTools:
         return page
 
     def _knowledge_ledger(self):
+        if self._snapshot is not None:
+            return self._snapshot
         ledger_path = inside(self.vault, f"{knowledge.STATE}/ledger.json")
-        if not ledger_path.is_file():
-            return {"topics": {}}
         return knowledge._state(ledger_path)
 
     @staticmethod
     def _authorized_topic_events(topic, versions, mapping):
-        ordered = sorted(topic.get("events", ()), key=knowledge._source_order)
-        approved = [event for event in ordered if event.get("sha256") in versions]
+        approved, complete = visible_events(topic, versions)
+        approved.sort(key=knowledge._source_order)
+        return ResearchTools._event_details(approved, complete, versions, mapping), complete
+
+    @staticmethod
+    def _event_details(approved, complete, versions, mapping, *, page=None):
         approved_ids = {event["id"] for event in approved}
         sanitized = []
-        for event in approved:
+        selected = approved if page is None else page
+        for event in selected:
+            raw = event
+            if not complete:
+                event = quote_only(event)
             item = {
                 "id": event["id"],
                 "sha256": event["sha256"],
                 "topic_id": event["topic_id"],
                 "evidence_number": event["evidence_number"],
                 "date": event.get("date", ""),
-                "source_date": knowledge._source_label(event),
+                "source_date": knowledge._source_label(raw),
                 "stage": event.get("stage", ""),
                 "kind": event.get("kind", ""),
                 "origin": event.get("origin", ""),
@@ -394,54 +382,74 @@ class ResearchTools:
                 {
                     "sha256": link["sha256"],
                     "relation": link["relation"],
-                    "origin": link.get("origin", ""),
+                    "origin": link.get("origin", "") if complete else "",
                     "quote": link["quote"],
                     "source_path": locations.resolve(link["source_path"], mapping),
                 }
-                for link in event.get("evidence_links", ())
+                for link in raw.get("evidence_links", ())
                 if link.get("sha256") in versions
             ]
             if links:
                 item["evidence_links"] = links
             sanitized.append(item)
-        return sanitized, len(approved) == len(ordered)
+        return sanitized
 
     @staticmethod
     def _knowledge_topic_summary(identifier, topic, approved_events, all_approved):
         category = knowledge._category(topic)
         result = {
             "topic_id": identifier,
-            "object": topic["object"],
-            "dimension": topic["dimension"],
+            "object": topic["object"] if all_approved else "",
+            "dimension": topic["dimension"] if all_approved else "",
             "category": category,
             "category_label": knowledge.CATEGORIES[category],
             "approved_events": len(approved_events),
             "partial_scope": not all_approved,
         }
+        if not all_approved:
+            return result
+        if topic.get("short_title"):
+            result["short_title"] = topic["short_title"]
+        if topic.get("tier"):
+            result["tier"] = topic["tier"]
+        if topic.get("parent_topic_id"):
+            result["parent_topic_id"] = topic["parent_topic_id"]
+        if topic.get("chain_nodes"):
+            result["chain_nodes"] = list(topic["chain_nodes"])
         # 仅当该主题的全部历史来源均获本会话授权时，才暴露跨事件综合文案，防止间接泄漏未授权材料。
         if all_approved:
             for field in ("main_judgment", "overview", "follow_up", "change_summary"):
                 if topic.get(field):
                     result[field] = topic[field]
+            if topic.get("extensions"):
+                result["extensions"] = [
+                    {"label": e.get("label", ""), "summary": e.get("summary", "")}
+                    for e in topic["extensions"]
+                    if isinstance(e, dict) and e.get("label")
+                ]
         return result
 
-    def list_knowledge_topics(self, versions, *, category=None, limit=50):
+    def _topic_summaries(self, versions, category=None):
         if category is not None and category not in knowledge.CATEGORIES:
             raise RequestError("invalid_request")
-        ledger = self._knowledge_ledger()
-        mapping = locations.load(self.vault)
-        items = []
-        for identifier, topic in sorted(ledger.get("topics", {}).items(),
-                                        key=lambda entry: (entry[1].get("color_index", 0), entry[0])):
+        topics = self._knowledge_ledger().get("topics", {})
+        for identifier, topic in sorted(topics.items(), key=lambda pair: (pair[1].get("color_index", 0), pair[0])):
             if category is not None and knowledge._category(topic) != category:
                 continue
-            approved, all_approved = self._authorized_topic_events(topic, versions, mapping)
-            if not approved:
-                continue
-            items.append(self._knowledge_topic_summary(identifier, topic, approved, all_approved))
-            if len(items) >= limit:
-                break
-        return {"topics": items}
+            approved, complete = visible_events(topic, versions)
+            if approved:
+                yield self._knowledge_topic_summary(identifier, topic, approved, complete)
+
+    def ranking_candidates(self):
+        """在本机遍历授权目录。只有本轮筛出的限量摘要能进入模型输入。"""
+        return self._topic_summaries(self._authorized_versions())
+
+    def list_knowledge_topics(self, versions, *, category=None, limit=50, offset=0):
+        rows = self._topic_summaries(versions, category)
+        if offset > sys.maxsize - limit - 1:
+            raise RequestError("invalid_request")
+        items = list(islice(rows, offset, offset + limit + 1))
+        return {"topics": items[:limit], "next": {"offset": offset + limit} if len(items) > limit else None}
 
     def search_knowledge(self, versions, query, limit, *, category=None):
         groups = entities.query_groups(query)
@@ -456,9 +464,17 @@ class ResearchTools:
             approved, all_approved = self._authorized_topic_events(topic, versions, mapping)
             if not approved:
                 continue
-            header = f"{topic['object']} {topic['dimension']}"
-            if all_approved:
-                header += " " + " ".join(topic.get(field, "") for field in ("main_judgment", "overview"))
+            header = f"{topic.get('short_title', '')} {topic['object']} {topic['dimension']} " + " ".join(
+                str(x) for x in (topic.get("chain_nodes") or ())
+            )
+            if not all_approved:
+                header = ""
+            else:
+                ext_text = " ".join(
+                    f"{e.get('label', '')} {e.get('summary', '')}"
+                    for e in (topic.get("extensions") or ()) if isinstance(e, dict)
+                )
+                header += " " + " ".join(topic.get(field, "") for field in ("main_judgment", "overview")) + " " + ext_text
             header_folded = header.casefold()
             matched_events = []
             for event in approved:
@@ -481,23 +497,32 @@ class ResearchTools:
         ranked.sort(key=lambda item: (item[0], item[1]))
         return {"hits": [item[2] for item in ranked[:limit]]}
 
-    def read_knowledge_topic(self, versions, topic_id, *, offset=0, limit=20):
+    def read_knowledge_topic(self, versions, topic_id, *, offset=0, limit=20, newest_first=False):
         ledger = self._knowledge_ledger()
+        resolved_from = None
         topic = ledger.get("topics", {}).get(topic_id)
         if topic is None:
+            merged_into = (ledger.get("merged_into") or {}).get(topic_id)
+            if merged_into and merged_into in ledger.get("topics", {}):
+                resolved_from = topic_id
+                topic_id = merged_into
+                topic = ledger["topics"][topic_id]
+        if topic is None:
             raise RequestError("not_found")
-        mapping = locations.load(self.vault)
-        approved, all_approved = self._authorized_topic_events(topic, versions, mapping)
+        approved, all_approved = visible_events(topic, versions)
         if not approved:
             raise RequestError("local_only")
         if offset > len(approved):
             raise RequestError("invalid_request")
+        if newest_first:
+            approved.sort(key=anchor_views._event_sort_key_desc, reverse=True)
+        else:
+            approved.sort(key=knowledge._source_order)
         page_events = []
         remaining = ARTICLE_TEXT_BYTES
-        end = min(offset + limit, len(approved))
         index = offset
-        while index < end:
-            event = approved[index]
+        page = approved[offset:offset + limit]
+        for event in self._event_details(approved, all_approved, versions, locations.load(self.vault), page=page):
             size = len(json.dumps(event, ensure_ascii=False).encode("utf-8"))
             if page_events and size > remaining:
                 break
@@ -505,9 +530,12 @@ class ResearchTools:
             remaining -= size
             index += 1
         result = self._knowledge_topic_summary(topic_id, topic, approved, all_approved)
+        if resolved_from:
+            result["resolved_from"] = resolved_from
         result["events"] = page_events
         result["total_approved_events"] = len(approved)
-        result["next"] = {"offset": index} if index < len(approved) else None
+        cursor = {"offset": index, **({"newest_first": True} if newest_first else {})}
+        result["next"] = cursor if index < len(approved) else None
         return result
 
     def _match_sources(self, parts, source_path, groups):
@@ -519,7 +547,7 @@ class ResearchTools:
                 path = f"{source_path}#^e{number}"
                 matches.append({
                     "evidence_number": number,
-                    "snippet": text[max(0, pos - 40):pos + 160].replace("\n", " "),
+                    "snippet": evidence_quality.hit_excerpt(text, folded, pos).replace("\n", " "),
                     "source_path": path,
                     "obsidian_uri": self._obsidian_uri(path),
                 })
@@ -527,15 +555,23 @@ class ResearchTools:
                     break
         return matches
 
-    def search_articles(self, versions, query, limit=10, *, scope="all"):
+    def search_articles(self, access, query, limit=10, *, scope="all"):
         """按关键词与中英文实体别名跨篇检索已获准研报的标题、签发观点、卡片摘要与固定原文。"""
         groups = entities.query_groups(query)
         if not groups or not 1 <= limit <= 100 or scope not in ("all", "viewpoints", "cards", "source"):
             raise RequestError("invalid_request")
         ranked = []
-        for sha in sorted(versions):
+
+        def offer(score, sha, entry):
+            insort(ranked, (-score, sha, entry), key=lambda item: item[:2])
+            if len(ranked) > limit:
+                ranked.pop()
+
+        versions = sorted(access.versions)
+        batch = EvidenceBatch(self.vault, versions) if len(versions) > 1 else None
+        for sha in versions:
             try:
-                folder, evidence = evidence_for(self.vault, sha)
+                folder, evidence = batch.read(sha) if batch else evidence_for(self.vault, sha)
             except DATA_ERRORS:
                 continue
             rel_folder = folder.relative_to(self.vault).as_posix()
@@ -544,11 +580,16 @@ class ResearchTools:
                 title = folder.name.rsplit(" · ", 1)[0]
             title_folded = title.casefold()
             title_hit = entities.matches_query(title_folded, groups)
-            plan = None
-            try:
-                plan = reviewed_plan(self.vault, sha, source=(folder, evidence))
-            except RequestError:
-                plan = None
+            plan = board_rel = None
+            if scope != "source":
+                try:
+                    plan, paths = semantic.reviewed_article(
+                        self.vault, sha, source=(folder, evidence), stored_locations=batch.mapping if batch else None,
+                    )
+                    board_rel = paths["canvas"]
+                except DATA_ERRORS:
+                    # 校读回执不可用时，只使用上面已核对的固定原文。
+                    pass
 
             matched_vps = []
             matched_cards = []
@@ -595,24 +636,23 @@ class ResearchTools:
             if not (title_hit or matched_vps or matched_cards or matched_parts):
                 continue
             score = (4 if title_hit else 0) + len(matched_vps) * 3 + len(matched_cards) * 2 + len(matched_parts)
-            board_rel = f"{rel_folder}/文章白板.canvas"
-            entry = {
-                "sha256": sha,
-                "title": title,
-                "folder": rel_folder,
-                "article_board_path": board_rel,
-                "obsidian_uri": self._obsidian_uri(board_rel),
-            }
+            source_path = f"{rel_folder}/固定原文.md"
+            target = board_rel or (matched_parts[0]["source_path"] if matched_parts else source_path)
+            entry = {"sha256": sha, "title": title, "folder": rel_folder,
+                     "source_path": source_path, "obsidian_uri": self._obsidian_uri(target)}
+            if board_rel:
+                entry["article_board_path"] = board_rel
             if matched_vps:
                 entry["matched_viewpoints"] = matched_vps
             if matched_cards:
                 entry["matched_cards"] = matched_cards
             if matched_parts:
                 entry["matched_sources"] = matched_parts
-            ranked.append((-score, sha, entry))
+            offer(score, sha, entry)
 
-        legacy = (self._legacy_articles() or {}) if scope in ("all", "source") else {}
-        for article in legacy.values():
+        searched = len(access.versions)
+        for article in access.legacy(self.vault) if scope in ("all", "source") else ():
+            searched += 1
             sources = self._match_sources(article.parts, article.path, groups)
             title_hit = entities.matches_query(article.title.casefold(), groups)
             if not (title_hit or sources):
@@ -622,13 +662,13 @@ class ResearchTools:
                      "obsidian_uri": self._obsidian_uri(article.path)}
             if sources:
                 entry["matched_sources"] = sources
-            ranked.append((-(4 * title_hit + len(sources)), article.sha, entry))
-        ranked.sort(key=lambda item: (item[0], item[1]))
-        return {"hits": [item[2] for item in ranked[:limit]], "searched_articles": len(versions) + len(legacy)}
+            offer(4 * title_hit + len(sources), article.sha, entry)
+        return {"hits": [item[2] for item in ranked], "searched_articles": searched}
 
-    def get_workflow_status(self, versions):
+    def get_workflow_status(self, access):
         """返回脱敏的 AFR 处理进度与知识策展状态计数（不泄漏未授权文件名或内容）。"""
         from . import dashboard
+        versions = access.versions
         workflow_counts = {}
         batch_counts = {}
         db_path = inside(self.vault, ".afr/workflow.sqlite")
@@ -644,7 +684,10 @@ class ResearchTools:
                             batch_counts[str(state)] = count
             except (OSError, sqlite3.Error):
                 pass
-        authorized_topics = len(self.list_knowledge_topics(versions, limit=100)["topics"])
+        authorized_topics = sum(
+            any(event.get("sha256") in versions for event in topic.get("events", ()))
+            for topic in self._knowledge_ledger().get("topics", {}).values()
+        )
         curator_detail = dashboard._knowledge_progress_detail(self.vault)
         result = {
             "authorized_articles": len(versions),
@@ -653,37 +696,33 @@ class ResearchTools:
             "knowledge_batches": batch_counts,
             "active_curator": curator_detail or "空闲",
         }
-        legacy = self._legacy_articles()
-        if legacy is not None:
-            result["legacy_articles"] = len(legacy)
-            result["authorized_articles"] += len(legacy)
+        if access.allow_legacy:
+            result["legacy_articles"] = sum(1 for _ in access.legacy(self.vault))
+            result["authorized_articles"] += result["legacy_articles"]
         return result
 
     def call(self, name, args):
         if name not in TOOLS:
             raise RequestError("unknown_tool")
         validate_arguments(TOOLS[name]["inputSchema"], args)
-        versions = self._authorized_versions()
-        if name == "list_articles":
-            result = self.list_articles(versions)
-            legacy = self._legacy_articles() or {}
-            result["articles"].extend(
-                {"sha256": article.sha, "title": article.title, "state": "legacy", "topics": []}
-                for article in legacy.values()
-            )
-            return result
-        if name == "search_articles":
-            return self.search_articles(versions, args["query"], args.get("limit", 10),
-                                        scope=args.get("scope", "all"))
+        access = self._article_access()
+        versions = access.versions
+        if name in ("list_articles", "search_articles"):
+            guard = locations.stable(self.vault) if versions or access.allow_legacy else contextlib.nullcontext()
+            with guard:
+                if name == "list_articles":
+                    return self.list_articles(access, args)
+                return self.search_articles(access, args["query"], args.get("limit", 10),
+                                            scope=args.get("scope", "all"))
         if name == "get_workflow_status":
-            return self.get_workflow_status(versions)
+            return self.get_workflow_status(access)
         if name == "build_research_pack":
-            fin_allowed = self._finance_context_allowed()
+            fin_allowed = access.allow_finance
             return fast_index.build_research_pack(
                 self.vault,
                 versions,
                 args["query"],
-                legacy_articles=self._legacy_articles(),
+                legacy_articles=legacy_mcp.load(self.vault) if access.allow_legacy else None,
                 category=args.get("category"),
                 limit_topics=min(args.get("limit_topics", 6), 30),
                 limit_articles=min(args.get("limit_articles", 8), 30),
@@ -732,12 +771,13 @@ class ResearchTools:
                 limit=args.get("limit", 40),
             )
         if name == "list_knowledge_topics":
-            return self.list_knowledge_topics(versions, category=args.get("category"), limit=args.get("limit", 50))
+            return self.list_knowledge_topics(versions, category=args.get("category"), limit=args.get("limit", 50),
+                                              offset=args.get("offset", 0))
         if name == "search_knowledge":
             return self.search_knowledge(versions, args["query"], args["limit"], category=args.get("category"))
         if name == "read_knowledge_topic":
-            return self.read_knowledge_topic(versions, args["topic_id"],
-                                             offset=args.get("offset", 0), limit=args.get("limit", 20))
+            return self.read_knowledge_topic(versions, args["topic_id"], offset=args.get("offset", 0),
+                                             limit=args.get("limit", 20), newest_first=args.get("newest_first", False))
         if name == "search_questions":
             result = questions.search(self.vault, args["query"], args["limit"],
                                       visible=lambda record: self.question_allowed(record, versions))
@@ -745,7 +785,9 @@ class ResearchTools:
         if name in ("read_article", "read_topic"):
             sha = args["article_sha"]
             if sha not in versions:
-                article = (self._legacy_articles() or {}).get(sha) if name == "read_article" else None
+                article = None
+                if name == "read_article":
+                    article = next((item for item in access.legacy(self.vault) if item.sha == sha), None)
                 if article is None:
                     raise RequestError("local_only")
                 parts = [{"text": text, "locator": {"kind": "markdown", "anchor": f"^e{number}"}}

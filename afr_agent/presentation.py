@@ -4,18 +4,19 @@ import colorsys
 import contextlib
 import fcntl
 import math
+from itertools import islice
 import os
 import sqlite3
-import tempfile
 import json
 from pathlib import Path
 import re
 import unicodedata
 
-from . import locations, storage
+from . import locations, material_quality, reading_store, storage
 from .board_style import ROOT_COLOR, branch_color as pastel_branch_color
-from .intake import digest, inside, plain, exclusive_json, source_bytes
+from .intake import _file_stamp, digest, inside, plain, exclusive_json, source_bytes, source_digest
 from .library import RequestError
+from .evidence_quality import excerpt as source_excerpt
 
 ARCHIVE_BOARD_LAYOUT = "archive_columns_v1"
 PASTEL_ARCHIVE_BOARD_LAYOUT = "archive_columns_v2"
@@ -270,17 +271,47 @@ def _archive_columns_board(evidence, groups, preview, *, palette, root_color, es
     return {"nodes": nodes, "edges": edges}
 
 
-def evidence_for(vault, identifier):
-    if not re.fullmatch(r"[0-9a-f]{64}",identifier):
+_SOURCE_ROWS = "FROM articles a LEFT JOIN receipts r ON r.sha=a.sha WHERE a.sha"
+
+
+class EvidenceBatch:
+    """只在一次跨文档查询内复用数据库回执。读取正文前结束只读事务，不阻塞写入。"""
+    def __init__(self, vault, identifiers):
+        self.vault = vault
+        self.mapping = locations.load(vault)
+        self._rows = {}
+        with reading_store.reader(vault, ".afr/intake.sqlite") as db:
+            if db is None:
+                return
+            for index in range(0, len(identifiers), 256):
+                part = identifiers[index:index+256]
+                marks = ",".join("?" for _ in part)
+                sql = f"SELECT a.sha,a.folder,r.evidence,r.reading {_SOURCE_ROWS} IN ({marks})"
+                for sha, folder, evidence, reading in db.execute(sql, part):
+                    self._rows[sha] = folder, evidence, reading
+
+    def read(self, identifier):
+        return _check_evidence(self.vault, identifier, self._rows.get(identifier), self.mapping)
+
+
+def evidence_for(vault, identifier, *, mapping=None):
+    if not re.fullmatch(r"[0-9a-f]{64}", identifier):
         raise RequestError("invalid_request")
-    db=inside(vault,".afr/intake.sqlite")
+    db = inside(vault, ".afr/intake.sqlite")
     if not db.exists():
         raise RequestError("not_found")
     with contextlib.closing(storage.connect(db, readonly=True)) as conn:
-        row=conn.execute("SELECT a.folder,r.evidence,r.reading FROM articles a JOIN receipts r ON r.sha=a.sha WHERE a.sha=?",(identifier,)).fetchone()
+        sql = f"SELECT a.folder,r.evidence,r.reading {_SOURCE_ROWS}=?"
+        row = conn.execute(sql, (identifier,)).fetchone()
+    return _check_evidence(vault, identifier, row, mapping)
+
+
+def _check_evidence(vault, identifier, row, mapping):
     if not row:
         raise RequestError("not_found")
-    moved = locations.load(vault)
+    if row[1] is None or row[2] is None:
+        raise RequestError("evidence_changed")
+    moved = locations.load(vault) if mapping is None else mapping
     actual = locations.resolve(row[0], moved)
     path = inside(vault, actual)
     raw = source_bytes(inside(vault, actual + "/证据索引.json"))
@@ -302,9 +333,9 @@ def evidence_for(vault, identifier):
         fixed = normalized.encode()
     if digest(fixed) != row[2]:
         raise RequestError("evidence_changed")
-    if digest(source_bytes(inside(vault, actual + "/原件"+evidence["suffix"]))) != identifier:
+    if source_digest(inside(vault, actual + "/原件" + evidence["suffix"])) != identifier:
         raise RequestError("evidence_changed")
-    return path,evidence
+    return path, evidence
 
 
 def publish(vault, identifier, plan):
@@ -450,20 +481,67 @@ def reading_markdown(evidence, groups, *, canvas_path=None, include_source_text=
 
 
 def write_fast_preview(vault, identifier):
-    """零模型毫秒级快速预览：证据冻结后立即生成带明确草稿徽章的速览页，签发正式白板时原子清理。"""
-    from . import entities, rotation_genre
-
+    """用已核验的固定原文生成草稿。只有成功新建的草稿才能登记归属。"""
     try:
         folder, evidence = evidence_for(vault, identifier)
+        signature = preview_on_intake(vault, folder, evidence)
     except (RequestError, OSError):
         return None
-    if (folder / "文章白板.canvas").exists() or (folder / "完整阅读.md").exists():
+    if not signature:
         return None
+    try:
+        path = reading_store.local_path(vault, ".afr/intake.sqlite")
+        with contextlib.closing(storage.connect(path)) as db, db:
+            material_quality.mark_preview(db, identifier, signature)
+    except (OSError, RequestError, sqlite3.Error):
+        # 无法确定归属时，签发阶段按用户文件保留。
+        pass
+    return (folder / PREVIEW_FILENAME).relative_to(vault).as_posix()
+
+
+def resume_previews(conn, vault, moved):
+    """只重试明确失败的投影，不能把用户主动删除的草稿重新生成。"""
+    import time
+
+    due = conn.execute("SELECT sha,attempts FROM pending_previews WHERE retry_at<=? "
+                       "ORDER BY retry_at,rowid LIMIT 8", (time.time(),)).fetchall()
+    for sha, attempts in due:
+        try:
+            folder, evidence = evidence_for(vault, sha, mapping=moved)
+            signature = preview_on_intake(vault, folder, evidence)
+        except (OSError, ValueError, sqlite3.Error, KeyError, TypeError, RuntimeError):
+            material_quality.defer_preview(conn, sha, attempts)
+            continue
+        if signature:
+            material_quality.mark_preview(conn, sha, signature)
+        conn.execute("DELETE FROM pending_previews WHERE sha=?", (sha,))
+
+
+def preview_on_intake(vault, folder, evidence, *, stage=None):
+    """新档案随整个临时目录一起发布。补写旧档案时仍走独占写入，保留未知归属的预览。"""
+    if stage is None and any((folder / name).is_file() for name in
+                             ("文章白板.canvas", "完整阅读.md", PREVIEW_FILENAME)):
+        return None
+    content = _preview_bytes(folder.relative_to(vault).as_posix(), folder.name, evidence)
+    if stage is None:
+        storage.write_projection(folder / PREVIEW_FILENAME, None, content)
+    else:
+        target = stage / PREVIEW_FILENAME
+        fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        try:
+            with os.fdopen(fd, "wb") as stream:
+                stream.write(content)
+        except BaseException:
+            target.unlink(missing_ok=True)
+            raise
+    return digest(content)
+
+
+def _preview_bytes(rel_folder, fallback_title, evidence):
+    from . import entities, rotation_genre
+
     parts = evidence.get("parts") or []
-    if not parts:
-        return None
-    rel_folder = folder.relative_to(Path(vault).resolve()).as_posix()
-    title = evidence.get("title") or folder.name
+    title = evidence.get("title") or fallback_title
     body_sample = "\n".join(str(p.get("text") or "") for p in parts[:25])
     genre_info = rotation_genre.detect_document_genre(title, body_sample)
     genre_labels = {
@@ -474,65 +552,81 @@ def write_fast_preview(vault, identifier):
     genre_label = genre_labels.get(genre_info.get("genre"), "研究材料")
     matched_sector = entities.match_chain_node(f"{title} {body_sample[:3000]}")
     companies = entities.extract_company_claims(body_sample[:8000], limit=6)
-    headings = [
+    headings = list(islice((
         (idx, re.sub(r"^#{1,6}\s+", "", str(p.get("text") or "")).strip())
         for idx, p in enumerate(parts, 1)
         if p.get("kind") in {"heading", "title"} and str(p.get("text") or "").strip()
-    ][:12]
-    leads = [
-        (idx, " ".join(str(p.get("text") or "").split())[:220])
+    ), 12))
+    leads = list(islice((
+        (idx, source_excerpt(str(p.get("text") or ""), 220))
         for idx, p in enumerate(parts, 1)
         if p.get("kind") != "heading" and len(str(p.get("text") or "").strip()) >= 18
-    ][:5]
+    ), 5))
 
     lines = [
         f"# {plain(title)}（快速预览）",
         "",
         "> [!WARNING] 快速预览（未校读草稿 · 不会进入正式知识账本）",
-        "> 本文正在后台进行独立校读与结构化萃取；签发完成后将自动升级为正式《文章白板》与《完整阅读》并移除本预览页。",
+        "> 这是本机提取的文字。研读和校读进度见阅读首页。签发后会保留你改写过的预览。",
         "",
-        f"- **体裁识别**：{plain(genre_label)} · 共 {len(parts)} 段固定原文",
-        f"- **原文入口**：[[{rel_folder}/固定原文.md|查看固定原文]] · [[{rel_folder}/原件{evidence.get('suffix', '')}|打开原件]]",
+        f"- {plain(genre_label)} · 共 {len(parts)} 段固定原文" if parts else "- 未提取到正文，请核对原件或补充可搜索的文字版。",
+        f"- [[{rel_folder}/固定原文.md|查看固定原文]] · [[{rel_folder}/原件{evidence.get('suffix', '')}|打开原件]]",
     ]
+    notices = material_quality.warnings(evidence)
+    if notices:
+        lines.extend(["", f"## 需要核对的内容（{len(notices)} 项）", ""])
+        for notice in notices[:8]:
+            lines.append(f"- {plain(notice)}" + material_quality.page_link(evidence, rel_folder, notice))
+        if len(notices) > 8:
+            lines.append(f"- [[{rel_folder}/固定原文.md|查看全部读取缺口]]")
+    if matched_sector or companies:
+        lines.extend(["", "## 初步识别", ""])
     if matched_sector:
-        lines.append(f"- **初步匹配产业链**：{plain(matched_sector)}")
+        lines.append(f"- 产业链匹配为{plain(matched_sector)}")
     if companies:
         comp_str = "、".join(
             f"{plain(c['company'])}（{c['ts_code']}）" if c.get("ts_code") else plain(c["company"])
             for c in companies
         )
-        lines.append(f"- **识别 A 股关联实体**：{comp_str}")
+        lines.append(f"- 可能涉及的 A 股公司有{comp_str}")
     if headings:
         lines.extend(["", "## 文档结构速览", ""])
         for idx, h in headings:
-            lines.append(f"- [[{rel_folder}/固定原文.md#^e{idx}|{plain(h[:90])}]]")
+            lines.append(f"- [[{rel_folder}/固定原文.md#^e{idx}|{plain(source_excerpt(h, 90))}]]")
     if leads:
-        lines.extend(["", "## 核心段落摘录", ""])
+        lines.extend(["", "## 开头段落摘录", ""])
         for idx, snippet in leads:
             lines.append(f"- {plain(snippet)} · [[{rel_folder}/固定原文.md#^e{idx}|第 {idx} 段]]")
 
+    return ("\n".join(lines) + "\n").encode("utf-8")
+
+
+def _retire_preview(vault, folder, identifier):
+    """未知归属、手写增补或签发时正被保存的草稿原样保留。"""
     target = folder / PREVIEW_FILENAME
-    content = ("\n".join(lines) + "\n").encode("utf-8")
-    staged = None
     try:
-        with tempfile.NamedTemporaryFile(dir=folder, delete=False) as tmp:
-            tmp.write(content)
-            tmp.flush()
-            os.fsync(tmp.fileno())
-            staged = Path(tmp.name)
-        os.replace(staged, target)
-    except OSError:
-        if staged is not None:
-            staged.unlink(missing_ok=True)
-        return None
-    return target.relative_to(Path(vault).resolve()).as_posix()
+        before = _file_stamp(target.lstat())
+        with reading_store.reader(vault, ".afr/intake.sqlite") as db:
+            if db is None:
+                return
+            row = db.execute("SELECT preview_digest FROM material_quality WHERE sha=?", (identifier,)).fetchone()
+        if row and row[0] and source_digest(target) == row[0] and before == _file_stamp(target.lstat()):
+            target.unlink()
+        else:
+            path = reading_store.local_path(vault, ".afr/intake.sqlite")
+            with contextlib.closing(storage.connect(path)) as db, db:
+                db.execute("UPDATE material_quality SET preview_protected=1 WHERE sha=?", (identifier,))
+    except (OSError, RequestError, sqlite3.Error):
+        # 草稿缺失、旧库没有归属记录或无法确认时，仍以已落盘的签发为准。
+        return
 
 
 def _publish_reviewed(vault, identifier):
-    from .semantic import missing_card_bodies, receipt, signed_plan
+    from .semantic import handoff_publication, missing_card_bodies, receipt, signed_plan
 
     folder, evidence = evidence_for(vault, identifier)
-    plan = signed_plan(vault, identifier, evidence)
+    proof = {}
+    plan = signed_plan(vault, identifier, evidence, proof=proof)
     groups = plan["groups"]
     if list(missing_card_bodies(groups)):
         raise RequestError("review_requires_human")
@@ -589,12 +683,7 @@ def _publish_reviewed(vault, identifier):
                 raise RequestError("user_edit_conflict")
         project(vault, canvas, content, {reading.relative_to(vault).as_posix(): text})
         if not reading.exists():
-            with tempfile.NamedTemporaryFile(dir=folder,delete=False) as tmp:
-                tmp.write(text.encode()); tmp.flush(); os.fsync(tmp.fileno())
-            try:
-                os.link(tmp.name,reading)
-            finally:
-                Path(tmp.name).unlink()
+            storage.write_projection(reading, None, text.encode("utf-8"))
         if canvas_bytes is None:
             exclusive_json(canvas,content)
         elif saved_canvas != content:
@@ -602,10 +691,7 @@ def _publish_reviewed(vault, identifier):
             _write_projection(canvas, canvas_bytes, json.dumps(content, ensure_ascii=False, indent=2).encode())
         exclusive_json(receipt(vault, identifier, "publication"),
                        {"sha256": identifier, "plan_sha256": plan["plan_sha256"], "state": "published"})
-        # 正式签发后原子清理快速预览草稿
-        try:
-            (folder / PREVIEW_FILENAME).unlink(missing_ok=True)
-        except OSError:
-            pass
+        handoff_publication(vault, identifier, evidence, plan, proof)
+        _retire_preview(vault, folder, identifier)
     return {"sha256": identifier, "state": "published", "review": "human_approved" if plan.get("human_approved") else "passed",
             "board": canvas.relative_to(vault).as_posix(), "topics": len(groups)}

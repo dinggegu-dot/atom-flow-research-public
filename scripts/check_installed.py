@@ -10,7 +10,8 @@ from afr_agent.intake import units
 
 def main():
     for name in ("ARTICLE-BOARD-STANDARD.md", "KNOWLEDGE-SUMMARY-STANDARD.md",
-                 "MARKET-ROTATION-STANDARD.md", "reading_style.css", "afr-directory-pilot.css"):
+                 "MARKET-ROTATION-STANDARD.md", "reading_style.css", "afr-directory-pilot.css",
+                 "workbench_static/index.html", "workbench_static/app.js", "workbench_static/styles.css"):
         if not files("afr_agent").joinpath(name).read_bytes():
             raise RuntimeError(f"安装包缺少资源 {name}")
     doc = Document()
