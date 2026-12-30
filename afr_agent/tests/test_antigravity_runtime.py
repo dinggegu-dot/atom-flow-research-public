@@ -341,6 +341,10 @@ class RuntimeRouterAndConsentTests(unittest.TestCase):
 
 
 class MultiRuntimeEndToEndTests(unittest.TestCase):
+    def setUp(self):
+        # 结构化回执已由各测试构造。调度前的额度检查也必须使用合成数据。
+        self.enterContext(patch.object(antigravity, "usage_snapshot", return_value={}))
+
     def _sample_article_group(self, quote):
         return {
             "start": 1,
@@ -604,6 +608,7 @@ class CLIAndInstallerTests(unittest.TestCase):
         repo = Path(__file__).resolve().parents[2]
         proc = subprocess.run(
             [sys.executable, "-m", "afr_agent", "models"],
+            env={**os.environ, "AFR_ANTIGRAVITY_EXECUTABLE": "disabled-in-test"},
             cwd=repo, capture_output=True, text=True, check=False,
         )
         self.assertEqual(proc.returncode, 0, msg=proc.stderr)
@@ -612,6 +617,7 @@ class CLIAndInstallerTests(unittest.TestCase):
         self.assertEqual(data["default_runtime"], "codex")
         self.assertIn("codex", data["runtimes"])
         self.assertIn("antigravity", data["runtimes"])
+        self.assertFalse(data["runtimes"]["antigravity"]["available"])
         self.assertIn("gemini-4-neon", data["runtimes"]["antigravity"]["known_models"])
 
     def test_install_afr_watch_plan_validates_consent_and_generates_headless_plist(self):
