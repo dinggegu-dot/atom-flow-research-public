@@ -58,9 +58,14 @@ class Vault:
         self.root = root
         self.aliases = (root, *aliases)
         self.files = {}
+        self.interrupted_writes = []
         self.names = defaultdict(list)
         for path in root.rglob("*"):
             relative = path.relative_to(root).as_posix()
+            # 隐藏的临时文件不参与链接解析。中断时它可能是刚交换下来的手改稿。
+            if re.fullmatch(r"\.afr-write-[0-9a-f]{24}", path.name):
+                self.interrupted_writes.append(relative)
+                continue
             if path.is_symlink() or any(part.startswith(".") for part in PurePosixPath(relative).parts):
                 continue
             if path.is_file():

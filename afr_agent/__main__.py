@@ -25,6 +25,7 @@ def main():
     read = actions.add_parser("read")
     read.add_argument("--ref", required=True)
     read.add_argument("--revision", required=True)
+    read.add_argument("--path", help="搜索命中的库内相对路径，仅在该笔记核对段落和版本")
     scan = actions.add_parser("scan")
     scan.add_argument("--inbox", type=Path, required=True)
     scan.add_argument("--legacy-db", type=Path)
@@ -44,7 +45,10 @@ def main():
     watch.add_argument("--legacy-db", type=Path)
     watch.add_argument("--settle-seconds", type=float, default=2)
     watch.add_argument("--interval", type=float, default=3)
+    watch.add_argument("--intake-batch-size", type=int, default=256,
+                       help="连续监听每轮最多收录的新版本数（1–256，默认 256）。首批最多 8 篇，单次模式不限。")
     watch.add_argument("--once", action="store_true")
+    watch.add_argument("--summary", action="store_true", help="仅输出队列数量、错误代码和知识批次概况")
     watch.add_argument("--new-articles", action="store_true", help="按首次启用后的新投放自动授权")
     watch.add_argument("--auto-rebind-device", action="store_true",
                        help="macOS 重启导致 APFS 设备号顺延时，若规范路径与目录 inode 未变则自动安全重绑基线")
@@ -93,7 +97,12 @@ def main():
     rebind.add_argument("--old-device", type=int, required=True)
     rebind.add_argument("--new-device", type=int, required=True)
     watch.add_argument("--interpret", action="store_true", help="试用经独立校读的整理论述")
-    status = actions.add_parser("status", help="查看文章签发和知识总结状态")
+    status = actions.add_parser("status", help="只读查看收录、签发、索引和知识总结状态")
+    status_format = status.add_mutually_exclusive_group()
+    status_format.add_argument("--summary", action="store_true", help="只返回统计，不输出文章标题、路径或正文")
+    status_format.add_argument("--attention", action="store_true", help="同时列出需要核对的原文、文章和知识批次")
+    status.add_argument("--limit", type=int, help="待办每组返回 1–100 条，默认 10")
+    status.add_argument("--offset", type=int, help="待办每组跳过的条数，默认 0")
     dashboard = actions.add_parser("dashboard", help="更新 Obsidian 阅读首页")
     views = actions.add_parser("refresh-views", help="从本机知识记录重绘知识白板和时间线")
     views.add_argument("--topic", action="append", help="仅重绘指定知识主题和相关导航，可重复")
@@ -195,7 +204,8 @@ def main():
             data = rebind_baseline(vault, args.inbox.expanduser().resolve(),
                                    old_device=args.old_device, new_device=args.new_device)
         elif args.action == "watch":
-            from . import dashboard, knowledge, runtime, workflow
+            from . import domain_index, knowledge, runtime, workflow
+            from .watch_home import WatchHome
             if not 0.2 <= args.interval <= 3600:
                 raise library.RequestError("invalid_request")
             inbox = args.inbox.expanduser().resolve()
@@ -209,42 +219,36 @@ def main():
             legacy_db = args.legacy_db.expanduser().resolve() if args.legacy_db else None
             with workflow.watcher_lock(vault), (
                 nullcontext(None) if args.once
-                else workflow.WatchJobs(article_workers=article_workers, knowledge_workers=knowledge_workers)
+                else workflow.WatchJobs(article_workers=article_workers, knowledge_workers=knowledge_workers,
+                                        intake_batch_size=args.intake_batch_size)
             ) as jobs:
-                view_error = None
+                if not args.new_articles and legacy_db is None:
+                    workflow.check_intake_roots(vault, inbox)
+                    domain_index.initialize_if_empty(vault)
+                view_error = startup_clock = None
                 try:
-                    knowledge.refresh_on_startup(vault)
+                    startup_clock = knowledge.refresh_on_startup(vault)
                 except (OSError, ValueError, sqlite3.Error) as exc:
                     view_error = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
-                last = dashboard_state = None
+                home = WatchHome(vault)
+                last = None
                 while True:
                     data = workflow.cycle(vault, inbox, args.approvals,
                                           settle_seconds=args.settle_seconds,
                                           preserve_original=not args.interpret,
                                           new_articles=args.new_articles, legacy_db=legacy_db,
-                                          rename_generic=args.rename_generic, jobs=jobs,
+                                          rename_generic=args.rename_generic, jobs=jobs, startup_clock=startup_clock,
+                                          compact=args.summary,
                                           runtime_config=cycle_runtime,
                                           knowledge_mode=args.knowledge_mode,
                                           article_workers=article_workers,
                                           auto_rebind_device=args.auto_rebind_device)
                     if view_error:
                         data["knowledge_view_error"] = view_error
-                    active = frozenset(row["sha256"] for row in jobs.articles.values()) if jobs else frozenset()
-                    snapshot = (dict(data), active)
-                    if snapshot != dashboard_state:
-                        try:
-                            dashboard.refresh_canvas(
-                                vault,
-                                active=active,
-                                warning=data.get("warning"),
-                                circuit=data.get("circuit"),
-                                unsupported=data.get("unsupported") or (),
-                            )
-                        except (OSError, ValueError, sqlite3.Error) as exc:
-                            error = str(exc) if isinstance(exc, library.RequestError) else "local_io_failed"
-                            data["dashboard_error"] = error
-                        else:
-                            dashboard_state = snapshot
+                    home.update(data, jobs, compact=args.summary)
+                    if args.summary:
+                        from .progress import watch_summary
+                        data = watch_summary(data)
                     if args.once:
                         break
                     if data != last:
@@ -274,8 +278,15 @@ def main():
             from .dashboard import refresh_canvas
             data = refresh_canvas(vault)
         elif args.action == "status":
-            from .workflow import status as progress
-            data = progress(vault)
+            if not args.attention and (args.limit is not None or args.offset is not None):
+                raise library.RequestError("invalid_request")
+            if args.summary or args.attention:
+                from .progress import summary
+                data = summary(vault, attention=args.attention, limit=10 if args.limit is None else args.limit,
+                               offset=0 if args.offset is None else args.offset)
+            else:
+                from .workflow import status
+                data = status(vault)
         elif args.action == "retry":
             from .workflow import retry as requeue
             data = requeue(
@@ -297,7 +308,7 @@ def main():
             from .reconcile import adopt_candidate
             data = adopt_candidate(vault, args.batch, args.position)
         else:
-            data = library.read(vault, args.ref, args.revision)
+            data = library.read(vault, args.ref, args.revision, path=args.path)
         result = {**data, "version": 1, "ok": True}
     except KeyboardInterrupt:
         return 130

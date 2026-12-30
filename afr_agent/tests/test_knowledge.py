@@ -1,9 +1,13 @@
+from contextlib import closing
 import json
+import os
+import subprocess
+import sys
 import sqlite3
 import unittest
 from unittest.mock import patch
 
-from afr_agent import knowledge, questions
+from afr_agent import knowledge, questions, workflow
 from afr_agent.library import RequestError
 from afr_agent.tests import test_questions
 
@@ -42,6 +46,54 @@ class KnowledgeTests(unittest.TestCase):
             self.event(first, origin="甲公司", stage="审批", quote="甲公司审批机器人项目预算十亿元。"),
             self.event(second, origin="乙公司", stage="支付", quote="乙公司已支付机器人项目首期两亿元。")
         ]}]}
+
+    def test_date_repair_between_startup_and_first_tick_is_applied(self):
+        first, second = self.evidence()
+        result = knowledge.run(self.vault, [first, second], self.policy, lambda *_: self.proposal(first, second))
+        topic, = result["topic_ids"]
+        path = self.vault / knowledge.STATE / "ledger.json"
+        for run in range(3):
+            with workflow.WatchJobs() as jobs:
+                checked = knowledge.refresh_on_startup(self.vault)
+                changed = 1791907200000000000 + run
+                with closing(sqlite3.connect(self.vault / ".afr/intake.sqlite")) as db, db:
+                    db.execute("UPDATE source_times SET modified_ns=? WHERE sha=?", (changed, first))
+                output = workflow.cycle(self.vault, self.fixture.inbox, jobs=None if run == 1 else jobs,
+                                        startup_clock=None if run == 2 else checked, settle_seconds=0)
+                self.assertFalse(output["errors"])
+                events = knowledge._state(path)["topics"][topic]["events"]
+                self.assertEqual([e["source_modified_ns"] for e in events if e["sha256"] == first], [changed])
+
+    def test_restart_applies_offline_date_repairs_without_new_inbox_files(self):
+        first, second = self.evidence()
+        result = knowledge.run(self.vault, [first, second], self.policy, lambda *_: self.proposal(first, second))
+        topic, = result["topic_ids"]
+        path = self.vault / knowledge.STATE / "ledger.json"
+        database = self.vault / ".afr/intake.sqlite"
+        knowledge.refresh_on_startup(self.vault)
+        changed = 1791907200000000000
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("UPDATE source_times SET modified_ns=? WHERE sha=?", (changed, first))
+        # 用独立进程从原生入口重开。投放目录没有新稿，也不提供任何外发许可。
+        environment = {k: v for k, v in os.environ.items() if not k.startswith("AFR_")}
+        environment["AFR_SHARED_TAXONOMY_PATH"] = str(self.vault.parent / "synthetic-taxonomy.json")
+        environment["AFR_FINANCE_DATA_DIR"] = str(self.vault.parent / "synthetic-finance")
+        proc = subprocess.run(
+            [sys.executable, "-B", "-m", "afr_agent", "watch", "--once", "--settle-seconds", "0",
+             "--vault", self.vault, "--inbox", self.fixture.inbox],
+            capture_output=True, text=True, env=environment, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual(json.loads(proc.stdout)["collected"], 0)
+        events = knowledge._state(path)["topics"][topic]["events"]
+        self.assertEqual([e["source_modified_ns"] for e in events if e["sha256"] == first], [changed])
+        # 无关原件的离线补录只比对日期。下次重启连账本也不必再读。
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("INSERT INTO source_times VALUES(?,123)", ("f" * 64,))
+        with patch.object(knowledge, "_projections", side_effect=AssertionError):
+            knowledge.refresh_on_startup(self.vault)
+            with patch.object(knowledge, "_state", side_effect=AssertionError):
+                knowledge.refresh_on_startup(self.vault)
 
     def test_review_projects_stable_time_line_and_preserves_human_changes(self):
         first, second = self.evidence()

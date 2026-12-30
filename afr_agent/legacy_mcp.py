@@ -1,13 +1,13 @@
 """从归档清单与固定原文读取历史迁移资料。"""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import os
 from pathlib import PurePosixPath
 import re
 
 from . import locations
-from .intake import digest, private_json, source_bytes
+from .intake import _file_stamp, digest, private_json, source_bytes
 from .library import RequestError
 from .reading_canvas import PARAGRAPHS
 
@@ -28,7 +28,8 @@ class Article:
     parts: tuple[str, ...]
 
 
-def _fixed_note(vault, path):
+@contextmanager
+def _parent(vault, path):
     # 逐层从已打开的目录读，避免祖先目录被换成软链后越出库边界。
     with ExitStack() as stack:
         fd = os.open(vault, DIRECTORY)
@@ -36,6 +37,21 @@ def _fixed_note(vault, path):
         for name in path.parts[:-1]:
             fd = os.open(name, DIRECTORY, dir_fd=fd)
             stack.callback(os.close, fd)
+        yield fd
+
+
+def record_stamp(vault, entry):
+    """已读页复查身份，只看元数据，不读取之前页的正文。"""
+    path = entry[2]
+    try:
+        with _parent(vault, path) as fd:
+            return _file_stamp(os.stat(path.name, dir_fd=fd, follow_symlinks=False))
+    except OSError:
+        return None
+
+
+def _fixed_note(vault, path):
+    with _parent(vault, path) as fd:
         if os.stat(path.name, dir_fd=fd, follow_symlinks=False).st_nlink != 1:
             raise RequestError("invalid_path")
         return source_bytes(path.name, dir_fd=fd)
@@ -54,16 +70,30 @@ def _source_path(relative):
 
 def records(vault):
     """先核对身份与迁移关系。阅读台只需读取命中路径的固定原文。"""
+    return catalog(vault)[0]
+
+
+def manifest_stamp(vault):
+    try:
+        return _file_stamp((vault / MANIFEST).lstat())
+    except OSError:
+        return None
+
+
+def catalog(vault):
+    """无清单和清单损坏分开报告。出错时不返回无法核对的文件名和版本。"""
     manifest = vault / MANIFEST
     if manifest.parent.is_symlink():
-        return {}
+        return {}, "invalid_legacy_manifest"
     try:
         rows = private_json(manifest, 8 * 1024 * 1024)
         mapping = locations.load(vault)
-    except (OSError, ValueError, RequestError):
-        return {}
+    except FileNotFoundError:
+        return {}, None
+    except (OSError, ValueError, RecursionError):
+        return {}, "invalid_legacy_manifest"
     if not isinstance(rows, list):
-        return {}
+        return {}, "invalid_legacy_manifest"
 
     records = {}
     for row in rows:
@@ -86,7 +116,8 @@ def records(vault):
         if path is not None:
             name = path.as_posix()
             resolved[name] = None if name in resolved else (identifiers, row["title"], path)
-    return {name: entry for name, entry in resolved.items() if entry}
+    valid = {name: entry for name, entry in resolved.items() if entry}
+    return valid, "partial_legacy_manifest" if len(valid) < len(rows) else None
 
 
 def read_record(vault, entry):
@@ -108,7 +139,16 @@ def read_record(vault, entry):
     return Article(sha, title, path.as_posix(), parts)
 
 
+def iter_articles(vault, entries=None):
+    """只读取指定位置的固定原文。空页不能回退成全库。"""
+    if entries is None:
+        entries = records(vault).values()
+    for entry in entries:
+        article = read_record(vault, entry)
+        if article is not None:
+            yield article
+
+
 def load(vault):
     """只读访问清单中的固定版本，标识绑定证据字节并可跨归档移动。"""
-    return {article.sha: article for entry in records(vault).values()
-            if (article := read_record(vault, entry)) is not None}
+    return {article.sha: article for article in iter_articles(vault)}

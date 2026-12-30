@@ -13,7 +13,7 @@ import sys
 # 口径沿用发布器的账本命名和 Markdown 转义，其余检查直接读取产物。
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from afr_agent import anchor_views, article_argument_boards as article, knowledge, locations
+from afr_agent import anchor_views, article_argument_boards as article, knowledge, ledger_io, locations
 from afr_agent.vault_links import WIKI, Vault, normalized, refs, split_ref
 
 CARD = re.compile(r"(?m)^#{1,6} \[\[([^\[\]|\n]*(?:/篇内论述|\./篇内论述)[^\[\]|\n]*\.canvas)\|([^\]\n]+)\]\]")
@@ -94,7 +94,26 @@ def _anchor_knowledge_checks(vault, args, ledger, errors, counts):
 
     arg_dir_cache = {}
     linked_article_boards = set()
+    proof_boards = set()
     for tid, topic in topics.items():
+        proof_note = (anchor_views.OBSERVATION_NOTE if anchor_views.is_observation(topic)
+                      else anchor_views.topic_paths(tid, names)[0])
+        note_refs = None
+        for event in topic["events"]:
+            for proof in event.get("evidence_links", ()):
+                if note_refs is None:
+                    note_refs = (set(vault.document_refs(proof_note))
+                                 if (vault.root / proof_note).is_file() else set())
+                source = locations.resolve(proof["source_path"], mapping)
+                if source not in note_refs or not split_ref(source)[1].startswith("^e") or vault.check(proof_note, source):
+                    errors.append(f"母题笔记缺少佐证或转载的原文锚点：{tid} · {source}")
+                else:
+                    counts["linked_evidence_sources"] += 1
+                path = locations.resolve(proof.get("card_path") or source, mapping).partition("#")[0]
+                board = f"{PurePosixPath(path).parent}/文章白板.canvas"
+                if (vault.root / board).is_file():
+                    linked_article_boards.add(board)
+                    proof_boards.add(board)
         if anchor_views.is_observation(topic):
             obs_path = anchor_views.OBSERVATION_NOTE
             if not (vault.root / obs_path).is_file():
@@ -166,10 +185,14 @@ def _anchor_knowledge_checks(vault, args, ledger, errors, counts):
             note_anchor = f"{note_path}#^{ev_id}"
             if note_anchor not in card_refs:
                 errors.append(f"事件卡未回链母题笔记锚点：{label} · {note_anchor}")
+            for relation in ("佐证", "转载"):
+                items = [p for p in event.get("evidence_links", ()) if p.get("relation") == relation]
+                if items:
+                    target = locations.resolve(items[0]["source_path"], mapping) if len(items) == 1 else note_anchor
+                    if f"[[{target}|+{len(items)} 份{relation}]]" not in card_text:
+                        errors.append(f"事件卡{relation}数量或入口不符：{label}")
 
-    # 校验反向母题关联卡（仅核对未被手工保护的文件）
-    backlink_manifest_path = vault.root / anchor_views.BACKLINKS_MANIFEST
-    backlink_manifest = json.loads(backlink_manifest_path.read_bytes()) if backlink_manifest_path.is_file() else {}
+    # 反向卡允许手改。存在性不能依赖发布器是否曾经记住这张白板。
     for ab_rel in sorted(linked_article_boards):
         try:
             ab_data = vault.canvas(ab_rel)
@@ -178,12 +201,14 @@ def _anchor_knowledge_checks(vault, args, ledger, errors, counts):
         has_backlink = any(n.get("id") == anchor_views.BACKLINKS_NODE_ID for n in ab_data.get("nodes", []))
         if has_backlink:
             counts["article_boards_with_backlinks"] += 1
-        elif ab_rel in backlink_manifest:
+            if ab_rel in proof_boards:
+                counts["evidence_boards_with_backlinks"] += 1
+        else:
             errors.append(f"文章白板反向母题卡缺失：{ab_rel}")
 
 
 def knowledge_checks(vault, args, errors, counts):
-    ledger = json.loads((vault.root / knowledge.STATE / "ledger.json").read_bytes())
+    ledger = ledger_io.read(vault.root / knowledge.STATE / "ledger.json")
     if "pending_consolidation" in ledger:
         errors.append("知识归并尚未完成，请先核对受保护文件并用原方案续跑")
     if anchor_views.is_anchor_mode(ledger):
@@ -391,6 +416,8 @@ def main():
         vault.aliases += (baseline.root,)
     errors = []
     counts = Counter()
+    for pending in sorted(vault.interrupted_writes):
+        errors.append(f"发现未完成写入，可能含手改内容，请停写并逐一核对临时文件：{pending}")
     old_entry_checks(vault, errors)
     for title, check in (("知识总结", lambda: knowledge_checks(vault, args, errors, counts)),
                          ("文章白板", lambda: article_checks(vault, baseline, errors, counts))):

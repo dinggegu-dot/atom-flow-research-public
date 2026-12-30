@@ -117,12 +117,16 @@ class P0ReliabilityTests(unittest.TestCase):
             policy.chmod(0o600)
             with workflow.database(vault) as db:
                 db.execute("INSERT INTO workflow(sha256,folder,admitted) VALUES (?,'ignored',1)", (sha,))
+                # 明确放一项到期的知识任务；没有待办时不应消耗后台线程。
+                db.execute("INSERT INTO knowledge_batches(scope,state,result) VALUES ('test','pending','{}')")
 
             with workflow.WatchJobs() as jobs, \
                     patch.object(workflow, "process_article", side_effect=KeyError("bad_parser_field")), \
                     patch.object(workflow, "_knowledge_worker", side_effect=RuntimeError("db_busy_boom")):
                 workflow.cycle(vault, inbox, policy, jobs=jobs, settle_seconds=0)
-                jobs.wait(2)
+                # 两个线程都退出后再收集回执，避免依赖哪一个先完成。
+                for future in [*jobs.articles, jobs._knowledge]:
+                    self.assertIsNotNone(future.exception(timeout=2))
                 state = workflow.cycle(vault, inbox, policy, jobs=jobs, settle_seconds=0)
                 self.assertEqual(state["articles"][0]["error"], "local_io_failed")
                 self.assertTrue(any(item["file"] == "knowledge_summary" for item in state["errors"]))

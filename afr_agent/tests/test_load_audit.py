@@ -58,6 +58,30 @@ class OutputRecoveryTests(unittest.TestCase):
                 workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
                 self.assertEqual(writer.execute("SELECT count(*) FROM output_dirty").fetchone()[0], 0)
 
+    def test_incomplete_projection_source_does_not_interrupt_intake_or_rewrite_ledger(self):
+        path = self.vault / knowledge.STATE / "ledger.json"
+        before = path.read_bytes()
+        (self.inbox / "增量.md").write_text("精简旧记录不应打断其余材料收录。")
+        with workflow.WatchJobs() as jobs:
+            result = workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
+            self.assertEqual(result["collected"], 1)
+            self.assertIn("invalid_knowledge_state", {item["error"] for item in result["errors"]})
+            self.assertEqual(path.read_bytes(), before)
+            workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
+            with patch.object(knowledge, "refresh_views", side_effect=AssertionError):
+                cached = workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
+            self.assertIn("invalid_knowledge_state", {item["error"] for item in cached["errors"]})
+            # 隔离的合成夹具恢复成可用空账本后，下一轮即应解除这一错误。
+            replacement = path.with_name("empty.json")
+            empty = knowledge._state(replacement)
+            with self.assertRaisesRegex(knowledge.RequestError, "user_edit_conflict"):
+                knowledge._save(path, empty)
+            self.assertEqual(path.read_bytes(), before)
+            knowledge._save(replacement, empty)
+            replacement.replace(path)
+            repaired = workflow.cycle(self.vault, self.inbox, jobs=jobs, settle_seconds=0)
+            self.assertNotIn("invalid_knowledge_state", {item["error"] for item in repaired["errors"]})
+
     def test_source_outbox_read_error_preserves_pending_work(self):
         source = self.vault / fast_index.OUTBOX_PATH
         real_connect = storage.connect

@@ -2,7 +2,7 @@ import json
 import unittest
 from unittest.mock import patch
 
-from afr_agent import dashboard, knowledge, semantic, workflow
+from afr_agent import anchor_views, curator, dashboard, knowledge, semantic, workflow
 from afr_agent.library import RequestError
 from afr_agent.tests import test_questions
 
@@ -46,6 +46,62 @@ class KnowledgeRelationTests(unittest.TestCase):
     def topic(self, identifier):
         return knowledge._state(self.vault / knowledge.STATE / "ledger.json")["topics"][identifier]
 
+    def test_proof_only_articles_have_bidirectional_navigation_and_hand_edit_protection(self):
+        from collections import Counter
+        from types import SimpleNamespace
+        from scripts import check_vault_release as gate
+
+        ledger = self.vault / knowledge.STATE / "ledger.json"
+        state = knowledge._state(ledger)
+        state["view_mode"] = anchor_views.VIEW_MODE
+        ledger.parent.mkdir(parents=True, exist_ok=True)
+        knowledge._save(ledger, state)
+        original = self.article("甲公司披露机器人项目预算获批十亿元。", "甲公司")
+        published = self.update([original])
+        tid, = published["topic_ids"]
+        eid, = published["event_ids"]
+        repost = self.article("周报转述甲公司披露机器人项目获批十亿元。", "甲公司",
+                              independence="转载", relation="转载", related=eid)
+        support = self.article("乙投研查阅公开备案，独立核对了机器人项目十亿元额度。", "乙投研",
+                               relation="佐证", related=eid)
+        result = self.update([repost, support], topic=tid, previous=[original["sha256"]])
+        self.assertEqual((result["added_events"], result["added_evidence_links"]), (0, 2))
+        topics = knowledge._state(ledger)["topics"]
+        note, board = anchor_views.topic_paths(tid, anchor_views.topic_path_map(topics, knowledge_mod=knowledge))
+        event, = topics[tid]["events"]
+        cards = json.loads((self.vault / board).read_bytes())["nodes"]
+        text, = [card["text"] for card in cards if card["id"] == eid]
+        self.assertNotIn("+2 份佐证", text)
+        for proof in event["evidence_links"]:
+            relation = proof["relation"]
+            self.assertIn(f"[[{proof['source_path']}|+1 份{relation}]]", text)
+            page = (self.vault / proof["source_path"].split("#")[0]).parent / "文章白板.canvas"
+            data = json.loads(page.read_bytes())
+            node, = (n for n in data["nodes"] if n["id"] == anchor_views.BACKLINKS_NODE_ID)
+            self.assertIn(f"[[{note}#^{eid}|关联判断]]", node["text"])
+            self.assertIn("独立佐证" if relation == "佐证" else "转载来源", node["text"])
+            self.assertNotIn("0 条", node["text"])
+
+        def check():
+            errors, counts = [], Counter()
+            args = SimpleNamespace(expected_topics=1, expected_events=1)
+            gate.knowledge_checks(gate.Vault(self.vault), args, errors, counts)
+            return errors, counts
+
+        errors, counts = check()
+        self.assertFalse(errors)
+        self.assertEqual(counts["evidence_boards_with_backlinks"], 2)
+        node["text"] += "\n\n这里是读者手写补充。"
+        manual = json.dumps(data, ensure_ascii=False).encode()
+        page.write_bytes(manual)
+        self.assertIn(page.relative_to(self.vault).as_posix(),
+                      knowledge.refresh_views(self.vault, selected={tid}, force=True))
+        self.assertEqual(page.read_bytes(), manual)
+        data["nodes"].remove(node)
+        page.write_text(json.dumps(data, ensure_ascii=False))
+        (self.vault / anchor_views.BACKLINKS_MANIFEST).write_text("{}")
+        self.assertTrue(any("反向母题卡缺失" in message for message in check()[0]))
+
     def test_repost_and_support_are_linked_without_replacing_the_claim_or_summary(self):
         original = self.article("甲公司披露机器人项目预算获批十亿元。", "甲公司")
         result = self.update([original], overview="追踪甲公司项目预算。", change_summary="原始审批。")
@@ -82,6 +138,53 @@ class KnowledgeRelationTests(unittest.TestCase):
         self.assertEqual(replay["evidence_links"], result["evidence_links"])
         self.assertEqual(self.topic(topic), after)
 
+    def test_partial_scope_keeps_topic_identity_local_in_batch_and_curator(self):
+        secret = "合成保密甲线"
+        first = self.article("甲公司机器人项目批准十亿元预算。", "甲公司")
+        withheld = self.article(f"{secret}机器人项目由乙公司报价。", f"乙公司{secret}")
+        initial = self.update([first, withheld], dimension="技术投入" + secret, overview=secret)
+        tid, = initial["topic_ids"]
+        third = self.article("丙公司核对机器人项目投入，首批合同已签署。", "丙公司", stage="签约")
+        fourth = self.article("丁公司独立核对机器人项目十亿元的预算批文。", "丁公司",
+                              relation="佐证", related=initial["event_ids"][0])
+        allowed = [first["sha256"], third["sha256"], fourth["sha256"]]
+        self.policy.write_text(json.dumps({"destination": "OpenAI Codex", "sha256": allowed}))
+        calls = []
+
+        def inspect(payload):
+            calls.append(1)
+            rendered = json.dumps(payload, ensure_ascii=False)
+            self.assertNotIn(secret, rendered)
+            self.assertNotIn(withheld["sha256"], rendered)
+            if "existing_topics" in payload:
+                existing, = payload["existing_topics"]
+                self.assertTrue(existing["partial_scope"])
+                self.assertEqual((existing["object"], existing["dimension"]), ("", ""))
+                original, = existing["recent_events"]
+                self.assertEqual(original["claim"], first["quote"])
+
+        result = self.update([third], topic=tid, previous=[first["sha256"]],
+                             inspect=inspect, overview="片面补充不应覆盖")
+        self.assertEqual((result["added_events"], result["deferred_topics"]), (1, 0))
+
+        def reply(_instructions, payload, schema):
+            inspect(payload)
+            if schema == curator.CURATOR_TURN_SCHEMA:
+                link = {**fourth, "card_id": fourth["topic_id"]}
+                return {"action": "commit", "tool_calls": [], "updates": [
+                    {"topic_id": tid, "object": "机器人项目", "dimension": "预算复核",
+                     "category": "robot-investment", "links": [link]}]}
+            self.assertNotIn("draft_validation_issues", payload)
+            return {"approved_topic_numbers": [1], "dropped_topic_numbers": [],
+                    "patched_topics": [], "added_topics": []}
+
+        result = curator.run(self.vault, [fourth["sha256"]], self.policy, reply)
+        self.assertEqual((result["added_evidence_links"], result["deferred_topics"]), (1, 0))
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(self.topic(tid)["dimension"], "技术投入" + secret)
+        self.assertEqual(self.topic(tid)["overview"], secret)
+        self.assertEqual(len(self.topic(tid)["events"]), 3)
+
     def test_same_supporting_origin_counts_once_and_digest_only_exposes_approved_links(self):
         original = self.article("甲公司机器人项目批准十亿元预算。", "甲公司")
         result = self.update([original])
@@ -105,6 +208,27 @@ class KnowledgeRelationTests(unittest.TestCase):
         result = self.update([third], topic=topic, previous=[original["sha256"], first["sha256"]],
                              inspect=check_digest)
         self.assertEqual((result["added_events"], result["added_evidence_links"]), (0, 1))
+
+    def test_forecast_and_conflicting_dates_cannot_prove_a_completed_milestone(self):
+        first = self.article("甲厂一号线2026年6月已经量产。", "甲厂", stage="量产", date="2026-06")
+        result = self.update([first])
+        tid, = result["topic_ids"]
+        old, = result["event_ids"]
+        for claim, kind in (("独立调研组预计甲厂一号线2026年8月方可量产。", "预期"),
+                            ("独立调研组查证甲厂一号线2026年8月首次量产。", "事实"),
+                            ("独立调研组预计甲厂一号线今年方可量产。", "预期")):
+            proof = self.article(claim, "独立调研组", stage="量产", kind=kind, relation="佐证", related=old)
+            update = self.update([proof], topic=tid, previous=[first["sha256"]])
+            self.assertEqual((update["added_evidence_links"], update["deferred_topics"]), (0, 1))
+            self.assertEqual(update["deferred_reasons"][0]["reason"], "conflicting_milestone_evidence")
+        confirm = self.article("乙于2026年8月复查生产记录，确认甲厂一号线2026年6月12日已量产。", "乙",
+                               stage="量产", relation="佐证", related=old)
+        update = self.update([confirm], topic=tid, previous=[first["sha256"]])
+        self.assertEqual(update["added_evidence_links"], 1)
+        dispute = self.article("丙预计甲厂一号线2026年8月才量产。", "丙", stage="量产",
+                               kind="预期", relation="分歧", related=old)
+        update = self.update([dispute], topic=tid, previous=[first["sha256"]])
+        self.assertEqual((update["added_events"], update["deferred_topics"]), (1, 0))
 
     def test_batch_refs_stage_disagreement_and_explicit_correction_preserve_history(self):
         original = self.article("甲公司机器人项目预算获批十亿元。", "甲公司", ref="r-original")

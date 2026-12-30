@@ -5,6 +5,7 @@ import json
 import re
 
 from . import fast_index, knowledge
+from .knowledge_access import quote_only
 from .reading_store import ID, INDEX, SHA, batches, encode, placeholders, reader, require, signed_articles, tables
 
 
@@ -78,16 +79,6 @@ def searchable(data):
     return " ".join(str(data.get(k) or "") for k in (
         "headline", "article_title", "origin", "claim", "quote", "context", "estimate", "to_verify", "steps",
         "stage", "extension_label", "relation"))
-
-
-
-def quote_only(event):
-    """来源范围不完整时，只保留已经逐字校验的原文摘引与定位信息。"""
-    fields = ("id", "sha256", "topic_id", "evidence_number", "date", "source_date", "source_path",
-              "article_title", "viewpoint_id", "kind", "stage", "relation", "related_event", "supersedes")
-    data = {k: event[k] for k in fields if k in event}
-    quote = event.get("quote", "")
-    return dict(data, quote=quote, claim=quote, headline=quote, origin="")
 
 
 def _previous(db, ev, tid, fallback):

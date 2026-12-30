@@ -390,6 +390,37 @@ class Books(unittest.TestCase):
             link.unlink()
             self.assertEqual(other.read_bytes(), b"unchanged")
 
+    def test_vanishing_sidecar_is_rechecked_without_trusting_replacement(self):
+        main = self.vault / BOOKS
+        main.parent.mkdir()
+        with closing(storage.connect(main)) as db:
+            db.execute("CREATE TABLE sample(id INTEGER)")
+        wal = Path(str(main) + "-wal")
+        wal.touch()
+        values = list(wal.lstat())
+        values[3] = 0  # macOS 上刚被 SQLite unlink 的目录项。
+        wal.unlink()
+        normal = Path.lstat
+        for replace in (False, True):
+            checked = []
+
+            def changing(path):
+                if path == wal and not checked:
+                    checked.append(True)
+                    if replace:
+                        wal.symlink_to(main)
+                    return os.stat_result(values)
+                return normal(path)
+
+            with patch.object(Path, "lstat", new=changing):
+                if replace:
+                    with self.assertRaisesRegex(RequestError, "invalid_path"), reader(self.vault, BOOKS):
+                        self.fail("第二次检查不得放过新出现的链接")
+                else:
+                    with reader(self.vault, BOOKS) as db:
+                        self.assertEqual(db.execute("SELECT count(*) FROM sample").fetchone()[0], 0)
+                self.assertEqual(checked, [True])
+
     def test_empty_wal_cannot_create_shm_and_live_wal_returns_committed_rows(self):
         feedback = self.vault / fast_index.FEEDBACK_DB_PATH
         feedback.parent.mkdir()

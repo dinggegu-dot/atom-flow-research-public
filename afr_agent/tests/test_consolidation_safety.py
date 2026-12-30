@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import patch
 
 from afr_agent import consolidate, knowledge
+from afr_agent.library import RequestError
 from afr_agent.tests import test_knowledge
 
 
@@ -28,6 +29,24 @@ class ConsolidationSafetyTests(unittest.TestCase):
         }]}
         self.target = self.vault / knowledge.ROOT / knowledge.CATEGORIES[topic["category"]] / (title + ".md")
 
+    def test_external_ledger_replacement_after_planning_stops_before_publication(self):
+        prepare = consolidate._prepare_consolidation
+        external = knowledge._json_bytes({**self.state, "external": "新增状态"})
+
+        def replace_after_planning(*args):
+            ready = prepare(*args)
+            incoming = self.vault / "外部账本"
+            incoming.write_bytes(external)
+            incoming.replace(self.ledger)
+            return ready
+
+        with patch.object(consolidate, "_prepare_consolidation", side_effect=replace_after_planning):
+            with self.assertRaisesRegex(RequestError, "user_edit_conflict"):
+                self.migrate()
+        self.assertEqual(self.ledger.read_bytes(), external)
+        self.assertFalse(self.target.exists())
+        self.assertTrue(self.note.is_file())
+
     def migrate(self):
         return consolidate.run(self.vault, self.plan, rebuild_outputs=False, refresh_home=False)
 
@@ -39,6 +58,26 @@ class ConsolidationSafetyTests(unittest.TestCase):
         self.assertEqual(result["removed_old_files"], 0)
         self.assertEqual(self.ledger.read_bytes(), saved)
         self.assertEqual(before, {p: p.read_bytes() for p in (self.vault / knowledge.ROOT).rglob("*") if p.is_file()})
+
+    def test_historical_collision_stops_before_saving_a_plan_or_touching_notes(self):
+        topic, = self.state["topics"].values()
+        seed = topic["events"][0]
+        topic["events"] = [{**seed, "claim": f"产量同比{sign}8%"} for sign in ("+", "-")]
+        knowledge._save(self.ledger, self.state)
+        self.note.write_bytes(self.note.read_bytes() + "手写补充，待复核方向。".encode())
+        before = {p: p.read_bytes() for p in (self.ledger, self.note, self.board)}
+        with self.assertRaisesRegex(knowledge.RequestError, "conflicting_event_identity"):
+            self.migrate()
+        self.assertEqual(before, {p: p.read_bytes() for p in before})
+        self.assertFalse(self.target.exists())
+
+    def test_legacy_support_preserves_missing_fields_without_inventing_a_pointer(self):
+        topic, = self.state["topics"].values()
+        seed = topic["events"][0]
+        old = {"quote": "甲组"}
+        events = [{**seed, "evidence_links": [old]}, {**seed, "evidence_links": [old, {"quote": "乙组"}]}]
+        merged, = consolidate._dedupe_events(events)
+        self.assertEqual(merged["evidence_links"], [old, {"quote": "乙组"}])
 
     def test_valid_canvas_edits_block_the_whole_move_with_links_in_place(self):
         canvas = json.loads(self.board.read_bytes())

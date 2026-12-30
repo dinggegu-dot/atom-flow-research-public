@@ -42,7 +42,12 @@ def local_path(vault, name):
     # SQLite 会自己打开相邻文件。不能只检查主库的符号链接。
     for suffix in ("", "-wal", "-shm", "-journal"):
         try:
-            st = Path(str(path) + suffix).lstat()
+            sidecar = Path(str(path) + suffix)
+            st = sidecar.lstat()
+            if suffix and stat.S_ISREG(st.st_mode) and st.st_nlink == 0:
+                # 最后一个写连接正好关闭时，macOS 可返回刚被移除的 WAL 的元数据。
+                # 重新检查目录项，不能把其后替换进来的符号链接或硬链接视为合法。
+                st = sidecar.lstat()
         except FileNotFoundError:
             continue
         require(stat.S_ISREG(st.st_mode) and st.st_nlink == 1, "invalid_path")
@@ -69,7 +74,9 @@ def open_snapshot(path):
     # 即便 mode=ro，遇到空 WAL 的 SQLite 也可能创建 -shm。孤立的非空 WAL 不能
     # 直接忽略，否则会返回旧页。让写入方先完成检查点或提供完整的一致性快照。
     wal = size("-wal")
-    require(not wal or size("-shm"), "incomplete_wal_snapshot")
+    if wal and not size("-shm"):
+        wal = size("-wal")
+        require(not wal or size("-shm"), "incomplete_wal_snapshot")
     immutable = not (wal or size("-journal"))
     db = storage.connect(path, readonly=True, immutable=immutable)
     try:
