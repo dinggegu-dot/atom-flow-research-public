@@ -22,7 +22,7 @@ class ReadingIntegrity(unittest.TestCase):
         return column_views.evidence(self.vault, [f"a-{self.sha}-{n}" for n in numbers])["items"]
 
     def test_changed_anchor_never_links_to_unverified_text(self):
-        for body in (self.raw.replace("^e3", ""), self.raw + "\n^e3\n",
+        for body in (self.raw.replace("^e3", ""), self.raw + "\n^e3\n", self.raw + "\n另一段 ^e3\n",
                      self.raw.replace("18台", "19台"), self.raw.replace("第 3 段", "第 4 段")):
             self.path.write_text(body)
             item, following = self.page(3, 5)
