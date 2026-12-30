@@ -1,5 +1,4 @@
 """持续监听遇到投放挂载变化时，从命令入口核对停顿和恢复。"""
-from concurrent.futures import Future
 from contextlib import redirect_stdout
 import io
 import json
@@ -85,11 +84,3 @@ class WatchInboxRecoveryTest(unittest.TestCase):
                 exit_code, rows = self.watch(*options)
                 self.assertEqual(exit_code, 2)
                 self.assertEqual(rows, [{"version": 1, "ok": False, "error": "invalid_path"}])
-
-    def test_running_single_knowledge_worker_keeps_polling_for_new_intake(self):
-        with workflow.WatchJobs(knowledge_workers=1) as jobs:
-            jobs._knowledge = Future()
-            with patch.object(workflow, "wait") as wait:
-                jobs.wait(3600)
-            self.assertEqual(wait.call_args.args[0], [jobs._knowledge])
-            self.assertEqual(wait.call_args.kwargs["timeout"], 3)

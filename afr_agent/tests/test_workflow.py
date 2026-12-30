@@ -15,6 +15,15 @@ from afr_agent.presentation import CHAPTER_READING_MARKER
 
 
 class WorkflowTests(unittest.TestCase):
+    def test_running_single_knowledge_worker_keeps_polling_for_new_intake(self):
+        from concurrent.futures import Future
+        with workflow.WatchJobs(knowledge_workers=1) as jobs:
+            jobs._knowledge = Future()
+            with patch.object(workflow, "wait") as wait:
+                jobs.wait(3600)
+            self.assertEqual(wait.call_args.args[0], [jobs._knowledge])
+            self.assertEqual(wait.call_args.kwargs["timeout"], 3)
+
     def test_watch_indexes_fast_article_and_resumes_due_retry_while_long_article_runs(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)
