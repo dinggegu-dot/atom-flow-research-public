@@ -4,10 +4,12 @@ from collections import defaultdict
 import fcntl
 import os
 import stat
+import tempfile
 from pathlib import Path
 
 from . import anchor_views, dashboard, fast_index, knowledge, legacy_mcp, semantic, storage, vault_links
-from .intake import _rename_exclusive, digest, inside, source_bytes
+from .intake import digest, inside, source_bytes
+from .native_files import rename_exclusive as _rename_exclusive
 from .library import RequestError
 
 
@@ -276,7 +278,7 @@ def _retiring_name(rel, expected):
     return ".afr-retiring-" + digest((rel + "\n" + expected).encode())
 
 
-def _retire(target, rel, expected, *, recover=False):
+def _retire(target, rel, expected, *, recover=False, destination=None):
     """只清理实际移出的旧件。核验失败时不覆盖原路径上的新保存版本。"""
     name, staged = target.name, _retiring_name(rel, expected)
     directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -298,7 +300,13 @@ def _retire(target, rel, expected, *, recover=False):
             try:
                 os.stat(name, dir_fd=directory, follow_symlinks=False)
             except FileNotFoundError:
-                os.unlink(staged, dir_fd=directory)
+                # 保留原 inode。编辑器晚到的写入也落到库外旧件，不能用复制后删除代替。
+                destination.mkdir(parents=True, exist_ok=True, mode=0o700)
+                archive = os.open(destination, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    _rename_exclusive(staged, name, directory, destination_fd=archive)
+                finally:
+                    os.close(archive)
                 return
             raise RequestError("user_edit_conflict")
         except BaseException:
@@ -312,7 +320,7 @@ def _retire(target, rel, expected, *, recover=False):
         os.close(directory)
 
 
-def _cleanup_old_projections(vault: Path, old_projections: dict, state: dict):
+def _cleanup_old_projections(vault: Path, old_projections: dict, state: dict, *, recovery=None):
     """仅清理已交接且与预检时逐字节一致的旧文件。先全批复核，移除前再次检查。"""
     root = inside(vault, knowledge.ROOT)
     targets, skipped = {}, []
@@ -339,16 +347,25 @@ def _cleanup_old_projections(vault: Path, old_projections: dict, state: dict):
             continue
         except (OSError, RequestError):
             skipped.append(rel)
-    if skipped:
+    if skipped or not targets:
         return 0, skipped
 
+    # 临时换名只用于捕获并发保存。已交接的原件永久留在库外，不在库内生成备份。
+    if vault == vault.parent:
+        return 0, list(targets)
+    try:
+        retired = Path(tempfile.mkdtemp(prefix=".afr-retired-", dir=vault.parent))
+    except OSError:
+        return 0, list(targets)
+    if recovery is not None:
+        recovery["retired_directory"] = str(retired)
     removed = 0
     for rel, target in targets.items():
         try:
             if digest(source_bytes(_projection_path(vault, rel))) != old_projections[rel]:
                 skipped.append(rel)
                 continue
-            _retire(target, rel, old_projections[rel])
+            _retire(target, rel, old_projections[rel], destination=retired / Path(rel).parent)
             removed += 1
         except (OSError, RequestError):
             skipped.append(rel)
@@ -631,9 +648,10 @@ def run(vault: Path, plan: dict, *, rebuild_outputs: bool = True, refresh_home: 
                 conflicts.append(rel)
         if conflicts:
             return _protected(before, state, conflicts)
-        removed_files, skipped_files = _cleanup_old_projections(vault, ready, state)
+        recovery = {}
+        removed_files, skipped_files = _cleanup_old_projections(vault, ready, state, recovery=recovery)
         if skipped_files:
-            return _protected(before, state, skipped_files, removed_files)
+            return {**_protected(before, state, skipped_files, removed_files), **recovery}
         restored_notes = sum(len(entries) for entries in pending["transfers"].values())
         del state["pending_consolidation"]
         knowledge._save(ledger_path, state)
@@ -660,6 +678,7 @@ def run(vault: Path, plan: dict, *, rebuild_outputs: bool = True, refresh_home: 
     total_events = sum(len(t.get("events", ())) for t in new_topics.values())
     return {
         "state": "consolidated",
+        **recovery,
         "before_topics": before,
         "after_topics": len(new_topics),
         "anchor_topics": anchor_count,

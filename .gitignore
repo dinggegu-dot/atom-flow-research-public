@@ -70,6 +70,8 @@ build/
 
 # Reader state, private imports and recovery files stay outside Git.
 .afr/
+.afr-retired-*/
+.afr-retiring-*
 columns_content/
 markdown_exports/
 workbench_bundle.json

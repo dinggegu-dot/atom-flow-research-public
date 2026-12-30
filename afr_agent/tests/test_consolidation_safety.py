@@ -74,6 +74,33 @@ class ConsolidationSafetyTests(unittest.TestCase):
         self.assertEqual(report, (0, [rel]))
         self.assertEqual(self.board.read_bytes(), after)
 
+    def test_open_editor_can_still_save_to_retired_file_after_migration(self):
+        from pathlib import Path
+        import os
+        import stat
+        rel = self.note.relative_to(self.vault)
+        with self.note.open("ab") as editor:
+            report = self.migrate()
+            recovery = Path(report["retired_directory"])
+            self.assertEqual(recovery.parent, self.vault.parent.resolve())
+            self.assertEqual(stat.S_IMODE(recovery.stat().st_mode), 0o700)
+            self.assertFalse(self.note.exists())
+            saved = "归并之后，原来的编辑器仍能保存。".encode()
+            editor.write(saved)
+            editor.flush()
+            os.fsync(editor.fileno())
+            self.assertEqual(os.fstat(editor.fileno()).st_ino, (recovery / rel).stat().st_ino)
+        self.assertTrue((recovery / rel).read_bytes().endswith(saved))
+        self.assertNotIn(saved, self.target.read_bytes())
+
+    def test_unwritable_recovery_parent_keeps_original_entries(self):
+        before = self.board.read_bytes()
+        rel = self.board.relative_to(self.vault).as_posix()
+        with patch.object(consolidate.tempfile, "mkdtemp", side_effect=PermissionError):
+            result = consolidate._cleanup_old_projections(self.vault, {rel: knowledge.digest(before)}, {"projections": {}})
+        self.assertEqual(result, (0, [rel]))
+        self.assertEqual(self.board.read_bytes(), before)
+
     def test_retire_interrupt_and_simultaneous_save_keep_both_versions(self):
         rel = self.board.relative_to(self.vault).as_posix()
         raw = self.board.read_bytes()
