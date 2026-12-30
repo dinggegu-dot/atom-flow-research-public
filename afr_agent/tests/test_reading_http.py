@@ -57,6 +57,22 @@ class Desk(unittest.TestCase):
         self.assertEqual(status, 200, raw[:150])
         return json.loads(raw)
 
+    def test_note_update_needs_original_revision_and_only_one_writer_wins(self):
+        saved = self.api("notes", {"title": "按原件核对"})
+        nid = saved["note_id"]
+        for data in ({"note_id": nid, "title": "缺失版本"}, {"note_id": nid, "status": "archived"}):
+            status, raw, _ = self.request("/api/notes", data)
+            self.assertEqual((status, json.loads(raw)["error"]), (409, "note_changed"))
+        def update(text):
+            return self.request("/api/notes", {"note_id": nid, "updated_at": saved["updated_at"], "body": text})
+        with ThreadPoolExecutor(2) as pool:
+            replies = list(pool.map(update, ("手记甲", "手记乙")))
+        self.assertEqual(sorted(r[0] for r in replies), [200, 409])
+        winner, = [json.loads(body) for status, body, _ in replies if status == 200]
+        self.assertEqual(self.api("notes")["items"], [winner])
+        self.assertNotEqual(winner["updated_at"], saved["updated_at"])
+        self.assertEqual(self.request("/api/notes", {"note_id": "", "title": "漏填标识"})[0], 400)
+
     def seed(self, count=1):
         evs = [event(i) for i in range(1, 1 + count)]
         ledger(self.vault, {"k-1": topic(*evs)})

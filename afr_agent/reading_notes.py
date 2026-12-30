@@ -51,7 +51,7 @@ def notes(vault, *, versions=None, offset=0, limit=40, clause=None):
         if "notes" not in tables(db):
             return {"items": [], "next": None}
         items = [_public(row) for row in db.execute(f"""SELECT {_FIELDS} FROM notes
-                 WHERE (? IS NULL OR target_clause_id=?) ORDER BY status DESC,updated_at DESC LIMIT ? OFFSET ?""",
+                 WHERE (? IS NULL OR target_clause_id=?) ORDER BY status DESC,updated_at DESC,note_id LIMIT ? OFFSET ?""",
                  (clause, clause, limit + 1, offset))]
         return {"items": items[:limit], "next": offset + limit if len(items) > limit else None}
 
@@ -59,13 +59,13 @@ def notes(vault, *, versions=None, offset=0, limit=40, clause=None):
 def save(vault, data, *, versions=None):
     require(isinstance(data, dict))
     _check_session(vault, versions)
-    stamp = datetime.now(timezone.utc).isoformat()
     with writer(vault, NOTES, schema) as db:
-        if data.get("note_id"):
+        stamp = datetime.now(timezone.utc).isoformat()
+        if "note_id" in data:
             require(isinstance(data["note_id"], str) and ID.fullmatch(data["note_id"]))
             row = db.execute(f"SELECT {_FIELDS} FROM notes WHERE note_id=?", (data["note_id"],)).fetchone()
             require(row, "not_found")
-            require("updated_at" not in data or data["updated_at"] == row["updated_at"], "note_changed")
+            require(data.get("updated_at") == row["updated_at"], "note_changed")
             old = _public(row)
             data = {**old, **data}
             require(data["kind"] == old["kind"] and data["target_clause_id"] == old["target_clause_id"])
