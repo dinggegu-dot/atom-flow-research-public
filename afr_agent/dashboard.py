@@ -644,7 +644,9 @@ def render(vault, db, active=(), warning=None, *, as_canvas=False, circuit=None,
         if not as_canvas or position >= len(articles) - 20:
             progress.append(_progress_line(vault, row, folder, name, status, moments.get("article_started"),
                                            only_local=only_local))
-    if warning:
+    if isinstance(warning, dict) and warning.get("code") == "inbox_unavailable":
+        label = "投放目录暂时不可用，已暂停收录。恢复后自动核对"
+    elif warning:
         label = "投放目录需要重新核对，当前只收录原文"
     elif isinstance(circuit, dict) and circuit.get("state") == "open":
         reason = ERRORS.get(circuit.get("reason"), "网络或模型服务波动")

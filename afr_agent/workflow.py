@@ -16,7 +16,7 @@ import time
 from . import article_queue, baseline, entities, intake, locations, reading_store, runtime, semantic, storage, watch_inventory
 from .watch_inventory import stamp as _stamp
 from .inbox_delta import IntakeWindow
-from .intake import (SUPPORTED, InboxChanged, check_inbox_identity, check_intake_roots,
+from .intake import (SUPPORTED, InboxChanged, InboxUnavailable, check_inbox_identity, check_intake_roots,
                      exclusive_json, inbox_files, inbox_identity, inside, library_originals,
                      private_json, scan)
 from .library import RequestError
@@ -771,7 +771,10 @@ def _bound_baseline(vault, inbox, approvals, *, auto_rebind_device=False, previo
             raise RequestError("invalid_approval_path")
     path = inside(vault, ".afr/automatic-baseline.json")
     snapshot = _historical(path, previous)
-    current = tuple(inbox_identity(inbox))
+    try:
+        current = tuple(inbox_identity(inbox))
+    except (FileNotFoundError, NotADirectoryError, PermissionError) as exc:
+        raise InboxUnavailable("invalid_path") from exc
     if snapshot.binding != current:
         # macOS 重启后设备号可能顺延；仅当路径和 inode 未变且显式启用自愈时更新。
         prior = snapshot.binding
@@ -934,6 +937,7 @@ class WatchJobs:
         self.idle = None
         self.inventory = None
         self.baseline = None
+        self.validated_intake_roots = None
         self._settle_at = None
         from .knowledge import SourceDateIndex
         self.dates = SourceDateIndex()
@@ -1135,7 +1139,7 @@ class WatchJobs:
         if self._knowledge is not None:
             futures.append(self._knowledge)
         futures.extend(self._knowledge_lanes)
-        if self.articles or self._knowledge_lanes or self._next_retry is not None:
+        if futures or self._next_retry is not None:
             seconds = min(seconds, 3)
         if len(self.articles) < self.article_workers and self._next_retry is not None:
             seconds = min(seconds, max(0, self._next_retry - time.time()))
@@ -1239,6 +1243,15 @@ def _next_work(db, jobs, approvals, runtime_config):
     return min(due, default=float("inf"))
 
 
+def _unavailable_inbox(vault, inbox, jobs, compact, exc):
+    if jobs is None or jobs.validated_intake_roots != (vault, inbox):
+        raise exc
+    # 投放目录可能在同步、挂载或移动时短暂不可用。恢复后从磁盘重核清单和授权。
+    jobs.inventory = jobs.baseline = jobs.idle = jobs._settle_at = None
+    return {"collected": 0, "settling": 0, "renamed": 0, "errors": [], "unsupported": [],
+            **status(vault, compact=compact), "warning": {"code": "inbox_unavailable", "mode": "local_intake_only"}}
+
+
 def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=False, new_articles=False,
           legacy_db=None, rename_generic=False, jobs=None, runtime_config=None, knowledge_mode="batch",
           article_workers=None, auto_rebind_device=False, startup_clock=None, compact=False):
@@ -1264,6 +1277,8 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             binding, historical = list(history.binding), history.versions
         except BaselineError as exc:
             warning = {"code": str(exc), "mode": "local_intake_only"}
+        except InboxUnavailable as exc:
+            return _unavailable_inbox(vault, inbox, jobs, compact, exc)
     if jobs is not None:
         jobs.baseline = history
     inventory = window = None
@@ -1300,9 +1315,13 @@ def cycle(vault, inbox, approvals=None, *, settle_seconds=2, preserve_original=F
             next_scan["dates_recorded"] = next_scan.get("dates_recorded", 0) + collected.get("dates_recorded", 0)
             collected = next_scan
         check_inbox_identity(inbox, binding)
+    except InboxUnavailable as exc:
+        return _unavailable_inbox(vault, inbox, jobs, compact, exc)
     except InboxChanged:
         return {"collected": 0, "settling": 0, "renamed": 0, "errors": [], "unsupported": [],
                 **status(vault, compact=compact), "warning": {"code": "inbox_changed", "mode": "local_intake_only"}}
+    if jobs is not None:
+        jobs.validated_intake_roots = (vault, inbox)
     result = {
         "collected": len(collected["added"]), "settling": collected["settling"], "renamed": collected["renamed"],
         "errors": collected["errors"], "unsupported": collected["unsupported"],

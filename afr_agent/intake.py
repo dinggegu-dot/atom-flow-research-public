@@ -413,8 +413,18 @@ def inbox_files(inbox, *, strict=False):
 
 
 def check_intake_roots(vault, inbox):
-    if not vault.is_dir() or not inbox.is_dir() or vault == inbox or vault in inbox.parents or inbox in vault.parents:
+    if not vault.is_dir() or vault == inbox or vault in inbox.parents or inbox in vault.parents:
         raise RequestError("invalid_path")
+    try:
+        available = inbox.is_dir()
+    except PermissionError as exc:
+        raise InboxUnavailable("invalid_path") from exc
+    if not available:
+        raise InboxUnavailable("invalid_path")
+
+
+class InboxUnavailable(RequestError):
+    pass
 
 
 class InboxChanged(RequestError):
@@ -445,6 +455,8 @@ def open_inbox(inbox, expected):
     except OSError as exc:
         if expected is not None:
             raise InboxChanged("inbox_changed") from exc
+        if isinstance(exc, (FileNotFoundError, NotADirectoryError, PermissionError)):
+            raise InboxUnavailable("invalid_path") from exc
         raise
     try:
         if expected is not None and inbox_identity(inbox, os.fstat(fd)) != expected:
