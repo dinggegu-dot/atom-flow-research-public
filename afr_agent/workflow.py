@@ -1060,7 +1060,7 @@ class WatchJobs:
         if self._knowledge is not None:
             futures.append(self._knowledge)
         futures.extend(self._knowledge_lanes)
-        if self.articles or self._knowledge_lanes or self._next_retry is not None:
+        if futures or self._next_retry is not None:
             seconds = min(seconds, 3)
         if len(self.articles) < self.article_workers and self._next_retry is not None:
             seconds = min(seconds, max(0, self._next_retry - time.time()))
