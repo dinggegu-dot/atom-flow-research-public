@@ -1162,15 +1162,17 @@ def _maybe_refresh_fast_outputs(vault, db, errors):
             row[0] for row in db.execute("SELECT sha256 FROM workflow WHERE phase='ready'")
             if isinstance(row[0], str) and len(row[0]) == 64
         )
-        if not ready_shas:
+        stamp_path = inside(vault, fast_index.OUTPUTS_STAMP_PATH)
+        # 空库无需初始化。曾经出箱的库撤下最后一篇后仍需清理派生记录。
+        if not ready_shas and not stamp_path.is_file() and not inside(vault, fast_index.CLAIMS_OUTBOX_PATH).is_file():
             return None
         ledger_sig = fast_index._stat_sig(inside(vault, f"{knowledge.STATE}/ledger.json"))
-        stamp_path = inside(vault, fast_index.OUTPUTS_STAMP_PATH)
         if stamp_path.is_file():
             try:
                 prev = json.loads(stamp_path.read_text(encoding="utf-8"))
                 database_sigs = fast_index.output_database_signatures(vault)
                 if (fast_index.OUTPUTS_STAMP_VERSION == prev.get("schema")
+                        and prev.get("article_scope_tracked") is True
                         and prev.get("index_schema") == fast_index.INDEX_SCHEMA_VERSION
                         and prev.get("signed_articles") == len(ready_shas)
                         and prev.get("signed_hash") == fast_index._version_hash(ready_shas)

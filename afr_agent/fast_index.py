@@ -1753,8 +1753,9 @@ def list_logic_signals(
 # AFR 4.0 四路脱敏出箱扩展：市场轮动出箱 (rotation_signals) & 可核验预测主张 (verifiable_claims)
 # ---------------------------------------------------------------------------
 
+_QUARTER_PATTERN = r"Q([1-4])|第?([一二三四1-4])季度"
 _TIME_HORIZON_RE = re.compile(
-    r"(20[2-3]\d)\s*年?\s*(?:Q([1-4])|第([一二三四1-4])季度|([上下])半年|年底|年末|底)?"
+    r"(20[2-3]\d)\s*年?\s*(?:" + _QUARTER_PATTERN + r"|([上下])半年|年底|年末|底)?"
     r"|(?<![\d年])(?:1[0-2]|0?[1-9])月(?:[12]\d|3[01]|0?[1-9])[日号]"
     r"|未来\s*(\d{1,2})\s*(个?月|周|年|季度)|([明后今]年)(?:Q([1-4])|([上下])半年|年底)?"
     r"|短期内|年内|本季度|下季度|下周|本周|下个月|下月|本月",
@@ -1853,7 +1854,7 @@ def _infer_date_from_title(title: str, fallback: str = "") -> str:
     s = rotation_genre.normalize_text(title)
     for pat in (
         r"(?<!\d)(20\d{2})[-/.](\d{1,2})[-/.](\d{1,2})(?!\d)",
-        r"(?<!\d)(20\d{2})年(\d{1,2})月(\d{1,2})[日号]?",
+        r"(?<!\d)(20\d{2})年(\d{1,2})月(\d{1,2})(?:[日号]|(?=$|[,。】)]|\s+(?!\s*[亿万千元吨片股台%])))",
     ):
         m4 = re.search(pat, s)
         if m4:
@@ -1878,15 +1879,18 @@ def _infer_date_from_title(title: str, fallback: str = "") -> str:
 
 def _resolve_article_published_date(title: str, ev_date: str, fallback_day: str = "") -> str:
     """严格区分文章发布日与观点中的未来验证路标日：绝不把未来日期写成 published_date。"""
-    today_iso = date.today().isoformat()
-    from_title = _infer_date_from_title(title or "", fallback="")
-    if from_title and from_title <= today_iso:
-        return from_title
-    if fallback_day and re.fullmatch(r"\d{4}-\d{2}-\d{2}", fallback_day) and fallback_day <= today_iso:
-        return fallback_day
-    if re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(ev_date or "")) and str(ev_date) <= today_iso:
-        return str(ev_date)
-    return from_title or fallback_day or today_iso
+    today = date.today()
+    for raw in (_infer_date_from_title(title or ""), fallback_day, ev_date):
+        if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", str(raw or "")):
+            continue
+        try:
+            candidate = date.fromisoformat(str(raw))
+        except ValueError:
+            continue
+        if candidate <= today:
+            return candidate.isoformat()
+    # 无有效日期时留空，避免同一篇材料每次重建都变成当天发布。
+    return ""
 
 
 def _infer_claim_due_date(text: str, pub_date: str, *, event_date: str = "") -> str:
@@ -1939,7 +1943,7 @@ def _infer_claim_due_date(text: str, pub_date: str, *, event_date: str = "") -> 
 
     q_map = {"1": "03-31", "2": "06-30", "3": "09-30", "4": "12-31", "一": "03-31", "二": "06-30", "三": "09-30", "四": "12-31"}
     q_cands: list[str] = []
-    for m_q in re.finditer(r"(20[2-3]\d)\s*年?\s*(?:Q([1-4])|第([一二三四1-4])季度)", norm, re.IGNORECASE):
+    for m_q in re.finditer(r"(20[2-3]\d)\s*年?\s*(?:" + _QUARTER_PATTERN + r")", norm, re.IGNORECASE):
         yr = int(m_q.group(1))
         q_raw = (m_q.group(2) or m_q.group(3) or "").upper()
         cand_s = f"{yr}-{q_map.get(q_raw, '12-31')}"
@@ -2011,12 +2015,22 @@ def _affected(conn, sql, changed):
 def _clear_affected(db, table, changed):
     if changed is not None:
         db.executemany(f"DELETE FROM {table} WHERE source_sha256=?", ((sha,) for sha in changed))
-    elif table != "rotation_signals":
+    elif table == "rotation_signals":
         # 轮动还可以来自对话直贴，不能清掉与本次刷新无关的独立来源。
+        db.execute("DELETE FROM rotation_signals WHERE source_sha256 <> ''")
+    else:
         db.execute(f"DELETE FROM {table}")
 
 
-def sync_rotation_signals(vault: Path, conn_index: sqlite3.Connection | None = None, *, changed=None) -> int:
+def _selected_articles(changed, versions):
+    # 清理范围包含已撤下的文章，重发范围只包含当前签发的文章。检索缓存仍可保留历史。
+    if versions is None:
+        return changed
+    return sorted(versions) if changed is None else [sha for sha in changed if sha in versions]
+
+
+def sync_rotation_signals(vault: Path, conn_index: sqlite3.Connection | None = None, *,
+                          changed=None, versions=None) -> int:
     """扫描已签发文章中的市场轮动体裁材料，幂等写入 `.afr/rotation-signals.sqlite`。"""
     vault = Path(vault).resolve()
     idx_path = inside(vault, INDEX_PATH)
@@ -2024,14 +2038,14 @@ def sync_rotation_signals(vault: Path, conn_index: sqlite3.Connection | None = N
         if not idx_path.is_file():
             return 0
         with contextlib.closing(storage.connect(idx_path, readonly=True)) as own:
-            return sync_rotation_signals(vault, own, changed=changed)
+            return sync_rotation_signals(vault, own, changed=changed, versions=versions)
 
     out_path = inside(vault, ROTATION_OUTBOX_PATH)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    admitted_dates = _workflow_admitted_dates(vault, changed)
-    emitted = 0
+    selected = _selected_articles(changed, versions)
+    admitted_dates = _workflow_admitted_dates(vault, selected)
     rows = _affected(conn_index, "SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0 AND state='reviewed'",
-                     changed).fetchall()
+                     selected).fetchall()
     with contextlib.closing(storage.connect(out_path, readonly=False)) as out_conn:
         _init_rotation_outbox_schema(out_conn)
         with out_conn:
@@ -2068,11 +2082,11 @@ def sync_rotation_signals(vault: Path, conn_index: sqlite3.Connection | None = N
                 except ValueError:
                     exp = ""
                 out_conn.execute(
-                    """INSERT OR REPLACE INTO rotation_signals
+                    """INSERT INTO rotation_signals
                        (signal_id, content_sha256, source_sha256, asof_date, speaker, title,
                         market_stance, stance_tone, position_bias, sectors_json, triggers_json,
                         invalidations_json, source_path, half_life_days, expires_at, created_at)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING""",
                     (
                         sig["signal_id"],
                         sig["content_sha256"],
@@ -2092,10 +2106,7 @@ def sync_rotation_signals(vault: Path, conn_index: sqlite3.Connection | None = N
                         sig["created_at"],
                     ),
                 )
-                emitted += 1
-        if changed is not None:
-            return out_conn.execute("SELECT count(*) FROM rotation_signals").fetchone()[0]
-    return emitted
+        return out_conn.execute("SELECT count(*) FROM rotation_signals").fetchone()[0]
 
 
 _GENERIC_SPEAKERS = (
@@ -2129,7 +2140,8 @@ def _workflow_admitted_dates(vault: Path, changed=None) -> dict[str, str]:
     return out
 
 
-def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = None, *, changed=None) -> int:
+def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = None, *,
+                           changed=None, versions=None) -> int:
     """从已签发结构化观点中提炼带时间窗/量化指标的可核验预测主张，写入 `.afr/claims-outbox.sqlite`。"""
     vault = Path(vault).resolve()
     idx_path = inside(vault, INDEX_PATH)
@@ -2137,22 +2149,22 @@ def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = 
         if not idx_path.is_file():
             return 0
         with contextlib.closing(storage.connect(idx_path, readonly=True)) as own:
-            return sync_verifiable_claims(vault, own, changed=changed)
+            return sync_verifiable_claims(vault, own, changed=changed, versions=versions)
 
     out_path = inside(vault, CLAIMS_OUTBOX_PATH)
     metadata = reading_metadata(conn_index)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     now_iso = datetime.now(timezone.utc).isoformat()
-    admitted_dates = _workflow_admitted_dates(vault, changed)
-    emitted = 0
+    selected = _selected_articles(changed, versions)
+    admitted_dates = _workflow_admitted_dates(vault, selected)
     art_map = {
         r[0]: (r[1], r[2])
-        for r in _affected(conn_index, "SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0", changed)
+        for r in _affected(conn_index, "SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0", selected)
     }
     vp_rows = _affected(conn_index,
         """SELECT id, sha256, card_id, viewpoint_id, judgment, speaker, kind, stage, event_date,
                   grounds_json, conditions_json, entities_json, evidence_json, chain_node
-           FROM viewpoints""", changed
+           FROM viewpoints""", selected
     ).fetchall()
     with contextlib.closing(storage.connect(out_path, readonly=False)) as out_conn:
         _init_claims_outbox_schema(out_conn)
@@ -2241,10 +2253,7 @@ def sync_verifiable_claims(vault: Path, conn_index: sqlite3.Connection | None = 
                         now_iso,
                     ),
                 )
-                emitted += 1
-        if changed is not None:
-            return out_conn.execute("SELECT count(*) FROM verifiable_claims").fetchone()[0]
-    return emitted
+        return out_conn.execute("SELECT count(*) FROM verifiable_claims").fetchone()[0]
 
 
 _TECH_CATEGORIES: tuple[tuple[str, str, str, tuple[str, ...]], ...] = (
@@ -2293,7 +2302,8 @@ def _init_tech_outbox_schema(conn: sqlite3.Connection) -> None:
     )
 
 
-def sync_tech_insights(vault: Path, conn_index: sqlite3.Connection | None = None, *, changed=None) -> int:
+def sync_tech_insights(vault: Path, conn_index: sqlite3.Connection | None = None, *,
+                       changed=None, versions=None) -> int:
     """AFR 4.5 第五路出箱：从已签发研报与市场观察中自动捕获技术指标与盘面细节假设，喂入技术研发实验室。"""
     vault = Path(vault).resolve()
     idx_path = inside(vault, INDEX_PATH)
@@ -2301,21 +2311,21 @@ def sync_tech_insights(vault: Path, conn_index: sqlite3.Connection | None = None
         if not idx_path.is_file():
             return 0
         with contextlib.closing(storage.connect(idx_path, readonly=True)) as own:
-            return sync_tech_insights(vault, own, changed=changed)
+            return sync_tech_insights(vault, own, changed=changed, versions=versions)
 
     out_path = inside(vault, TECH_OUTBOX_PATH)
     metadata = reading_metadata(conn_index)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     now_iso = datetime.now(timezone.utc).isoformat()
-    admitted_dates = _workflow_admitted_dates(vault, changed)
-    emitted = 0
+    selected = _selected_articles(changed, versions)
+    admitted_dates = _workflow_admitted_dates(vault, selected)
     art_map = {
         r[0]: (r[1], r[2])
-        for r in _affected(conn_index, "SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0", changed)
+        for r in _affected(conn_index, "SELECT sha256, title, source_path FROM articles WHERE is_legacy = 0", selected)
     }
     vp_rows = _affected(conn_index,
         """SELECT id, sha256, card_id, viewpoint_id, judgment, speaker, event_date, conditions_json, evidence_json
-           FROM viewpoints""", changed
+           FROM viewpoints""", selected
     ).fetchall()
     with contextlib.closing(storage.connect(out_path, readonly=False)) as out_conn:
         _init_tech_outbox_schema(out_conn)
@@ -2413,10 +2423,7 @@ def sync_tech_insights(vault: Path, conn_index: sqlite3.Connection | None = None
                         now_iso,
                     ),
                 )
-                emitted += 1
-        if changed is not None:
-            return out_conn.execute("SELECT count(*) FROM tech_insights").fetchone()[0]
-    return emitted
+        return out_conn.execute("SELECT count(*) FROM tech_insights").fetchone()[0]
 
 
 def list_tech_insights(
@@ -2669,23 +2676,37 @@ def _refresh_outputs(vault, versions, legacy_articles):
         dirty = conn.execute("SELECT seq,sha256 FROM output_dirty ORDER BY seq").fetchall()
         prior = _read_meta(conn, "outbox_input")
         topics_input = _read_meta(conn, "topics_input")
-        changed = [sha for _, sha in dirty] if durable and prior is not None and all(
+        last_scope = _read_meta(conn, "outbox_versions")
+        scope = json.dumps(sorted(versions))
+        changed = None
+        untracked = set()
+        if durable and prior is not None and last_scope and all(
             inside(vault, name).is_file() for name in (ROTATION_OUTBOX_PATH, CLAIMS_OUTBOX_PATH, TECH_OUTBOX_PATH)
-        ) else None
+        ):
+            affected = {sha for _, sha in dirty}
+            if last_scope != scope:
+                untracked = versions.symmetric_difference(json.loads(last_scope)) - affected
+            changed = sorted(affected | untracked)
+
+        # 多库不能一起提交。范围切换或重建中断时，下次即使切回原范围也须重建。
+        if durable and last_scope and (untracked or changed is None):
+            with contextlib.closing(storage.connect(inside(vault, INDEX_PATH))) as writer, writer:
+                writer.execute("DELETE FROM meta WHERE key='outbox_versions'")
         logic_path = inside(vault, OUTBOX_PATH)
         if prior == topics_input and logic_path.is_file():
             with contextlib.closing(storage.connect(logic_path, readonly=True)) as signals:
                 logic_cnt = signals.execute("SELECT count(*) FROM signals_outbox").fetchone()[0]
         else:
             logic_cnt = sync_signals_from_ledger(vault)
-        rot_cnt = sync_rotation_signals(vault, conn, changed=changed)
-        claims_cnt = sync_verifiable_claims(vault, conn, changed=changed)
-        tech_cnt = sync_tech_insights(vault, conn, changed=changed)
+        rot_cnt = sync_rotation_signals(vault, conn, changed=changed, versions=versions)
+        claims_cnt = sync_verifiable_claims(vault, conn, changed=changed, versions=versions)
+        tech_cnt = sync_tech_insights(vault, conn, changed=changed, versions=versions)
     finally:
         conn.close()
     events_cnt = sync_finance_events(vault)
-    if durable and (dirty or prior != topics_input):
+    if durable and (dirty or prior != topics_input or scope != last_scope or changed is None):
         with contextlib.closing(storage.connect(inside(vault, INDEX_PATH))) as writer, writer:
+            writer.execute("INSERT OR REPLACE INTO meta VALUES ('outbox_versions', ?)", (scope,))
             writer.executemany("DELETE FROM output_dirty WHERE seq=? AND sha256=?", dirty)
             writer.execute("INSERT OR REPLACE INTO meta VALUES ('outbox_input', ?)", (topics_input,))
 
@@ -2699,6 +2720,7 @@ def _refresh_outputs(vault, versions, legacy_articles):
         "elapsed_ms": round((time.perf_counter() - t0) * 1000, 1),
         "index_cache_hit": cache_hit,
         "signed_articles": len(versions),
+        "article_scope_tracked": durable,
         "logic_signals": logic_cnt,
         "rotation_signals": rot_cnt,
         "verifiable_claims": claims_cnt,

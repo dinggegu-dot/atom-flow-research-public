@@ -17,7 +17,7 @@ _UNITS = (
     "GWh", "MWh", "kWh", "GW", "MW", "kW", "TB", "GB", "MB", "nm", "bps", "bp",
 )
 _MULTIPLIERS = {"万亿": 12, "千万": 7, "百万": 6, "十万": 5, "亿": 8, "万": 4, "千": 3, "百": 2}
-_MEASURES = "千瓦时|千克|平方米|立方米|公里|台|套|条|家|辆|吨|股|件|个|户|人"
+_MEASURES = "千瓦时|千瓦|千克|平方米|立方米|公里|台|套|条|家|辆|吨|股|片|件|个|户|人"
 # “个百分点”先于“个”，带倍数的计量单位先于单独的“万、亿”。
 _COMPOUND = rf"(?:{'|'.join(_MULTIPLIERS)})\s*(?:{_MEASURES})"
 _UNIT = "|".join((_COMPOUND, *map(re.escape, _UNITS), _MEASURES))
@@ -30,7 +30,7 @@ _NUMBER = re.compile(_NUMBER_PREFIX + rf"(?P<unit>\s*(?:{_UNIT}))?")
 _SUPERSCRIPT = "⁰¹²³⁴⁵⁶⁷⁸⁹⁺⁻⁼⁽⁾"
 _UNIT_ENDINGS = frozenset("".join(_UNITS) + _MEASURES + _SUPERSCRIPT + "千百.,，．")
 _QUANTITY = re.compile(
-    _NUMBER_PREFIX + rf"[{_SUPERSCRIPT}]*(?:\s*(?:{_UNIT}))?"
+    _NUMBER_PREFIX + rf"[{_SUPERSCRIPT}]*(?:\s*(?:{_UNIT})(?:\s*/\s*(?:{_MEASURES}))?)?"
 )
 _UP = re.compile(r"(?:上升|增长|增加|增幅为|提高|上调|上涨|提升|涨幅为|升幅为|上行)(?:了|约|近)?\s*$")
 _DOWN = re.compile(r"(?:下降|降低|减少|降幅为|下调|下跌|下滑|跌幅为|下行)(?:了|约|近)?\s*$")
