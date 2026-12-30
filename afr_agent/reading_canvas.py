@@ -28,7 +28,7 @@ def _unescape_fixed_block(text):
 
 
 _HEADING = re.compile(r"##[ \t]+(?:第[ \t]*([1-9]\d{0,8})[ \t]*段|e([1-9]\d{0,8}))[ \t]*")
-_ANCHOR = re.compile(r"[ \t]*\^e([1-9]\d{0,8})[ \t]*")
+_ANCHOR = re.compile(r"(?:^|[ \t])\^e([1-9]\d{0,8})[ \t]*$")
 
 
 def _verified_blocks(body):
@@ -40,12 +40,12 @@ def _verified_blocks(body):
         if heading:
             current, lines = int(heading[1] or heading[2]), []
             continue
-        anchor = _ANCHOR.fullmatch(line)
+        anchor = _ANCHOR.search(line)
         if anchor:
             number = int(anchor[1])
             if number in seen:
                 blocks.pop(number, None)
-            elif current == number:
+            elif current == number and not line[:anchor.start()].strip():
                 blocks[number] = " ".join(_unescape_fixed_block("\n".join(lines)).split())
             seen.add(number)
             current, lines = None, []
