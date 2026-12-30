@@ -5,10 +5,12 @@
 ```sh
 python3 -m afr_agent --version
 python3 -m afr_agent search --vault "$vault" --query "上架率" --limit 5
-python3 -m afr_agent read --vault "$vault" --ref "$ref" --revision "$revision"
+python3 -m afr_agent read --vault "$vault" --ref "$ref" --revision "$revision" --path "$path"
 ```
 
-成功向 stdout 写一行 JSON，公共字段为 version=1 和 ok=true。search 返回 hits，每项含 ref、revision、path、heading、excerpt、uri。read 用命中项的 ref 和 revision 读取当时的段落，返回 text 及相同定位信息。无匹配返回空 hits。搜索默认覆盖整个库，--scope article、source 或 topic 可分别限定为完整论述、固定原文（含可读表格与数据）或研究话题。读取版本已改时返回 ok=false、error=revision_changed，要求重新搜索。失败退出码 2，错误码另含 invalid_request、not_found、invalid_vault 和 io_error。命令只在显式指定的知识库中检索可见 Markdown 笔记。默认直接读当前文件，包含用户最新修改。
+成功向 stdout 写一行 JSON，公共字段为 `version=1` 和 `ok=true`。search 返回 hits，每项含 ref、revision、path、heading、excerpt、uri。read 用命中项的 ref 和 revision 读取当时的段落，返回 text 及相同定位信息。无匹配返回空 hits。搜索默认覆盖整个库，--scope article、source 或 topic 可分别限定为完整论述、固定原文（含可读表格与数据）或研究话题。读取版本已改时返回 ok=false、error=revision_changed，要求重新搜索。失败退出码 2，错误码另含 invalid_request、not_found、invalid_vault 和 io_error。命令只在显式指定的知识库中检索可见 Markdown 笔记。默认直接读当前文件，包含用户最新修改。
+
+`--path` 接受当前搜索命中的 `path`，只核对该笔记，适合已知原文位置的回读。即使文件存在，也要同时核对段落 `ref` 与正文 `revision`。原文已经归档且有有效迁移记录时，旧路径也能解析。文件不再匹配时重新搜索。省略 `--path` 仍可遍历可见笔记寻找原段。
 
 合成联调材料位于 afr_agent/tests/fixtures/上架率小样.md。将其复制到空测试库「资料库」后，搜索「机柜样本42」，用返回的 ref、revision 回读原文。检查任意无关词命中数为零，编辑命中段落后旧 revision 应报告失效。正式回执只携带状态、计数及本机定位，正文按需在本机读取。
 
@@ -44,7 +46,7 @@ AFR 通过统一运行时路由（`afr_agent/runtime.py`）执行文章研读、
 
 ## 模型与运行时选择（Codex / Antigravity / 分角色混搭）
 
-先在本机查看两个运行时的可用状态、已登录的 Antigravity 模型列表以及后台无界面认证是否就绪（无需指定 `--vault`）：
+`models` 会查询运行时、已登录的 Antigravity 模型列表与后台认证状态，可能访问供应商。只做本机收录或离线验收时跳过这一步。
 
 ```sh
 python3 -m afr_agent models
@@ -77,17 +79,55 @@ python3 -m afr_agent models
      --inbox "$inbox" --vault "$vault" --approvals "$approvals"
    ```
 
-`watch` 默认启用 `--knowledge-mode curator`（**一次萃取 + 工具驱动增量知识策展 + 差量校读**），并支持 `--workers 1–12`（单篇并发，默认 2，大批量推荐 4–6）与 `--knowledge-workers 1–4`（知识策展分泳道无锁并行，默认 1，大批量推荐 2–3）：文章 Agent 首轮同时萃取结构化观点（含实体、事件日期、阶段与推荐领域），通过引文微差自动纠偏、数值留存提示与锁定已过审卡局部复核减少返工，长研报自动先扫全篇大纲再并行处理各分区；知识策展 Agent 首轮预装最相关的前 3 个老主题近期事件，对每批 1–3 篇最新签发文章开放本机受控只读检索工具（`search_knowledge`/`read_knowledge_topic`/`read_article`，支持中英文实体别名并严格受目的地许可隔离），按 `viewpoint_id` 确定性继承逐字原文，经独立差量校读后以乐观短锁落盘（偶发跨泳道撞主题自动单轮重合并）。也可通过 `--knowledge-mode batch` 切回旧批量模式，或用 `python3 -m afr_agent curate --vault "$vault" --sha256 "$sha" --approvals "$approvals"` 手动对单篇触发策展。
+`watch` 默认同时处理 2 篇文章和 1 个知识批次。`--workers` 可设为 1–12，`--knowledge-workers` 可设为 1–4。先看等待、退避、内存与账户用量再调整。提高并发会增加同时运行的供应商进程，不能缩短单次模型调用。
+
+默认的 `--knowledge-mode curator` 每批处理 1–3 篇新签发稿。在许可范围内遍历候选母题，按相关度排序后再取标题。母题底座最多 120 条，旧版目录最多 60 条。首轮按相关度尝试预装最多 14 个母题的近期事件，总计至多 22,000 个 UTF-8 字节。输入越长，留给历史的空间越少。需要更多证据时，可在本机通过 `search_knowledge`、`read_knowledge_topic` 和 `read_article` 查阅获准版本。
+
+长稿按观点分段，独立校读时保留出处及所引用的关联事件。每段核对原有 `viewpoint_id`、原件摘要、卡号、段号和逐字引文。重试可沿用已核验的阶段回执。签发前发现其他批次已更新同一母题时，重新对照一次。`--knowledge-mode batch` 保留旧批量流程。手动策展可使用 `python3 -m afr_agent curate --vault "$vault" --sha256 "$sha" --approvals "$approvals"`。
 
 也支持通过环境变量提供默认值：`AFR_MODEL_CONFIG`、`AFR_RUNTIME`、`AFR_MODEL`、`AFR_EFFORT`，以及显式指定 `agy` 路径的 `AFR_ANTIGRAVITY_EXECUTABLE`（默认按 `AFR_ANTIGRAVITY_EXECUTABLE` → `AUTOLOOP_ANTIGRAVITY_EXECUTABLE` → `~/.local/share/afr/antigravity/agy` → `~/.local/share/autoloop/antigravity/agy` → `~/.local/bin/agy` → `PATH` 顺序查找，且校验属主和不可组/全局写入）。每次调用 Antigravity CLI 在 macOS 上都会启用 Seatbelt 沙箱（仅放行 `agy` 本身和用于 Keychain 认证的 `/usr/bin/security`，阻断读取个人目录、规则、插件和业务库），并注入严格禁工具配置及 `stream-json` 握手核验。
 
 > 出站许可严格按供应商隔离：若配置仅授权 `"OpenAI Codex"`，运行 `--runtime antigravity` 会被立即拦截并返回 `local_only`；分角色混搭同时涉及两家运行时，许可文件须显式配置 `"destinations": ["OpenAI Codex", "Google Antigravity"]`。
 
+## 大量投放与待办
+
+```sh
+python3.11 -m afr_agent watch --inbox "$inbox" --vault "$vault" --summary
+```
+
+默认等待文件写稳 2 秒，空闲时每 3 秒检查一次。连续监听先收录最多 8 个新版本，接着每轮最多 256 个。`--intake-batch-size N` 可把每轮上限调到 1–256。单个文件会读完再让出时间，大型 PDF 仍可能让其他文件等候。`watch --once` 不分批。重复投放同字节文件复用原有版本。原地改写旧文件或移动老目录后，后台轮流核对，未必在下一轮发现。紧急核查时先停监听，再用同一投放参数执行 `watch --once`。启动时会重新核验投放目录。
+
+另开终端，指向同一知识库。下列命令只读本机已提交的状态。`status` 保留完整输出。`--summary` 适合只看数量与下次重试时间，`--attention` 包含固定版本、相对位置和处理建议，输出应留在本机。
+
+```sh
+python3.11 -m afr_agent status --vault "$vault" --summary
+python3.11 -m afr_agent status --vault "$vault" --attention --limit 10 --offset 0
+```
+
+| 看到的情况 | 下一步 |
+| --- | --- |
+| `attention.materials` 有缺页或预览问题 | 回到原件核实。没有文字层的扫描件应补充有文字层的新版本。旧稿尚未统计的质量数据计入 `unmeasured` |
+| `local_only` | 打开首页标题读固定原文。只有需要自动研读时才配置许可 |
+| `index_pending` | 文章已经签发。检查原索引是否被移动或手改，恢复后监听会单独补索引 |
+| `retry` 或 `retry_exhausted` | 前者到期有空位时续跑。后者先核对错误与回执，再决定是否重试。撤销许可会暂停任务，恢复许可保留原退避时间与重试次数 |
+| `human_review` | 用 `human-reviews` 核对最后一轮校读意见和原文 |
+| `attention.knowledge` 有退回的观点 | 先读已发布部分，再按问题回查卡号、段号、引文和相关旧稿。校读完成、没有合格增量和实际发布分开统计 |
+
+`attention.materials`、`attention.articles` 与 `attention.knowledge` 分别返回 `items` 和 `has_more`，每组默认 10 条，最多 100 条。翻到下一页时把 `--offset` 增加 `--limit`。入库和签发仍可能继续，复查时请以固定版本为准。完整日志可能反复列出全部历史，长期监听推荐 `watch --summary`。新生成的 macOS 监听配置默认使用摘要，`--full-status` 可恢复完整日志。现有服务配置保持不变。
+
+### 首页内容没变化时
+
+先看 `watch --summary` 中的 `dashboard_protected`。这个数字表示上次成功核对时，有几张首页或目录页保留了用户编辑、被移走，或与既有文件重名。完整监听回执的 `dashboard_protected_paths` 给出库内相对位置。无冲突时省略这两个字段。`dashboard_error` 表示本轮未能更新，后续轮次继续重试。
+
+在原件仍可读时，用 `search --scope source` 查正文。若分类首页保留了手改，可从上一级资料档案进入自动更新的条目。若受保护的子页仍留在手写目录中，其中的旧链接可能已经失效。先在库外保留副本，再决定怎样保留手写内容。不要删除回执来消掉提示。
+
+对新收录 PDF，点击预览或固定原文中的「核对第 N 页」可打开缺页、文字层异常或表格识别问题所在页。这个提示不占用段落号。旧版固定原文不补写链接。
+
 ## 后台无界面自动监听（放文件即跑，无需打开 Antigravity）
 
 Antigravity CLI（`agy`）在 macOS 上通过系统钥匙串（Keychain）完成身份认证，不需要打开 Antigravity 桌面应用即可在后台运行。使用仓库提供的 `scripts/install_afr_watch.py` 可将监听注册为 macOS 用户级 LaunchAgent（`RunAtLoad=true`、`KeepAlive=true`、`Umask=63`），开机登录即在后台运行，把研报放入投放目录就会自动收录、研读、校读、发布白板并更新知识总结：
 
-1. **先做只读预检（不改动系统服务）**：核验目录隔离、许可文件权限（`0600`）与目的地覆盖、模型路由配置、`agy` 可执行文件及后台无界面 Keychain 登录状态：
+1. **先做只读预检**。下面的 `--plan` 会核验目录隔离、许可文件权限（`0600`）与目的地、模型路由、`agy` 程序和后台登录。仅核对配置时加上 `--skip-live-probe`，跳过实际登录探测。
    ```sh
    python3 scripts/install_afr_watch.py --plan \
      --python /path/to/afr/.venv/bin/python \
@@ -124,13 +164,19 @@ python3.11 -m venv .venv
 .venv/bin/python -m afr_agent status --vault "$vault"
 ```
 
-许可文件使用 0600，存放在库和投放目录之外。指定 `--approvals "$approvals"` 且当前 Codex 已登录后，监听器研读允许版本，并发最多两篇、逐篇校读签发。文章的可用状态为 `phase=ready`。`--interpret` 同时生成经校读的模型整理论述。知识总结在本批文章签发后运行，最多对照十份获准材料，逐轮读取 [知识总结 Agent 运行标准](KNOWLEDGE-SUMMARY-STANDARD.md)。主题按对象和跟踪维度积累带有固定原文的时间更新。一篇材料可以凭具体证据建立新主题，后续进展追加到同一时间线。进度可从 `status` 的 `knowledge_summary` 核对。
+许可文件使用 0600，存放在库和投放目录之外。指定 `--approvals "$approvals"` 且当前 Codex 已登录后，监听器研读允许版本，默认并发两篇、逐篇校读签发。文章的可用状态为 `phase=ready`。`--interpret` 同时生成经校读的模型整理论述。知识总结在文章签发后按批运行，旧版 `batch` 模式最多对照十份获准材料，逐轮读取 [知识总结 Agent 运行标准](KNOWLEDGE-SUMMARY-STANDARD.md)。主题按对象和跟踪维度积累带有固定原文的时间更新。一篇材料可以凭具体证据建立新主题，后续进展追加到同一时间线。进度可从 `status` 的 `knowledge_summary` 核对。
 
 在 Obsidian 打开 `知识总结/知识总结总白板.canvas`，依次选择领域、分类和主题。分类白板展示跟踪范围与近期进展，主题卡可打开时间线和笔记。`知识总结/知识总结索引.md` 提供按相同分类组织的文字入口。新增主题填写一个主分类，已有主题的补充和更正沿用其分类与时间线。
 
-连续监听在每篇签发后更新资料库索引，到期的单篇重试可用空闲名额续跑。单独的知识队列使用已签发且获准的来源。等待中的首份可比材料签发超过 120 秒时，如果已有足够来源，可在篇内长文继续运行时先做一批，迟签来源在后续批次补入。篇内保持两篇并发，知识一次运行一批。
+连续监听在每篇签发后更新资料库索引，到期的单篇重试可用空闲名额续跑。知识队列只使用已签发且获准的来源。没有其他可签发稿件时即可处理。其他文章仍在研读时，默认策展通常从最早待处理稿签发后等待 30 秒，旧批量模式等待 120 秒。仅余一篇进入最后校读时，最多再等 5 秒。以上是开始具备调度条件的时间，实际还取决于执行名额、许可、退避与供应商响应。
 
 按 Ctrl+C 停止，重新运行继续处理。暂时错误自动补试。篇内返工只发送受影响的完整固定段和校读指出的段落，少量分组问题优先局部重划。首轮与签发前的独立校读仍核对整个分区。校读耗尽后保留待处理状态，其余已签发文章可继续知识总结。修正原因并停止监听后，可用 `retry --sha256 <原件摘要> --vault <库>` 排回对应队列。`watch --once` 执行一次检查并退出。新完成的模型调用在本机阶段回执记载 `elapsed_ms` 和 `input_bytes`，签发、索引、重试和知识批次的实际时间记录在本机 `workflow_events`。
+
+## 多人同时保存或拷贝资料库
+
+正在编辑某页时，尽量等保存完成后再刷新。支持原子交换的卷可将可编辑页面换入，再核对被换下的字节。遇到其他人刚保存的版本时会尝试换回。若第三次写入又落在这个窗口内，程序保留冲突并停止认领这次写入。只支持硬链接的卷改用不覆盖发布，原名可能短暂不可见。两种能力都不可用时，程序不会为了更新展示而移动旧页面。
+
+异常退出后先停写，在库外保留完整副本，再运行[发布检查](../scripts/check_vault_release.md)。如果看到 `.afr-write-` 开头的未完成写入，请连同同目录内的笔记或白板一起比对。其中可能是较新的手改版本。不可批量清除。编辑器持续使用已打开的旧文件句柄写入时，程序无法保证接住后来写入的每一笔。
 
 ## 历史研究问题
 
@@ -200,6 +246,25 @@ PYTHONPATH = "/path/to/afr"
 双重门锁开启时，`search_articles` 的 `all` 和 `source` 范围也读取已迁移的固定原文。结果标记 `legacy: true`，原文链接直接打开对应笔记或段落。用返回的 `sha256` 作为 `read_article` 的 `article_sha` 分页回读。此标识绑定迁移版本和固定原文字节，原文变化后需重新搜索。历史检索不会启动模型，也不会增加知识写入或实质研读授权。`get_workflow_status` 的 `legacy_articles` 单独统计可读历史条目。历史条目和签发版本的总数按库内记录计，可能与投放目录的去重数量不同。
 
 默认以只读服务启动。显式启用 `--allow-discussion-read` 可回读获准来源关联的讨论。确需让这个本机服务保存或修订讨论时，才启用 `--allow-write`。这是服务级授权，AFR 目前没有逐次确认回执。每次写入核对当前版本，保留已有版本和人工笔记。停用时停止监听及 MCP 会话，原件、笔记和已有白板可继续由 Obsidian 读取。
+
+### 文章列表与检索的调用变化
+
+`list_articles` 无参数时至多核对 50 个版本。原有结果在一页内时，成功响应仍是 `{"articles": [...]}`。大库调用方应将 `next` 对象原样作为下一次参数，直到没有 `next`。不要根据这一页的文章数量判断是否结束。可从第一页传 `limit` 指定 1–100 个位置。下例演示调用方的循环，`call` 表示已有的 MCP 调用函数。
+
+```python
+arguments = {"limit": 50}
+while True:
+    page = call("list_articles", arguments)
+    consume(page["articles"])
+    if "next" not in page:
+        break
+    arguments = page["next"]
+```
+
+- 每次调用都重新检查供应商、许可文件和动态范围。若授权集合、归档路径映射、迁入清单或已读的迁入稿发生变化，旧参数可返回 `revision_changed`。丢弃本次拼接结果，重新从第一页查询。`scope_revision` 只用于核对分页，不能用于取得权限。
+- `unavailable` 列出本页中原件、固定原文或签发回执无法核对的已登记版本。`unavailable_legacy` 只报本页损坏迁入稿的数量。`legacy_manifest_error` 提示迁入清单整体或部分不可读。单篇损坏不占用其他页的位置。保留原件和旧清单后单独核查。
+- `search_articles` 的 `scope="source"` 直接打开固定原文的匹配段。其他范围优先给签发回执中的实际白板，包括「本轮校读」另存位置。未签发或回执不完整时，结果可只有 `source_path`，请使用 `obsidian_uri` 打开。搜索仍需核对获准原件，大库的耗时受原件总字节数影响。
+- `list_knowledge_topics` 也可按 `next` 翻页。`read_knowledge_topic` 只读取已获准事件。请求 `newest_first=true` 可从最近事件读起，`partial_scope` 表明综合文案或关联信息受当前授权限制。
 
 ### 投放目录设备号改变时
 
