@@ -3,10 +3,12 @@
 from collections import defaultdict
 from copy import copy
 import fcntl
+import os
+import stat
 from pathlib import Path
 
 from . import anchor_views, dashboard, fast_index, knowledge, legacy_mcp, semantic, storage, vault_links
-from .intake import digest, inside, source_bytes
+from .intake import _rename_exclusive, digest, inside, source_bytes
 from .library import RequestError
 
 
@@ -272,6 +274,46 @@ def validate_plan(ledger_topics: dict, plan: dict):
     return True
 
 
+def _retiring_name(rel, expected):
+    return ".afr-retiring-" + digest((rel + "\n" + expected).encode())
+
+
+def _retire(target, rel, expected, *, recover=False):
+    """只清理实际移出的旧件。核验失败时不覆盖原路径上的新保存版本。"""
+    name, staged = target.name, _retiring_name(rel, expected)
+    directory = os.open(target.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        if recover:
+            # 按原计划续跑时，先还原中断前尚未核验的文件，再走整批预检。
+            _rename_exclusive(staged, name, directory)
+            return
+        _rename_exclusive(name, staged, directory)
+        try:
+            before = os.stat(staged, dir_fd=directory, follow_symlinks=False)
+            if (not stat.S_ISREG(before.st_mode) or before.st_nlink != 1
+                    or digest(source_bytes(staged, dir_fd=directory)) != expected):
+                raise RequestError("user_edit_conflict")
+            after = os.stat(staged, dir_fd=directory, follow_symlinks=False)
+            if (before != after or before.st_ctime_ns != after.st_ctime_ns
+                    or before.st_mtime_ns != after.st_mtime_ns):
+                raise RequestError("user_edit_conflict")
+            try:
+                os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                os.unlink(staged, dir_fd=directory)
+                return
+            raise RequestError("user_edit_conflict")
+        except BaseException:
+            # 原路径已被重建时保留两份，下一轮仍会报告冲突。
+            try:
+                _rename_exclusive(staged, name, directory)
+            except OSError:
+                pass
+            raise
+    finally:
+        os.close(directory)
+
+
 def _cleanup_old_projections(vault: Path, old_projections: dict, state: dict):
     """仅清理已交接且与预检时逐字节一致的旧文件。先全批复核，移除前再次检查。"""
     root = inside(vault, knowledge.ROOT)
@@ -281,7 +323,16 @@ def _cleanup_old_projections(vault: Path, old_projections: dict, state: dict):
             continue
         try:
             target = _projection_path(vault, rel)
-            if rel in state["projections"] or digest(source_bytes(target)) != expected:
+            if rel in state["projections"]:
+                skipped.append(rel)
+                continue
+            staged = target.with_name(_retiring_name(rel, expected))
+            if staged.exists() or staged.is_symlink():
+                if staged.is_symlink() or not staged.is_file():
+                    skipped.append(rel)
+                    continue
+                _retire(target, rel, expected, recover=True)
+            if digest(source_bytes(target)) != expected:
                 skipped.append(rel)
             else:
                 targets[rel] = target
@@ -299,7 +350,7 @@ def _cleanup_old_projections(vault: Path, old_projections: dict, state: dict):
             if digest(source_bytes(_projection_path(vault, rel))) != old_projections[rel]:
                 skipped.append(rel)
                 continue
-            target.unlink()
+            _retire(target, rel, old_projections[rel])
             removed += 1
         except (OSError, RequestError):
             skipped.append(rel)

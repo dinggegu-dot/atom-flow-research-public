@@ -88,6 +88,64 @@ class ConsolidationSafetyTests(unittest.TestCase):
         self.assertIsNotNone(knowledge._canvas_by_id(self.board.read_bytes()))
         self.assert_protected(self.board)
 
+    def test_last_moment_replacement_is_restored_instead_of_unlinked(self):
+        before = self.board.read_bytes()
+        after = before + b"  "
+        rel = self.board.relative_to(self.vault).as_posix()
+        read = consolidate.source_bytes
+        calls = 0
+
+        def replace_after_last_read(path, **kwargs):
+            nonlocal calls
+            raw = read(path, **kwargs)
+            if path == self.board:
+                calls += 1
+                if calls == 2:
+                    incoming = self.board.with_name("另存中")
+                    incoming.write_bytes(after)
+                    incoming.replace(self.board)
+            return raw
+
+        with patch.object(consolidate, "source_bytes", side_effect=replace_after_last_read):
+            report = consolidate._cleanup_old_projections(
+                self.vault, {rel: knowledge.digest(before)}, {"projections": {}})
+        self.assertEqual(calls, 2)
+        self.assertEqual(report, (0, [rel]))
+        self.assertEqual(self.board.read_bytes(), after)
+
+    def test_retire_interrupt_and_simultaneous_save_keep_both_versions(self):
+        rel = self.board.relative_to(self.vault).as_posix()
+        raw = self.board.read_bytes()
+        expected = knowledge.digest(raw)
+        staged = self.board.with_name(consolidate._retiring_name(rel, expected))
+
+        def clean():
+            return consolidate._cleanup_old_projections(self.vault, {rel: expected}, {"projections": {}})
+
+        move = consolidate._rename_exclusive
+
+        def recreate(source, target, fd):
+            move(source, target, fd)
+            if source == self.board.name:
+                self.board.write_bytes(raw + b" ")
+
+        with patch.object(consolidate, "_rename_exclusive", side_effect=recreate):
+            self.assertEqual(clean(), (0, [rel]))
+        self.assertEqual(clean(), (0, [rel]))
+        self.assertEqual(self.board.read_bytes(), raw + b" ")
+        self.assertEqual(staged.read_bytes(), raw)
+        # 模拟另存已被用户移走，只剩清理中断时尚未核验的临时文件。
+        self.board.rename(self.vault.parent / "另存的白板.canvas")
+        staged.write_bytes(raw + b"  ")
+        self.assertEqual(clean(), (0, [rel]))
+        self.assertFalse(staged.exists())
+        self.assertEqual(self.board.read_bytes(), raw + b"  ")
+        self.board.rename(staged)
+        staged.write_bytes(raw)
+        self.assertEqual(clean(), (1, []))
+        self.assertFalse(staged.exists())
+        self.assertFalse(self.board.exists())
+
     def test_direct_cleanup_rejects_even_valid_modified_canvas(self):
         rel = self.board.relative_to(self.vault).as_posix()
         changed = json.loads(self.board.read_bytes())
